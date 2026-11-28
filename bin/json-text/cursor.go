@@ -105,12 +105,24 @@ func (a tcArray) at(index int) tcCursor {
 	return tcCursor{c.document, at}
 }
 func (c tcCursor) Lookup(key string) (tcCursor, bool) {
-	if c.kind() != '{' {
+	if c.document == nil {
 		return tcCursor{}, false
 	}
-	for at := c.document.tokens[c.index].end; at != 0; at = c.document.tokens[at].next {
-		if (directCursor{c.document, at}).string(false) == key {
-			return tcCursor{c.document, at + 1}, true
+	doc := c.document
+	tokens := doc.tokens
+	text := doc.text
+	if text[tokens[c.index].start] != '{' {
+		return tcCursor{}, false
+	}
+	keyLen := uint32(len(key))
+	for at := tokens[c.index].end; at != 0; at = tokens[at].next {
+		tok := tokens[at]
+		if tok.end&directNormalize == 0 {
+			if tok.end-tok.start-2 == keyLen && text[tok.start+1:tok.end-1] == key {
+				return tcCursor{doc, at + 1}, true
+			}
+		} else if (directCursor{doc, at}).string(false) == key {
+			return tcCursor{doc, at + 1}, true
 		}
 	}
 	return tcCursor{}, false

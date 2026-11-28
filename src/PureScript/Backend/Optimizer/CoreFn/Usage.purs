@@ -39,7 +39,7 @@ failUsage :: forall a. String -> Validate a
 failUsage = throwError <<< TypeMismatch
 
 validateSourceUsageModule :: Module Ann -> Either JsonDecodeError Unit
-validateSourceUsageModule mod = validateSourceUsageModuleImpl validateSourceUsageModulePS mod
+validateSourceUsageModule = validateSourceUsageModuleImpl validateSourceUsageModulePS
 
 -- The Go backend validates the module natively. The JavaScript backend calls
 -- the PureScript implementation passed as the first argument, so the JS bundle

@@ -2,8 +2,10 @@
 package PureScript_Backend_Optimizer_CoreFn_Json_Text
 
 import (
+	"encoding/binary"
 	"gopurs/output/gopurs_runtime"
 	"math"
+	"math/bits"
 	"sort"
 	"strconv"
 	"strings"
@@ -215,7 +217,7 @@ func tc_ntIntField(obj tc_ntObject, key string) (int64, gopurs_runtime.Value, bo
 	return value, gopurs_runtime.Value{}, true
 }
 
-func tc_ntStringArrayField(obj tc_ntObject, key string) ([]string, gopurs_runtime.Value, bool) {
+func (t *tc_ntTable) tc_ntStringArrayField(obj tc_ntObject, key string) ([]string, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup(key)
 	if !ok {
 		return nil, tc_ntAtKey(key, tc_ntMissingValue()), false
@@ -224,10 +226,20 @@ func tc_ntStringArrayField(obj tc_ntObject, key string) ([]string, gopurs_runtim
 	if !ok {
 		return nil, tc_ntAtKey(key, tc_ntTypeMismatch("Failed decode")), false
 	}
-	if arr.count == 0 {
+	n := arr.count
+	if n == 0 {
 		return nil, gopurs_runtime.Value{}, true
 	}
-	out := make([]string, arr.count)
+	var out []string
+	if n <= 32 {
+		if len(t.strSlab) < n {
+			t.strSlab = make([]string, 64)
+		}
+		out = t.strSlab[:n:n]
+		t.strSlab = t.strSlab[n:]
+	} else {
+		out = make([]string, n)
+	}
 	for cursorLoop := arr.iter(); cursorLoop.more(); {
 		i, element := cursorLoop.next()
 		value, ok := element.text()
@@ -359,14 +371,14 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 	if !hasType || !typOK {
 		if tvRaw, ok := obj.Lookup("TypeVar"); ok {
 			if name, ok := tvRaw.text(); ok {
-				return tc_ntRef{ok: true, kind: tc_ntRefStatic, value: tc_ntTypeVar(name)}
+				return tc_ntRef{ok: true, kind: tc_ntRefStatic, value: t.mkTypeVar(name)}
 			}
 		}
 		return tc_ntRef{value: tc_ntAtKey("type", tc_ntMissingValue())}
 	}
 	switch typ {
 	case "Adt":
-		fqn, err, ok := tc_ntStringArrayField(obj, "fqn")
+		fqn, err, ok := t.tc_ntStringArrayField(obj, "fqn")
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -374,7 +386,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		if !ok {
 			return tc_ntRef{value: err}
 		}
-		return tc_ntRef{ok: true, kind: tc_ntRefADT, name: strings.Join(fqn, "."), names: fqn, args: args}
+		return tc_ntRef{ok: true, kind: tc_ntRefADT, name: t.joinDot(fqn), names: fqn, args: args}
 	case "TypeApp":
 		ctor, err, ok := tc_ntIntField(obj, "constructor")
 		if !ok {
@@ -403,7 +415,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		if !ok {
 			return tc_ntRef{value: err}
 		}
-		return tc_ntRef{ok: true, kind: tc_ntRefStatic, value: tc_ntTypeVar(name)}
+		return tc_ntRef{ok: true, kind: tc_ntRefStatic, value: t.mkTypeVar(name)}
 	case "Record":
 		row, err, ok := tc_ntIntField(obj, "row")
 		if !ok {
@@ -411,7 +423,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		}
 		return tc_ntRef{ok: true, kind: tc_ntRefRecord, link: row}
 	case "Row":
-		fields, err, ok := tc_ntDecodeFields(obj)
+		fields, err, ok := t.tc_ntDecodeFields(obj)
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -432,7 +444,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		}
 		return ref
 	case "ForAll":
-		vars, err, ok := tc_ntStringArrayField(obj, "vars")
+		vars, err, ok := t.tc_ntStringArrayField(obj, "vars")
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -486,7 +498,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 	}
 }
 
-func tc_ntDecodeFields(obj tc_ntObject) ([]tc_ntFieldRef, gopurs_runtime.Value, bool) {
+func (t *tc_ntTable) tc_ntDecodeFields(obj tc_ntObject) ([]tc_ntFieldRef, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup("fields")
 	if !ok {
 		return nil, tc_ntAtKey("fields", tc_ntMissingValue()), false
@@ -495,7 +507,23 @@ func tc_ntDecodeFields(obj tc_ntObject) ([]tc_ntFieldRef, gopurs_runtime.Value, 
 	if !ok {
 		return nil, tc_ntAtKey("fields", tc_ntTypeMismatch("Failed decode")), false
 	}
-	out := make([]tc_ntFieldRef, arr.count)
+	n := arr.count
+	if n == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
+	start := len(t.fieldRefSlab)
+	if start+n <= cap(t.fieldRefSlab) {
+		t.fieldRefSlab = t.fieldRefSlab[:start+n]
+	} else {
+		newCap := cap(t.fieldRefSlab) * 2
+		if newCap < start+n {
+			newCap = start + n
+		}
+		grown := make([]tc_ntFieldRef, start+n, newCap)
+		copy(grown, t.fieldRefSlab)
+		t.fieldRefSlab = grown
+	}
+	out := t.fieldRefSlab[start : start+n : start+n]
 	for cursorLoop := arr.iter(); cursorLoop.more(); {
 		i, element := cursorLoop.next()
 		field, ok := tc_ntObjectOf(element)
@@ -524,14 +552,30 @@ func (t *tc_ntTable) tc_ntDecodeConstraints(obj tc_ntObject) ([]tc_ntConstraintR
 	if !ok {
 		return nil, tc_ntAtKey("constraints", tc_ntTypeMismatch("Failed decode")), false
 	}
-	out := make([]tc_ntConstraintRef, arr.count)
+	n := arr.count
+	if n == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
+	start := len(t.conRefSlab)
+	if start+n <= cap(t.conRefSlab) {
+		t.conRefSlab = t.conRefSlab[:start+n]
+	} else {
+		newCap := cap(t.conRefSlab) * 2
+		if newCap < start+n {
+			newCap = start + n
+		}
+		grown := make([]tc_ntConstraintRef, start+n, newCap)
+		copy(grown, t.conRefSlab)
+		t.conRefSlab = grown
+	}
+	out := t.conRefSlab[start : start+n : start+n]
 	for cursorLoop := arr.iter(); cursorLoop.more(); {
 		i, element := cursorLoop.next()
 		constraint, ok := tc_ntObjectOf(element)
 		if !ok {
 			return nil, tc_ntAtKey("constraints", tc_ntTypeMismatch("Failed decode")), false
 		}
-		fqn, err, ok := tc_ntStringArrayField(constraint, "fqn")
+		fqn, err, ok := t.tc_ntStringArrayField(constraint, "fqn")
 		if !ok {
 			return nil, tc_ntAtKey("constraints", err), false
 		}
@@ -553,21 +597,228 @@ type tc_ntResult struct {
 }
 
 type tc_ntTableScratch struct {
-	refs     []tc_ntRef
-	pending  []int64
-	state    []uint8
-	argsSlab []int64
+	refs         []tc_ntRef
+	pending      []int64
+	state        []uint8
+	argsSlab     []int64
+	fieldRefSlab []tc_ntFieldRef
+	conRefSlab   []tc_ntConstraintRef
 }
 
 var tc_ntTableScratchPool = sync.Pool{}
 
 type tc_ntTable struct {
-	refs     []tc_ntRef
-	pending  []int64
-	state    []uint8
-	argsSlab []int64
+	refs         []tc_ntRef
+	pending      []int64
+	state        []uint8
+	argsSlab     []int64
+	fieldRefSlab []tc_ntFieldRef
+	conRefSlab   []tc_ntConstraintRef
 	// state distinguishes a stored error (1) from a resolved type (2).
 	values []gopurs_runtime.Value
+
+	// Per-table call-local output slabs (small chunks, never pooled across calls).
+	valSlab      []gopurs_runtime.Value
+	strSlab      []string
+	joinChunk    []byte
+	funcChunk    []Constructor_PureScript_Backend_Optimizer_CoreFn_Func
+	forAllChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll
+	conChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_ConstrainedType
+	adtChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_ADT
+	tvarChunk    []Constructor_PureScript_Backend_Optimizer_CoreFn_TypeVar
+	tappChunk    []Constructor_PureScript_Backend_Optimizer_CoreFn_TypeApp
+	arrChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_Array
+	recChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_Record
+	rowChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_Row
+	justChunk    []Constructor_Data_Maybe_Just[gopurs_runtime.Value]
+	tupFieldCh   []Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value]
+	tupConCh     []Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value]
+	fieldPtrSlab []*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value]
+	conPtrSlab   []*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value]
+}
+
+func (t *tc_ntTable) joinDot(parts []string) string {
+	n := len(parts)
+	if n == 0 {
+		return ""
+	}
+	if n == 1 {
+		return parts[0]
+	}
+	total := n - 1
+	for _, p := range parts {
+		total += len(p)
+	}
+	var dst []byte
+	if total <= 512 {
+		if cap(t.joinChunk)-len(t.joinChunk) < total {
+			t.joinChunk = make([]byte, 0, 1024)
+		}
+		off := len(t.joinChunk)
+		t.joinChunk = t.joinChunk[:off+total]
+		dst = t.joinChunk[off : off+total]
+	} else {
+		dst = make([]byte, total)
+	}
+	pos := 0
+	for i, p := range parts {
+		if i > 0 {
+			dst[pos] = '.'
+			pos++
+		}
+		pos += copy(dst[pos:], p)
+	}
+	return unsafe.String(&dst[0], total)
+}
+
+func (t *tc_ntTable) mkTypeVar(name string) gopurs_runtime.Value {
+	if len(t.tvarChunk) == 0 {
+		t.tvarChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_TypeVar, 32)
+	}
+	slot := &t.tvarChunk[0]
+	t.tvarChunk = t.tvarChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_TypeVar{1, name}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagTypeVar, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkADT(name string, fqn []string, args []gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.adtChunk) == 0 {
+		t.adtChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ADT, 32)
+	}
+	slot := &t.adtChunk[0]
+	t.adtChunk = t.adtChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ADT{1, name, fqn, args}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagADT, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkTypeApp(base gopurs_runtime.Value, args []gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.tappChunk) == 0 {
+		t.tappChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_TypeApp, 32)
+	}
+	slot := &t.tappChunk[0]
+	t.tappChunk = t.tappChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_TypeApp{1, base, args}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagTypeApp, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkFunc(args []gopurs_runtime.Value, ret gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.funcChunk) == 0 {
+		t.funcChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Func, 32)
+	}
+	slot := &t.funcChunk[0]
+	t.funcChunk = t.funcChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Func{1, args, ret}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagFunc, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkArrayType(element gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.arrChunk) == 0 {
+		t.arrChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Array, 16)
+	}
+	slot := &t.arrChunk[0]
+	t.arrChunk = t.arrChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Array{1, element}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagArrayType, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkRecordType(row gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.recChunk) == 0 {
+		t.recChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Record, 16)
+	}
+	slot := &t.recChunk[0]
+	t.recChunk = t.recChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Record{1, row}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagRecord, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkRowType(fields []*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value], tail *Constructor_Data_Maybe_Just[gopurs_runtime.Value]) gopurs_runtime.Value {
+	if len(t.rowChunk) == 0 {
+		t.rowChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Row, 16)
+	}
+	slot := &t.rowChunk[0]
+	t.rowChunk = t.rowChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Row{1, fields, tail}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagRow, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkForAll(vars []string, body gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.forAllChunk) == 0 {
+		t.forAllChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll, 32)
+	}
+	slot := &t.forAllChunk[0]
+	t.forAllChunk = t.forAllChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll{1, vars, body}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagForAll, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkConstrainedType(constraints []*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], body gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.conChunk) == 0 {
+		t.conChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ConstrainedType, 32)
+	}
+	slot := &t.conChunk[0]
+	t.conChunk = t.conChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ConstrainedType{1, constraints, body}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_ntTagConstrainedType, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *tc_ntTable) mkJustPtr(val gopurs_runtime.Value) *Constructor_Data_Maybe_Just[gopurs_runtime.Value] {
+	if len(t.justChunk) == 0 {
+		t.justChunk = make([]Constructor_Data_Maybe_Just[gopurs_runtime.Value], 16)
+	}
+	slot := &t.justChunk[0]
+	t.justChunk = t.justChunk[1:]
+	*slot = Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, val}
+	return slot
+}
+
+func (t *tc_ntTable) mkFieldTuple(label string, val gopurs_runtime.Value) *Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value] {
+	if len(t.tupFieldCh) == 0 {
+		t.tupFieldCh = make([]Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value], 32)
+	}
+	slot := &t.tupFieldCh[0]
+	t.tupFieldCh = t.tupFieldCh[1:]
+	*slot = Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value]{1, label, val}
+	return slot
+}
+
+func (t *tc_ntTable) mkConstraintTuple(fqn []string, args []gopurs_runtime.Value) *Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value] {
+	if len(t.tupConCh) == 0 {
+		t.tupConCh = make([]Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], 32)
+	}
+	slot := &t.tupConCh[0]
+	t.tupConCh = t.tupConCh[1:]
+	*slot = Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value]{1, fqn, args}
+	return slot
+}
+
+func (t *tc_ntTable) allocFieldPtrs(n int) []*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value] {
+	if n == 0 {
+		return nil
+	}
+	if n <= 16 {
+		if len(t.fieldPtrSlab) < n {
+			t.fieldPtrSlab = make([]*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value], 64)
+		}
+		out := t.fieldPtrSlab[:n:n]
+		t.fieldPtrSlab = t.fieldPtrSlab[n:]
+		return out
+	}
+	return make([]*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value], n)
+}
+
+func (t *tc_ntTable) allocConPtrs(n int) []*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value] {
+	if n == 0 {
+		return nil
+	}
+	if n <= 16 {
+		if len(t.conPtrSlab) < n {
+			t.conPtrSlab = make([]*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], 64)
+		}
+		out := t.conPtrSlab[:n:n]
+		t.conPtrSlab = t.conPtrSlab[n:]
+		return out
+	}
+	return make([]*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], n)
 }
 
 func (t *tc_ntTable) set(id int64, result tc_ntResult) {
@@ -625,10 +876,20 @@ func (t *tc_ntTable) checkArgs(args []int64, force bool) tc_ntResult {
 
 // Materialize only after all dependencies needed by the constructor are ready.
 func (t *tc_ntTable) argumentValues(args []int64, force bool) []gopurs_runtime.Value {
-	if len(args) == 0 {
+	n := len(args)
+	if n == 0 {
 		return nil
 	}
-	values := make([]gopurs_runtime.Value, len(args))
+	var values []gopurs_runtime.Value
+	if n <= 32 {
+		if len(t.valSlab) < n {
+			t.valSlab = make([]gopurs_runtime.Value, 128)
+		}
+		values = t.valSlab[:n:n]
+		t.valSlab = t.valSlab[n:]
+	} else {
+		values = make([]gopurs_runtime.Value, n)
+	}
 	for i, id := range args {
 		values[i] = t.resolveId(id, force).value
 	}
@@ -658,7 +919,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !args.right {
 			return args
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntADT(ref.name, ref.names, args.slice)}
+		return tc_ntResult{ok: true, right: true, value: t.mkADT(ref.name, ref.names, args.slice)}
 	case tc_ntRefTypeApp:
 		ctor := t.resolveId(ref.link, force)
 		if !ctor.ok {
@@ -677,7 +938,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !args.right {
 			return args
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntTypeApp(ctor.value, args.slice)}
+		return tc_ntResult{ok: true, right: true, value: t.mkTypeApp(ctor.value, args.slice)}
 	case tc_ntRefFunc:
 		args := t.checkArgs(ref.args, force)
 		ret := t.resolveId(ref.link, force)
@@ -688,7 +949,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 			return ret
 		}
 		if args.ok && ret.ok {
-			return tc_ntResult{ok: true, right: true, value: tc_ntFunc(t.argumentValues(ref.args, force), ret.value)}
+			return tc_ntResult{ok: true, right: true, value: t.mkFunc(t.argumentValues(ref.args, force), ret.value)}
 		}
 		return tc_ntResult{}
 	case tc_ntRefArray:
@@ -699,7 +960,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !element.right {
 			return element
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntArrayType(element.value)}
+		return tc_ntResult{ok: true, right: true, value: t.mkArrayType(element.value)}
 	case tc_ntRefRecord:
 		row := t.resolveId(ref.link, force)
 		if !row.ok {
@@ -708,7 +969,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !row.right {
 			return row
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntRecordType(row.value)}
+		return tc_ntResult{ok: true, right: true, value: t.mkRecordType(row.value)}
 	case tc_ntRefRow:
 		firstErr := tc_ntResult{ok: true, right: true}
 		for _, refField := range ref.fields {
@@ -736,13 +997,13 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 			if !tail.right {
 				return tail
 			}
-			tailValue = &Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, tail.value}
+			tailValue = t.mkJustPtr(tail.value)
 		}
-		fields := make([]*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value], len(ref.fields))
+		fields := t.allocFieldPtrs(len(ref.fields))
 		for i, field := range ref.fields {
-			fields[i] = &Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Value]{1, field.label, t.resolveId(field.typeId, force).value}
+			fields[i] = t.mkFieldTuple(field.label, t.resolveId(field.typeId, force).value)
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntRowType(fields, tailValue)}
+		return tc_ntResult{ok: true, right: true, value: t.mkRowType(fields, tailValue)}
 	case tc_ntRefForAll:
 		body := t.resolveId(ref.link, force)
 		if !body.ok {
@@ -751,7 +1012,7 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !body.right {
 			return body
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntForAll(ref.names, body.value)}
+		return tc_ntResult{ok: true, right: true, value: t.mkForAll(ref.names, body.value)}
 	case tc_ntRefConstrained:
 		firstErr := tc_ntResult{ok: true, right: true}
 		for _, refConstraint := range ref.constraints {
@@ -776,11 +1037,11 @@ func (t *tc_ntTable) resolveType(ref *tc_ntRef, force bool) tc_ntResult {
 		if !body.right {
 			return body
 		}
-		constraints := make([]*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], len(ref.constraints))
+		constraints := t.allocConPtrs(len(ref.constraints))
 		for i, constraint := range ref.constraints {
-			constraints[i] = &Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value]{1, constraint.fqn, t.argumentValues(constraint.args, force)}
+			constraints[i] = t.mkConstraintTuple(constraint.fqn, t.argumentValues(constraint.args, force))
 		}
-		return tc_ntResult{ok: true, right: true, value: tc_ntConstrainedType(constraints, body.value)}
+		return tc_ntResult{ok: true, right: true, value: t.mkConstrainedType(constraints, body.value)}
 	}
 	return tc_ntResult{}
 }
@@ -850,17 +1111,33 @@ func tc_decodeTypeTableNative(raw tcCursor) gopurs_runtime.Value {
 	} else {
 		scratch.argsSlab = scratch.argsSlab[:0]
 	}
+	if cap(scratch.fieldRefSlab) < 32 {
+		scratch.fieldRefSlab = make([]tc_ntFieldRef, 0, 32)
+	} else {
+		scratch.fieldRefSlab = scratch.fieldRefSlab[:0]
+	}
+	if cap(scratch.conRefSlab) < 32 {
+		scratch.conRefSlab = make([]tc_ntConstraintRef, 0, 32)
+	} else {
+		scratch.conRefSlab = scratch.conRefSlab[:0]
+	}
 	table := &tc_ntTable{
-		refs:     scratch.refs,
-		pending:  scratch.pending,
-		state:    scratch.state,
-		argsSlab: scratch.argsSlab,
-		values:   make([]gopurs_runtime.Value, count),
+		refs:         scratch.refs,
+		pending:      scratch.pending,
+		state:        scratch.state,
+		argsSlab:     scratch.argsSlab,
+		fieldRefSlab: scratch.fieldRefSlab,
+		conRefSlab:   scratch.conRefSlab,
+		values:       make([]gopurs_runtime.Value, count),
 	}
 	defer func() {
 		clear(scratch.refs)
+		clear(table.fieldRefSlab)
+		clear(table.conRefSlab)
 		scratch.argsSlab = table.argsSlab[:0]
-		if cap(scratch.refs) <= 1<<18 && cap(scratch.pending) <= 1<<18 && cap(scratch.state) <= 1<<18 && cap(scratch.argsSlab) <= 1<<19 {
+		scratch.fieldRefSlab = table.fieldRefSlab[:0]
+		scratch.conRefSlab = table.conRefSlab[:0]
+		if cap(scratch.refs) <= 1<<18 && cap(scratch.pending) <= 1<<18 && cap(scratch.state) <= 1<<18 && cap(scratch.argsSlab) <= 1<<19 && cap(scratch.fieldRefSlab) <= 1<<17 && cap(scratch.conRefSlab) <= 1<<17 {
 			tc_ntTableScratchPool.Put(scratch)
 		}
 	}()
@@ -1113,6 +1390,19 @@ func tc_ndMeta(raw tcCursor) (gopurs_runtime.Value, *tc_ndFailure) {
 	return gopurs_runtime.Value{}, tc_ndPublic("Meta")
 }
 
+var (
+	tc_cndKeysAnn             = gopurs_runtime.InternRecordKeys4("meta", "sourceUsage", "span", "type")
+	tc_cndKeysSourceBindingId = gopurs_runtime.InternRecordKeys2("bindingId", "moduleName")
+	tc_cndKeysBindingUsage    = gopurs_runtime.InternRecordKeys3("binding", "hasEscapingUseContext", "maxUses")
+	tc_cndKeysVariableUse     = gopurs_runtime.InternRecordKeys2("binding", "lastLocalUse")
+	tc_cndKeysSourceUsage     = gopurs_runtime.InternRecordKeys2("bindingUsage", "variableUse")
+	tc_cndKeysPos             = gopurs_runtime.InternRecordKeys2("column", "line")
+	tc_cndKeysSpan            = gopurs_runtime.InternRecordKeys3("end", "path", "start")
+	tc_cndKeysDataCtor        = gopurs_runtime.InternRecordKeys2("fields", "name")
+	tc_cndKeysDataDecl        = gopurs_runtime.InternRecordKeys3("constructors", "name", "vars")
+	tc_cndKeysClassDecl       = gopurs_runtime.InternRecordKeys4("methods", "name", "superclasses", "vars")
+)
+
 // tc_ndSourceBindingId mirrors decodeSourceBindingId.
 func tc_ndSourceBindingId(moduleName string, raw tcCursor) (gopurs_runtime.Value, *tc_ndFailure) {
 	number, failure := tc_ndNumber(tc_ndReify(raw))
@@ -1123,7 +1413,7 @@ func tc_ndSourceBindingId(moduleName string, raw tcCursor) (gopurs_runtime.Value
 	if float64(bindingID) != number || bindingID < -2147483648 || bindingID > 2147483647 || bindingID < 0 {
 		return gopurs_runtime.Value{}, tc_ndPublic("nonnegative source bindingId within Int range")
 	}
-	return gopurs_runtime.RecordDict2("bindingId", "moduleName", gopurs_runtime.Int(bindingID), gopurs_runtime.Str(moduleName)), nil
+	return gopurs_runtime.RecordShape2(tc_cndKeysSourceBindingId, gopurs_runtime.Int(bindingID), gopurs_runtime.Str(moduleName)), nil
 }
 
 // tc_ndUsageBound mirrors decodeUsageBound: a non-negative integral number is
@@ -1176,7 +1466,7 @@ func tc_ndBindingUsage(moduleName string, raw tcCursor) (gopurs_runtime.Value, *
 	if failure != nil {
 		return gopurs_runtime.Value{}, failure
 	}
-	return gopurs_runtime.RecordDict3("binding", "hasEscapingUseContext", "maxUses", binding, escaping, maxUses), nil
+	return gopurs_runtime.RecordShape3(tc_cndKeysBindingUsage, binding, escaping, maxUses), nil
 }
 
 // tc_ndVariableUse mirrors decodeVariableUse.
@@ -1204,7 +1494,7 @@ func tc_ndVariableUse(moduleName string, raw tcCursor) (gopurs_runtime.Value, *t
 	if failure != nil {
 		return gopurs_runtime.Value{}, failure
 	}
-	return gopurs_runtime.RecordDict2("binding", "lastLocalUse", binding, lastLocalUse), nil
+	return gopurs_runtime.RecordShape2(tc_cndKeysVariableUse, binding, lastLocalUse), nil
 }
 
 // tc_ndSourceUsage mirrors decodeSourceUsage.
@@ -1224,7 +1514,7 @@ func tc_ndSourceUsage(moduleName string, obj tc_ntObject) (gopurs_runtime.Value,
 	if bindingUsage.UnsafePtr == nil && variableUse.UnsafePtr == nil {
 		return tc_ndNothing(), nil
 	}
-	return tc_ntJust(gopurs_runtime.RecordDict2("bindingUsage", "variableUse", bindingUsage, variableUse)), nil
+	return tc_ntJust(gopurs_runtime.RecordShape2(tc_cndKeysSourceUsage, bindingUsage, variableUse)), nil
 }
 
 // DecodeAnnWithUsageImpl mirrors decodeAnnWithUsage. The PureScript fallback
@@ -1432,59 +1722,533 @@ func tc_cndElements(raw tcCursor) tcArray {
 
 func tc_cndIsNull(raw tcCursor) bool { return raw.kind() == 'n' }
 
-// ---- getField / getFieldOptional' / decodeArray ----
+type tc_cndPathFrame struct {
+	isIndex bool
+	key     string
+	index   int64
+}
 
-func tc_cndFieldOf(obj tc_ntObject, key string, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
+var (
+	tc_cndJustMetaIsNewtype      = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsNewtype}})}
+	tc_cndJustMetaIsTypeClass    = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsTypeClass}})}
+	tc_cndJustMetaIsForeign      = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsForeign}})}
+	tc_cndJustMetaIsWhere        = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsWhere}})}
+	tc_cndJustMetaIsSyntheticApp = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsSyntheticApp}})}
+	tc_cndJustBoolTrue           = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Bool(true)})}
+	tc_cndJustBoolFalse          = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, gopurs_runtime.Bool(false)})}
+	tc_cndJustSmallIntSlots      = [16]Constructor_Data_Maybe_Just[gopurs_runtime.Value]{
+		{1, gopurs_runtime.Int(0)}, {1, gopurs_runtime.Int(1)}, {1, gopurs_runtime.Int(2)}, {1, gopurs_runtime.Int(3)},
+		{1, gopurs_runtime.Int(4)}, {1, gopurs_runtime.Int(5)}, {1, gopurs_runtime.Int(6)}, {1, gopurs_runtime.Int(7)},
+		{1, gopurs_runtime.Int(8)}, {1, gopurs_runtime.Int(9)}, {1, gopurs_runtime.Int(10)}, {1, gopurs_runtime.Int(11)},
+		{1, gopurs_runtime.Int(12)}, {1, gopurs_runtime.Int(13)}, {1, gopurs_runtime.Int(14)}, {1, gopurs_runtime.Int(15)},
+	}
+)
+
+// tc_cndCtx holds per-decode path frames (so the happy path uses zero defer/recover
+// and zero closures) plus call-local slab chunks for high-frequency AST nodes.
+type tc_cndCtx struct {
+	moduleName string
+	typeTable  []gopurs_runtime.Value
+	typeJusts  []Constructor_Data_Maybe_Just[gopurs_runtime.Value]
+	emptySpan  gopurs_runtime.Value
+	path       [64]tc_cndPathFrame
+	depth      int
+	overflow   []tc_cndPathFrame
+
+	justChunk  []Constructor_Data_Maybe_Just[gopurs_runtime.Value]
+	justStrCh  []Constructor_Data_Maybe_Just[string]
+	qualChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]
+	rec2Chunk  []gopurs_runtime.RecordData2
+	rec3Chunk  []gopurs_runtime.RecordData3
+	rec4Chunk  []gopurs_runtime.RecordData4
+	varChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprVar[gopurs_runtime.Value]
+	appChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprApp[gopurs_runtime.Value]
+	absChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAbs[gopurs_runtime.Value]
+	litChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLit[gopurs_runtime.Value]
+	tappChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprTypeApp[gopurs_runtime.Value]
+	accChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAccessor[gopurs_runtime.Value]
+	caseChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprCase[gopurs_runtime.Value]
+	letChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLet[gopurs_runtime.Value]
+	bindChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value]
+	nonRecCh   []Constructor_PureScript_Backend_Optimizer_CoreFn_NonRec[gopurs_runtime.Value]
+	altChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value]
+	uncChunk   []Constructor_PureScript_Backend_Optimizer_CoreFn_Unconditional[gopurs_runtime.Value]
+	bvarChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_BinderVar[gopurs_runtime.Value]
+	bnullChunk []Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNull[gopurs_runtime.Value]
+	bctorChunk []Constructor_PureScript_Backend_Optimizer_CoreFn_BinderConstructor[gopurs_runtime.Value]
+	valHdrs    [][]gopurs_runtime.Value
+	valSlab    []gopurs_runtime.Value
+}
+
+func (c *tc_cndCtx) pushKey(key string) {
+	if c.depth < len(c.path) {
+		c.path[c.depth] = tc_cndPathFrame{key: key}
+	} else {
+		c.overflow = append(c.overflow, tc_cndPathFrame{key: key})
+	}
+	c.depth++
+}
+
+func (c *tc_cndCtx) pushIndex(index int64) {
+	if c.depth < len(c.path) {
+		c.path[c.depth] = tc_cndPathFrame{isIndex: true, index: index}
+	} else {
+		c.overflow = append(c.overflow, tc_cndPathFrame{isIndex: true, index: index})
+	}
+	c.depth++
+}
+
+func (c *tc_cndCtx) pop() {
+	c.depth--
+	if c.depth >= len(c.path) {
+		c.overflow = c.overflow[:c.depth-len(c.path)]
+	}
+}
+
+func (c *tc_cndCtx) wrapFrom(saved int, err gopurs_runtime.Value) gopurs_runtime.Value {
+	for i := c.depth - 1; i >= saved; i-- {
+		var f tc_cndPathFrame
+		if i < len(c.path) {
+			f = c.path[i]
+		} else {
+			f = c.overflow[i-len(c.path)]
+		}
+		if f.isIndex {
+			err = tc_ntAtIndex(f.index, err)
+		} else {
+			err = tc_ntAtKey(f.key, err)
+		}
+	}
+	c.depth = saved
+	if saved < len(c.path) {
+		c.overflow = c.overflow[:0]
+	} else {
+		c.overflow = c.overflow[:saved-len(c.path)]
+	}
+	return err
+}
+
+func (c *tc_cndCtx) try(run func() gopurs_runtime.Value) (result gopurs_runtime.Value, failure *tc_cndFailure) {
+	saved := c.depth
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if captured, ok := recovered.(tc_cndFailure); ok {
+				failure = &tc_cndFailure{err: c.wrapFrom(saved, captured.err)}
+				return
+			}
+			panic(recovered)
+		}
+	}()
+	return run(), nil
+}
+
+func (c *tc_cndCtx) alt(first func() gopurs_runtime.Value, second func() gopurs_runtime.Value) gopurs_runtime.Value {
+	if value, failure := c.try(first); failure == nil {
+		return value
+	}
+	return second()
+}
+
+func (c *tc_cndCtx) just(value gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.justChunk) == 0 {
+		c.justChunk = make([]Constructor_Data_Maybe_Just[gopurs_runtime.Value], 32)
+	}
+	slot := &c.justChunk[0]
+	c.justChunk = c.justChunk[1:]
+	*slot = Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, value}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) justBool(b bool) gopurs_runtime.Value {
+	if b {
+		return tc_cndJustBoolTrue
+	}
+	return tc_cndJustBoolFalse
+}
+
+func (c *tc_cndCtx) justInt(v int64) gopurs_runtime.Value {
+	if uint64(v) < uint64(len(tc_cndJustSmallIntSlots)) {
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&tc_cndJustSmallIntSlots[v])}
+	}
+	return c.just(gopurs_runtime.Int(v))
+}
+
+func (c *tc_cndCtx) justString(value string) *Constructor_Data_Maybe_Just[string] {
+	if len(c.justStrCh) == 0 {
+		c.justStrCh = make([]Constructor_Data_Maybe_Just[string], 32)
+	}
+	slot := &c.justStrCh[0]
+	c.justStrCh = c.justStrCh[1:]
+	*slot = Constructor_Data_Maybe_Just[string]{1, value}
+	return slot
+}
+
+func (c *tc_cndCtx) mkQualified(mod *Constructor_Data_Maybe_Just[string], ident string) *Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string] {
+	if len(c.qualChunk) == 0 {
+		c.qualChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string], 64)
+	}
+	slot := &c.qualChunk[0]
+	c.qualChunk = c.qualChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]{1, mod, ident}
+	return slot
+}
+
+func (c *tc_cndCtx) rec2(keys *gopurs_runtime.RecordKeys2, v0, v1 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.rec2Chunk) == 0 {
+		c.rec2Chunk = make([]gopurs_runtime.RecordData2, 32)
+	}
+	slot := &c.rec2Chunk[0]
+	c.rec2Chunk = c.rec2Chunk[1:]
+	*slot = gopurs_runtime.RecordData2{RecordKeys2: keys, V0: v0, V1: v1}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord2, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) rec3(keys *gopurs_runtime.RecordKeys3, v0, v1, v2 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.rec3Chunk) == 0 {
+		c.rec3Chunk = make([]gopurs_runtime.RecordData3, 16)
+	}
+	slot := &c.rec3Chunk[0]
+	c.rec3Chunk = c.rec3Chunk[1:]
+	*slot = gopurs_runtime.RecordData3{RecordKeys3: keys, V0: v0, V1: v1, V2: v2}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord3, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) rec4(keys *gopurs_runtime.RecordKeys4, v0, v1, v2, v3 gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.rec4Chunk) == 0 {
+		c.rec4Chunk = make([]gopurs_runtime.RecordData4, 64)
+	}
+	slot := &c.rec4Chunk[0]
+	c.rec4Chunk = c.rec4Chunk[1:]
+	*slot = gopurs_runtime.RecordData4{RecordKeys4: keys, V0: v0, V1: v1, V2: v2, V3: v3}
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeRecord4, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) allocValues(n int) []gopurs_runtime.Value {
+	if n == 0 {
+		return nil
+	}
+	if n <= 16 {
+		if len(c.valSlab) < n {
+			c.valSlab = make([]gopurs_runtime.Value, 64)
+		}
+		out := c.valSlab[:n:n]
+		c.valSlab = c.valSlab[n:]
+		return out
+	}
+	return make([]gopurs_runtime.Value, n)
+}
+
+func (c *tc_cndCtx) arrayValue(items []gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(items) == 0 {
+		return gopurs_runtime.Array(nil)
+	}
+	if len(c.valHdrs) == 0 {
+		c.valHdrs = make([][]gopurs_runtime.Value, 32)
+	}
+	hdr := &c.valHdrs[0]
+	c.valHdrs = c.valHdrs[1:]
+	*hdr = items
+	return gopurs_runtime.Value{Type: gopurs_runtime.TypeArray, UnsafePtr: unsafe.Pointer(hdr)}
+}
+
+func (c *tc_cndCtx) mkExprVar(ann gopurs_runtime.Value, qual *Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]) gopurs_runtime.Value {
+	if len(c.varChunk) == 0 {
+		c.varChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprVar[gopurs_runtime.Value], 64)
+	}
+	slot := &c.varChunk[0]
+	c.varChunk = c.varChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprVar[gopurs_runtime.Value]{1, ann, qual}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprVar, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprApp(ann, fn, arg gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.appChunk) == 0 {
+		c.appChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprApp[gopurs_runtime.Value], 64)
+	}
+	slot := &c.appChunk[0]
+	c.appChunk = c.appChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprApp[gopurs_runtime.Value]{1, ann, fn, arg}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprApp, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprAbs(ann gopurs_runtime.Value, arg string, body gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.absChunk) == 0 {
+		c.absChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAbs[gopurs_runtime.Value], 32)
+	}
+	slot := &c.absChunk[0]
+	c.absChunk = c.absChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAbs[gopurs_runtime.Value]{1, ann, arg, body}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprAbs, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprLit(ann, lit gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.litChunk) == 0 {
+		c.litChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLit[gopurs_runtime.Value], 32)
+	}
+	slot := &c.litChunk[0]
+	c.litChunk = c.litChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLit[gopurs_runtime.Value]{1, ann, lit}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprLit, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprTypeApp(ann, inner, typ gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.tappChunk) == 0 {
+		c.tappChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprTypeApp[gopurs_runtime.Value], 32)
+	}
+	slot := &c.tappChunk[0]
+	c.tappChunk = c.tappChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprTypeApp[gopurs_runtime.Value]{1, ann, inner, typ}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprTypeApp, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprAccessor(ann, inner gopurs_runtime.Value, field string) gopurs_runtime.Value {
+	if len(c.accChunk) == 0 {
+		c.accChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAccessor[gopurs_runtime.Value], 16)
+	}
+	slot := &c.accChunk[0]
+	c.accChunk = c.accChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAccessor[gopurs_runtime.Value]{1, ann, inner, field}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprAccessor, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprCase(ann gopurs_runtime.Value, values []gopurs_runtime.Value, alts []*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value]) gopurs_runtime.Value {
+	if len(c.caseChunk) == 0 {
+		c.caseChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprCase[gopurs_runtime.Value], 16)
+	}
+	slot := &c.caseChunk[0]
+	c.caseChunk = c.caseChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprCase[gopurs_runtime.Value]{1, ann, values, alts}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprCase, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkExprLet(ann gopurs_runtime.Value, binds []gopurs_runtime.Value, body gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.letChunk) == 0 {
+		c.letChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLet[gopurs_runtime.Value], 16)
+	}
+	slot := &c.letChunk[0]
+	c.letChunk = c.letChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLet[gopurs_runtime.Value]{1, ann, binds, body}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprLet, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkBinding(ann gopurs_runtime.Value, ident string, expr gopurs_runtime.Value) *Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value] {
+	if len(c.bindChunk) == 0 {
+		c.bindChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value], 32)
+	}
+	slot := &c.bindChunk[0]
+	c.bindChunk = c.bindChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value]{1, ann, ident, expr}
+	return slot
+}
+
+func (c *tc_cndCtx) mkNonRec(b *Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value]) gopurs_runtime.Value {
+	if len(c.nonRecCh) == 0 {
+		c.nonRecCh = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_NonRec[gopurs_runtime.Value], 32)
+	}
+	slot := &c.nonRecCh[0]
+	c.nonRecCh = c.nonRecCh[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_NonRec[gopurs_runtime.Value]{1, b}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagNonRec, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkCaseAlt(binders []gopurs_runtime.Value, result gopurs_runtime.Value) *Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value] {
+	if len(c.altChunk) == 0 {
+		c.altChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value], 16)
+	}
+	slot := &c.altChunk[0]
+	c.altChunk = c.altChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value]{1, binders, result}
+	return slot
+}
+
+func (c *tc_cndCtx) mkUnconditional(expr gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.uncChunk) == 0 {
+		c.uncChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_Unconditional[gopurs_runtime.Value], 16)
+	}
+	slot := &c.uncChunk[0]
+	c.uncChunk = c.uncChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_Unconditional[gopurs_runtime.Value]{1, expr}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagUnconditional, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkBinderVar(ann gopurs_runtime.Value, ident string) gopurs_runtime.Value {
+	if len(c.bvarChunk) == 0 {
+		c.bvarChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_BinderVar[gopurs_runtime.Value], 32)
+	}
+	slot := &c.bvarChunk[0]
+	c.bvarChunk = c.bvarChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_BinderVar[gopurs_runtime.Value]{1, ann, ident}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderVar, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkBinderNull(ann gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.bnullChunk) == 0 {
+		c.bnullChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNull[gopurs_runtime.Value], 16)
+	}
+	slot := &c.bnullChunk[0]
+	c.bnullChunk = c.bnullChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNull[gopurs_runtime.Value]{1, ann}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderNull, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (c *tc_cndCtx) mkBinderConstructor(ann gopurs_runtime.Value, tyn, con *Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string], binders []gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(c.bctorChunk) == 0 {
+		c.bctorChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_BinderConstructor[gopurs_runtime.Value], 16)
+	}
+	slot := &c.bctorChunk[0]
+	c.bctorChunk = c.bctorChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_BinderConstructor[gopurs_runtime.Value]{1, ann, tyn, con, binders}
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderConstructor, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func tc_cndTagField(obj tc_ntObject, key string) (string, bool) {
 	raw, present := obj.Lookup(key)
 	if !present {
-		tc_cndFailValue(tc_ntAtKey(key, tc_ntMissingValue()))
+		return "", false
 	}
-	value, failure := tc_cndTry(func() gopurs_runtime.Value { return decode(raw) })
-	if failure != nil {
-		tc_cndFailValue(tc_ntAtKey(key, failure.err))
+	value, ok := raw.borrowedText()
+	if !ok {
+		tc_cndFail("String")
 	}
+	return value, true
+}
+
+func (c *tc_cndCtx) tagField(obj tc_ntObject, key string) string {
+	c.pushKey(key)
+	s, ok := tc_cndTagField(obj, key)
+	if !ok {
+		tc_cndFailValue(tc_ntMissingValue())
+	}
+	c.pop()
+	return s
+}
+
+func (c *tc_cndCtx) stringField(obj tc_ntObject, key string) string {
+	raw, present := obj.Lookup(key)
+	if !present {
+		c.pushKey(key)
+		tc_cndFailValue(tc_ntMissingValue())
+	}
+	c.pushKey(key)
+	s := tc_cndString(raw)
+	c.pop()
+	return s
+}
+
+func (c *tc_cndCtx) intField(obj tc_ntObject, key string) int64 {
+	raw, present := obj.Lookup(key)
+	if !present {
+		c.pushKey(key)
+		tc_cndFailValue(tc_ntMissingValue())
+	}
+	c.pushKey(key)
+	v := tc_cndInt(raw)
+	c.pop()
+	return v
+}
+
+func (c *tc_cndCtx) boolField(obj tc_ntObject, key string) bool {
+	raw, present := obj.Lookup(key)
+	if !present {
+		c.pushKey(key)
+		tc_cndFailValue(tc_ntMissingValue())
+	}
+	c.pushKey(key)
+	v := tc_cndBoolean(raw)
+	c.pop()
+	return v
+}
+
+func (c *tc_cndCtx) reqField(obj tc_ntObject, key string) tcCursor {
+	raw, present := obj.Lookup(key)
+	if !present {
+		c.pushKey(key)
+		tc_cndFailValue(tc_ntMissingValue())
+	}
+	return raw
+}
+
+func (c *tc_cndCtx) fieldOf(obj tc_ntObject, key string, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
+	raw := c.reqField(obj, key)
+	c.pushKey(key)
+	value := decode(raw)
+	c.pop()
 	return value
 }
 
-func tc_cndOptionalFieldOf(obj tc_ntObject, key string, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
+func (c *tc_cndCtx) optionalFieldOf(obj tc_ntObject, key string, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
 	raw, present := obj.Lookup(key)
 	if !present || tc_cndIsNull(raw) {
 		return tc_cndNothing()
 	}
-	value, failure := tc_cndTry(func() gopurs_runtime.Value { return decode(raw) })
-	if failure != nil {
-		tc_cndFailValue(tc_ntAtKey(key, failure.err))
-	}
-	return tc_cndJust(value)
+	c.pushKey(key)
+	value := decode(raw)
+	c.pop()
+	return c.just(value)
 }
 
-func tc_cndArrayOfField(obj tc_ntObject, key string, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
-	return tc_cndFieldOf(obj, key, func(raw tcCursor) gopurs_runtime.Value {
-		return tc_cndArrayDecode(raw, decode)
-	})
-}
-
-// tc_cndArrayDecode mirrors decodeArray: first error wins, wrapped in AtIndex.
-func tc_cndArrayDecode(raw tcCursor, decode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
+func (c *tc_cndCtx) arrayDecode(raw tcCursor, decode func(tcCursor) gopurs_runtime.Value) []gopurs_runtime.Value {
 	elements := tc_cndElements(raw)
-	out := make([]gopurs_runtime.Value, 0, elements.count)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := c.allocValues(n)
 	for cursorLoop := elements.iter(); cursorLoop.more(); {
 		index, element := cursorLoop.next()
-		value, failure := tc_cndTry(func() gopurs_runtime.Value { return decode(element) })
-		if failure != nil {
-			tc_cndFailValue(gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, int64(index), failure.err})})
-		}
-		out = append(out, value)
+		c.pushIndex(int64(index))
+		out[index] = decode(element)
+		c.pop()
 	}
-	return gopurs_runtime.Array(out)
+	return out
 }
 
-// tc_cndAlt mirrors alt: try the first decoder, otherwise the second.
-func tc_cndAlt(first func() gopurs_runtime.Value, second func() gopurs_runtime.Value) gopurs_runtime.Value {
-	if value, failure := tc_cndTry(first); failure == nil {
-		return value
+func (c *tc_cndCtx) stringArrayDecode(raw tcCursor) []string {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
 	}
-	return second()
+	out := make([]string, n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = tc_cndString(element)
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) stringLitArrayDecode(raw tcCursor) []string {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]string, n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = tc_cndStringLiteralValue(c, element).StrVal()
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) intArrayDecode(raw tcCursor) []int64 {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]int64, n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = tc_cndInt(element)
+		c.pop()
+	}
+	return out
 }
 
 // ---- leaf decoders ----
@@ -1526,33 +2290,23 @@ func tc_cndIdent(raw tcCursor) gopurs_runtime.Value {
 	return gopurs_runtime.Str(tc_cndString(raw))
 }
 
-func tc_cndQualified(raw tcCursor, nameDecode func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
+func (c *tc_cndCtx) qualified(raw tcCursor) *Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string] {
 	obj := tc_cndObject(raw)
 	var maybe *Constructor_Data_Maybe_Just[string]
 	if rawModule, present := obj.Lookup("moduleName"); present && !tc_cndIsNull(rawModule) {
 		name := tc_cndModuleName(rawModule)
-		maybe = &Constructor_Data_Maybe_Just[string]{1, name}
+		maybe = c.justString(name)
 	}
-	rawIdentifier, present := obj.Lookup("identifier")
-	if !present {
-		tc_cndFailValue(tc_ntAtKey("identifier", tc_ntMissingValue()))
-	}
-	if identifier, ok := rawIdentifier.text(); ok {
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagQualified, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]{1, maybe, identifier})}
-	}
-	identifier, failure := tc_cndTryString(func() string { return nameDecode(rawIdentifier).StrVal() })
-	if failure != nil {
-		tc_cndFailValue(tc_ntAtKey("identifier", failure.err))
-	}
-	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagQualified, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]{1, maybe, identifier})}
+	identifier := c.stringField(obj, "identifier")
+	return c.mkQualified(maybe, identifier)
 }
 
-func tc_cndStringLiteralValue(raw tcCursor) gopurs_runtime.Value {
+func tc_cndStringLiteralValue(ctx *tc_cndCtx, raw tcCursor) gopurs_runtime.Value {
 	if value, ok := raw.text(); ok {
 		return gopurs_runtime.Str(value)
 	}
 	// map fromCodePointArray (decodeCodePointArray json), otherwise StringLiteral.
-	if value, failure := tc_cndTry(func() gopurs_runtime.Value {
+	if value, failure := ctx.try(func() gopurs_runtime.Value {
 		var builder strings.Builder
 		var indexedElements []tcCursor
 		for cursorLoop := tc_cndElements(raw).iter(); cursorLoop.more(); {
@@ -1560,7 +2314,7 @@ func tc_cndStringLiteralValue(raw tcCursor) gopurs_runtime.Value {
 			indexedElements = append(indexedElements, element)
 		}
 		for index := 0; index < len(indexedElements); index++ {
-			if _, failure := tc_cndTry(func() gopurs_runtime.Value {
+			if _, failure := ctx.try(func() gopurs_runtime.Value {
 				codePoint := tc_cndInt(indexedElements[index])
 				if codePoint < 0 || codePoint > 0x10FFFF {
 					tc_cndFail("CodePoint")
@@ -1570,7 +2324,7 @@ func tc_cndStringLiteralValue(raw tcCursor) gopurs_runtime.Value {
 				// isolated surrogates as WTF-8 (see tc_appendWTF8Json).
 				if codePoint >= 0xD800 && codePoint <= 0xDBFF && index+1 < len(indexedElements) {
 					next := int64(0)
-					if _, nextFailure := tc_cndTry(func() gopurs_runtime.Value {
+					if _, nextFailure := ctx.try(func() gopurs_runtime.Value {
 						next = tc_cndInt(indexedElements[index+1])
 						return gopurs_runtime.Value{}
 					}); nextFailure == nil && next >= 0xDC00 && next <= 0xDFFF {
@@ -1619,62 +2373,152 @@ func tc_cndCharValue(raw tcCursor) gopurs_runtime.Value {
 	return gopurs_runtime.Str(text)
 }
 
-func tc_cndBooleanValue(raw tcCursor) gopurs_runtime.Value {
-	return gopurs_runtime.Bool(tc_cndBoolean(raw))
-}
-
-func tc_cndNumberValue(raw tcCursor) gopurs_runtime.Value {
-	return gopurs_runtime.Float(tc_cndNumber(raw))
-}
-
-func tc_cndIntValue(raw tcCursor) gopurs_runtime.Value {
-	return gopurs_runtime.Int(tc_cndInt(raw))
-}
-
 // ---- annotations ----
 
-func tc_cndEmptySpan() gopurs_runtime.Value {
-	return Get_PureScript_Backend_Optimizer_CoreFn_emptySpan()
-}
-
-func tc_cndMetaValue(raw tcCursor) gopurs_runtime.Value {
-	value, failure := tc_ndMeta(raw)
-	if failure != nil {
-		tc_cndFailValue(failure.err)
+func (c *tc_cndCtx) justMetaValue(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	kind := c.tagField(obj, "metaType")
+	switch kind {
+	case "IsConstructor":
+		rawCT := c.reqField(obj, "constructorType")
+		c.pushKey("constructorType")
+		ctName := tc_cndString(rawCT)
+		var ctTag uint32
+		switch ctName {
+		case "ProductType":
+			ctTag = tc_ndTagProductType
+		case "SumType":
+			ctTag = tc_ndTagSumType
+		default:
+			tc_cndFail("ConstructorType")
+		}
+		c.pop()
+		rawIdents := c.reqField(obj, "identifiers")
+		c.pushKey("identifiers")
+		identifiers := c.stringArrayDecode(rawIdents)
+		c.pop()
+		return c.just(gopurs_runtime.Value{Type: 9, IntVal: tc_ndTagMetaIsConstructor, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_IsConstructor{1, ctTag, identifiers})})
+	case "IsNewtype":
+		return tc_cndJustMetaIsNewtype
+	case "IsTypeClassConstructor":
+		return tc_cndJustMetaIsTypeClass
+	case "IsForeign":
+		return tc_cndJustMetaIsForeign
+	case "IsWhere":
+		return tc_cndJustMetaIsWhere
+	case "IsSyntheticApp":
+		return tc_cndJustMetaIsSyntheticApp
 	}
-	return value
+	tc_cndFail("Meta")
+	return gopurs_runtime.Value{}
 }
 
-func tc_cndTypeField(typeTable []gopurs_runtime.Value, obj tc_ntObject) gopurs_runtime.Value {
+func (c *tc_cndCtx) sourceBindingIdField(obj tc_ntObject, key string) gopurs_runtime.Value {
+	raw := c.reqField(obj, key)
+	c.pushKey(key)
+	number := tc_cndNumber(raw)
+	bindingID := int64(number)
+	if float64(bindingID) != number || bindingID < 0 || bindingID > 2147483647 {
+		tc_cndFail("nonnegative source bindingId within Int range")
+	}
+	c.pop()
+	return c.rec2(tc_cndKeysSourceBindingId, gopurs_runtime.Int(bindingID), gopurs_runtime.Str(c.moduleName))
+}
+
+func (c *tc_cndCtx) bindingUsage(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	binding := c.sourceBindingIdField(obj, "bindingId")
+	maxUses := tc_cndNothing()
+	if rawMax, present := obj.Lookup("maxUses"); present && !tc_cndIsNull(rawMax) {
+		c.pushKey("maxUses")
+		number := tc_cndNumber(rawMax)
+		if !tc_ndNonNegativeBound(number) {
+			tc_cndFail("nonnegative integral maxUses")
+		}
+		v := int64(number)
+		if float64(v) == number && v <= 2147483647 {
+			maxUses = c.justInt(v)
+		}
+		c.pop()
+	}
+	escaping := tc_cndNothing()
+	if rawEsc, present := obj.Lookup("hasEscapingUseContext"); present && !tc_cndIsNull(rawEsc) {
+		c.pushKey("hasEscapingUseContext")
+		escaping = c.justBool(tc_cndBoolean(rawEsc))
+		c.pop()
+	}
+	return c.rec3(tc_cndKeysBindingUsage, binding, escaping, maxUses)
+}
+
+func (c *tc_cndCtx) variableUse(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	binding := c.sourceBindingIdField(obj, "bindingId")
+	lastLocalUse := tc_cndNothing()
+	if rawLast, present := obj.Lookup("lastLocalUse"); present && !tc_cndIsNull(rawLast) {
+		c.pushKey("lastLocalUse")
+		if !tc_cndBoolean(rawLast) {
+			tc_cndFail("lastLocalUse true or null")
+		}
+		lastLocalUse = tc_cndJustBoolTrue
+		c.pop()
+	}
+	return c.rec2(tc_cndKeysVariableUse, binding, lastLocalUse)
+}
+
+func (c *tc_cndCtx) sourceUsage(obj tc_ntObject) gopurs_runtime.Value {
+	bindingUsage := tc_cndNothing()
+	if rawBU, present := obj.Lookup("bindingUsage"); present && !tc_cndIsNull(rawBU) {
+		c.pushKey("bindingUsage")
+		bindingUsage = c.just(c.bindingUsage(rawBU))
+		c.pop()
+	}
+	variableUse := tc_cndNothing()
+	if rawVU, present := obj.Lookup("variableUse"); present && !tc_cndIsNull(rawVU) {
+		c.pushKey("variableUse")
+		variableUse = c.just(c.variableUse(rawVU))
+		c.pop()
+	}
+	if bindingUsage.UnsafePtr == nil && variableUse.UnsafePtr == nil {
+		return tc_cndNothing()
+	}
+	return c.just(c.rec2(tc_cndKeysSourceUsage, bindingUsage, variableUse))
+}
+
+func (c *tc_cndCtx) typeField(obj tc_ntObject) gopurs_runtime.Value {
 	rawType, present := obj.Lookup("type")
 	if !present || tc_cndIsNull(rawType) {
 		return tc_cndNothing()
 	}
 	typeID := tc_cndInt(rawType)
-	if typeID >= 0 && typeID < int64(len(typeTable)) {
-		return tc_cndJust(typeTable[typeID])
+	if typeID >= 0 && typeID < int64(len(c.typeJusts)) {
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagJust, UnsafePtr: unsafe.Pointer(&c.typeJusts[typeID])}
 	}
 	return tc_cndNothing()
 }
 
-func tc_cndAnn(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) ann(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	meta := tc_cndOptionalFieldOf(obj, "meta", tc_cndMetaValue)
-	typeValue := tc_cndTypeField(typeTable, obj)
-	return gopurs_runtime.RecordDict4("meta", "sourceUsage", "span", "type",
-		meta, tc_cndNothing(), tc_cndEmptySpan(), typeValue)
+	meta := tc_cndNothing()
+	if rawMeta, present := obj.Lookup("meta"); present && !tc_cndIsNull(rawMeta) {
+		c.pushKey("meta")
+		meta = c.justMetaValue(rawMeta)
+		c.pop()
+	}
+	typeValue := c.typeField(obj)
+	return c.rec4(tc_cndKeysAnn, meta, tc_cndNothing(), c.emptySpan, typeValue)
 }
 
-func tc_cndAnnWithUsage(moduleName string, typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) annWithUsage(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	meta := tc_cndOptionalFieldOf(obj, "meta", tc_cndMetaValue)
-	typeValue := tc_cndTypeField(typeTable, obj)
-	usage, failure := tc_ndSourceUsage(moduleName, obj)
-	if failure != nil {
-		tc_cndFailValue(failure.err)
+	meta := tc_cndNothing()
+	if rawMeta, present := obj.Lookup("meta"); present && !tc_cndIsNull(rawMeta) {
+		c.pushKey("meta")
+		meta = c.justMetaValue(rawMeta)
+		c.pop()
 	}
-	return gopurs_runtime.RecordDict4("meta", "sourceUsage", "span", "type",
-		meta, usage, tc_cndEmptySpan(), typeValue)
+	typeValue := c.typeField(obj)
+	usage := c.sourceUsage(obj)
+	return c.rec4(tc_cndKeysAnn, meta, usage, c.emptySpan, typeValue)
 }
 
 // Coupling: this calls the generated PureScript decodeSourceSpan and converts
@@ -1689,266 +2533,484 @@ func tc_cndSourceSpan(path string, raw tcCursor) gopurs_runtime.Value {
 	if !result.V2 {
 		tc_cndFailValue(result.V0)
 	}
-	position := func(column, line int64) gopurs_runtime.Value {
-		return gopurs_runtime.RecordDict2("column", "line", gopurs_runtime.Int(column), gopurs_runtime.Int(line))
-	}
-	return gopurs_runtime.RecordDict3("end", "path", "start",
-		position(result.V1.end.column, result.V1.end.line),
-		gopurs_runtime.Str(result.V1.path),
-		position(result.V1.start.column, result.V1.start.line))
+	start := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.start.column), gopurs_runtime.Int(result.V1.start.line))
+	end := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.end.column), gopurs_runtime.Int(result.V1.end.line))
+	return gopurs_runtime.RecordShape3(tc_cndKeysSpan, end, gopurs_runtime.Str(result.V1.path), start)
 }
 
 // ---- expressions ----
 
-type tc_cndAnnDecoder func(tcCursor) gopurs_runtime.Value
-
-func tc_cndExpr(typeTable []gopurs_runtime.Value, decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) expr(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	ann := tc_cndFieldOf(obj, "annotation", decAnn)
-	kind := tc_cndFieldOf(obj, "type", tcBorrowedTag).StrVal()
-	expr := func() gopurs_runtime.Value {
-		switch kind {
-		case "Var":
-			qualified := tc_cndFieldOf(obj, "value", func(value tcCursor) gopurs_runtime.Value {
-				return tc_cndQualified(value, tc_cndIdent)
-			})
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprVar, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprVar[gopurs_runtime.Value]{1, ann, (*Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string])(qualified.UnsafePtr)})}
-		case "Literal":
-			literal := tc_cndFieldOf(obj, "value", func(value tcCursor) gopurs_runtime.Value {
-				return tc_cndLiteral(func(inner tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, inner) }, value)
-			})
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprLit, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLit[gopurs_runtime.Value]{1, ann, literal})}
-		case "Constructor":
-			tyn := tc_cndFieldOf(obj, "typeName", tc_cndStringValue)
-			con := tc_cndAlt(func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "name", tc_cndIdent) },
-				func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "constructorName", tc_cndIdent) })
-			fields := tc_cndAlt(
-				func() gopurs_runtime.Value { return tc_cndArrayOfField(obj, "fields", tc_cndStringLiteralValue) },
-				func() gopurs_runtime.Value { return tc_cndArrayOfField(obj, "fieldNames", tc_cndStringLiteralValue) })
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprConstructor, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprConstructor[gopurs_runtime.Value]{1, ann, tyn.StrVal(), con.StrVal(), tc_cndStrings(fields)})}
-		case "Accessor":
-			inner := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			field := tc_cndFieldOf(obj, "fieldName", tc_cndStringLiteralValue)
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprAccessor, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAccessor[gopurs_runtime.Value]{1, ann, inner, field.StrVal()})}
-		case "ObjectUpdate":
-			inner := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			updates := tc_cndFieldOf(obj, "updates", func(value tcCursor) gopurs_runtime.Value {
-				return tc_cndRecord(value, func(inner tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, inner) })
-			})
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprUpdate, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprUpdate[gopurs_runtime.Value]{1, ann, inner, tc_cndProps(updates)})}
-		case "Abs":
-			argument := tc_cndFieldOf(obj, "argument", tc_cndIdent)
-			body := tc_cndFieldOf(obj, "body", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprAbs, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprAbs[gopurs_runtime.Value]{1, ann, argument.StrVal(), body})}
-		case "App":
-			fn := tc_cndFieldOf(obj, "abstraction", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			arg := tc_cndFieldOf(obj, "argument", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprApp, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprApp[gopurs_runtime.Value]{1, ann, fn, arg})}
-		case "TypeApp":
-			inner := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			argument := tc_cndFieldOf(obj, "typeArgument", tc_cndIntValue)
-			id := argument.IntVal
-			if id < 0 || id >= int64(len(typeTable)) {
-				tc_cndFail("ExprTypeApp")
-			}
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprTypeApp, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprTypeApp[gopurs_runtime.Value]{1, ann, inner, typeTable[id]})}
-		case "Case":
-			values := tc_cndArrayOfField(obj, "caseExpressions", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			alternatives := tc_cndArrayOfField(obj, "caseAlternatives", func(value tcCursor) gopurs_runtime.Value { return tc_cndCaseAlternative(typeTable, decAnn, value) })
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprCase, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprCase[gopurs_runtime.Value]{1, ann, tc_cndValues(values), tc_cndAlternatives(alternatives)})}
-		case "Let":
-			binds := tc_cndArrayOfField(obj, "binds", func(value tcCursor) gopurs_runtime.Value { return tc_cndBind(typeTable, decAnn, value) })
-			body := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-			return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprLet, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLet[gopurs_runtime.Value]{1, ann, tc_cndValues(binds), body})}
+	rawAnn := c.reqField(obj, "annotation")
+	c.pushKey("annotation")
+	ann := c.annWithUsage(rawAnn)
+	c.pop()
+	kind := c.tagField(obj, "type")
+	switch kind {
+	case "Var":
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		qual := c.qualified(rawVal)
+		c.pop()
+		return c.mkExprVar(ann, qual)
+	case "Literal":
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		literal := c.exprLiteral(rawVal)
+		c.pop()
+		return c.mkExprLit(ann, literal)
+	case "Constructor":
+		tyn := c.stringField(obj, "typeName")
+		con := c.alt(
+			func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "name")) },
+			func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "constructorName")) },
+		)
+		fieldsVal := c.alt(
+			func() gopurs_runtime.Value {
+				rawF := c.reqField(obj, "fields")
+				c.pushKey("fields")
+				out := c.arrayDecode(rawF, func(v tcCursor) gopurs_runtime.Value { return tc_cndStringLiteralValue(c, v) })
+				c.pop()
+				return c.arrayValue(out)
+			},
+			func() gopurs_runtime.Value {
+				rawF := c.reqField(obj, "fieldNames")
+				c.pushKey("fieldNames")
+				out := c.arrayDecode(rawF, func(v tcCursor) gopurs_runtime.Value { return tc_cndStringLiteralValue(c, v) })
+				c.pop()
+				return c.arrayValue(out)
+			},
+		)
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprConstructor, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprConstructor[gopurs_runtime.Value]{1, ann, tyn, con.StrVal(), tc_cndStrings(fieldsVal)})}
+	case "Accessor":
+		rawExpr := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		inner := c.expr(rawExpr)
+		c.pop()
+		rawField := c.reqField(obj, "fieldName")
+		c.pushKey("fieldName")
+		field := tc_cndStringLiteralValue(c, rawField)
+		c.pop()
+		return c.mkExprAccessor(ann, inner, field.StrVal())
+	case "ObjectUpdate":
+		rawExpr := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		inner := c.expr(rawExpr)
+		c.pop()
+		rawUpd := c.reqField(obj, "updates")
+		c.pushKey("updates")
+		updates := c.exprProps(rawUpd)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagExprUpdate, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ExprUpdate[gopurs_runtime.Value]{1, ann, inner, updates})}
+	case "Abs":
+		argument := c.stringField(obj, "argument")
+		rawBody := c.reqField(obj, "body")
+		c.pushKey("body")
+		body := c.expr(rawBody)
+		c.pop()
+		return c.mkExprAbs(ann, argument, body)
+	case "App":
+		rawFn := c.reqField(obj, "abstraction")
+		c.pushKey("abstraction")
+		fn := c.expr(rawFn)
+		c.pop()
+		rawArg := c.reqField(obj, "argument")
+		c.pushKey("argument")
+		arg := c.expr(rawArg)
+		c.pop()
+		return c.mkExprApp(ann, fn, arg)
+	case "TypeApp":
+		rawExpr := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		inner := c.expr(rawExpr)
+		c.pop()
+		id := c.intField(obj, "typeArgument")
+		if id < 0 || id >= int64(len(c.typeTable)) {
+			tc_cndFail("ExprTypeApp")
 		}
-		tc_cndFail("Expr")
-		return gopurs_runtime.Value{}
-	}()
-	return expr
+		return c.mkExprTypeApp(ann, inner, c.typeTable[id])
+	case "Case":
+		rawVals := c.reqField(obj, "caseExpressions")
+		c.pushKey("caseExpressions")
+		values := c.exprArray(rawVals)
+		c.pop()
+		rawAlts := c.reqField(obj, "caseAlternatives")
+		c.pushKey("caseAlternatives")
+		alts := c.caseAlternativeArray(rawAlts)
+		c.pop()
+		return c.mkExprCase(ann, values, alts)
+	case "Let":
+		rawBinds := c.reqField(obj, "binds")
+		c.pushKey("binds")
+		binds := c.bindArray(rawBinds)
+		c.pop()
+		rawBody := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		body := c.expr(rawBody)
+		c.pop()
+		return c.mkExprLet(ann, binds, body)
+	}
+	tc_cndFail("Expr")
+	return gopurs_runtime.Value{}
 }
 
-func tc_cndAlternatives(value gopurs_runtime.Value) []*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value] {
-	items := tc_cndValues(value)
-	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value], len(items))
-	for i, item := range items {
-		out[i] = (*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value])(item.UnsafePtr)
+func (c *tc_cndCtx) exprArray(raw tcCursor) []gopurs_runtime.Value {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := c.allocValues(n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = c.expr(element)
+		c.pop()
 	}
 	return out
 }
 
-func tc_cndProps(value gopurs_runtime.Value) []*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value] {
-	items := tc_cndValues(value)
-	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value], len(items))
-	for i, item := range items {
-		out[i] = (*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value])(item.UnsafePtr)
+func (c *tc_cndCtx) binderArray(raw tcCursor) []gopurs_runtime.Value {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := c.allocValues(n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = c.binder(element)
+		c.pop()
 	}
 	return out
 }
 
-func tc_cndCaseAlternative(typeTable []gopurs_runtime.Value, decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) bindArray(raw tcCursor) []gopurs_runtime.Value {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := c.allocValues(n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = c.bind(element)
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) caseAlternativeArray(raw tcCursor) []*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value] {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value], n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		out[index] = c.caseAlternative(element)
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) exprProps(raw tcCursor) []*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value] {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value], n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		pair := tc_cndElements(element)
+		if pair.count != 2 {
+			tc_cndFail("Tuple")
+		}
+		key := tc_cndStringLiteralValue(c, pair.at(0))
+		value := c.expr(pair.at(1))
+		out[index] = &Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value]{1, key.StrVal(), value}
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) binderProps(raw tcCursor) []*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value] {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value], n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		pair := tc_cndElements(element)
+		if pair.count != 2 {
+			tc_cndFail("Tuple")
+		}
+		key := tc_cndStringLiteralValue(c, pair.at(0))
+		value := c.binder(pair.at(1))
+		out[index] = &Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value]{1, key.StrVal(), value}
+		c.pop()
+	}
+	return out
+}
+
+func (c *tc_cndCtx) caseAlternative(raw tcCursor) *Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value] {
 	obj := tc_cndObject(raw)
-	binders := tc_cndArrayOfField(obj, "binders", func(value tcCursor) gopurs_runtime.Value { return tc_cndBinder(decAnn, value) })
-	guarded := tc_cndFieldOf(obj, "isGuarded", func(value tcCursor) gopurs_runtime.Value { return tc_cndBooleanValue(value) })
+	rawBinders := c.reqField(obj, "binders")
+	c.pushKey("binders")
+	binders := c.binderArray(rawBinders)
+	c.pop()
+	guarded := c.boolField(obj, "isGuarded")
 	var result gopurs_runtime.Value
-	if guarded.BoolVal() {
-		expressions := tc_cndArrayOfField(obj, "expressions", func(value tcCursor) gopurs_runtime.Value { return tc_cndGuard(typeTable, decAnn, value) })
-		guards := tc_cndValues(expressions)
-		pointers := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value], len(guards))
-		for i, guard := range guards {
-			pointers[i] = (*Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value])(guard.UnsafePtr)
-		}
-		result = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagGuarded, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Guarded[gopurs_runtime.Value]{1, pointers})}
+	if guarded {
+		rawExprs := c.reqField(obj, "expressions")
+		c.pushKey("expressions")
+		guards := c.guardArray(rawExprs)
+		c.pop()
+		result = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagGuarded, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Guarded[gopurs_runtime.Value]{1, guards})}
 	} else {
-		expression := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-		result = gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagUnconditional, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Unconditional[gopurs_runtime.Value]{1, expression})}
+		rawExpr := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		expression := c.expr(rawExpr)
+		c.pop()
+		result = c.mkUnconditional(expression)
 	}
-	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagCaseAlternative, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_CaseAlternative[gopurs_runtime.Value]{1, tc_cndValues(binders), result})}
+	return c.mkCaseAlt(binders, result)
 }
 
-func tc_cndGuard(typeTable []gopurs_runtime.Value, decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
-	obj := tc_cndObject(raw)
-	guard := tc_cndFieldOf(obj, "guard", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-	expression := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagGuard, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value]{1, guard, expression})}
+func (c *tc_cndCtx) guardArray(raw tcCursor) []*Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value] {
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return nil
+	}
+	out := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value], n)
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		index, element := cursorLoop.next()
+		c.pushIndex(int64(index))
+		obj := tc_cndObject(element)
+		rawGuard := c.reqField(obj, "guard")
+		c.pushKey("guard")
+		guard := c.expr(rawGuard)
+		c.pop()
+		rawExpr := c.reqField(obj, "expression")
+		c.pushKey("expression")
+		expression := c.expr(rawExpr)
+		c.pop()
+		out[index] = &Constructor_PureScript_Backend_Optimizer_CoreFn_Guard[gopurs_runtime.Value]{1, guard, expression}
+		c.pop()
+	}
+	return out
 }
 
 // ---- binders and literals ----
 
-func tc_cndBinder(decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) binder(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	ann := tc_cndFieldOf(obj, "annotation", decAnn)
-	kind := tc_cndFieldOf(obj, "binderType", tcBorrowedTag).StrVal()
+	rawAnn := c.reqField(obj, "annotation")
+	c.pushKey("annotation")
+	ann := c.annWithUsage(rawAnn)
+	c.pop()
+	kind := c.tagField(obj, "binderType")
 	switch kind {
 	case "NullBinder":
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderNull, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNull[gopurs_runtime.Value]{1, ann})}
+		return c.mkBinderNull(ann)
 	case "VarBinder":
-		identifier := tc_cndFieldOf(obj, "identifier", tc_cndIdent)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderVar, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderVar[gopurs_runtime.Value]{1, ann, identifier.StrVal()})}
+		identifier := c.stringField(obj, "identifier")
+		return c.mkBinderVar(ann, identifier)
 	case "LiteralBinder":
-		literal := tc_cndFieldOf(obj, "literal", func(value tcCursor) gopurs_runtime.Value {
-			return tc_cndLiteral(func(inner tcCursor) gopurs_runtime.Value { return tc_cndBinder(decAnn, inner) }, value)
-		})
+		rawLit := c.reqField(obj, "literal")
+		c.pushKey("literal")
+		literal := c.binderLiteral(rawLit)
+		c.pop()
 		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderLit, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderLit[gopurs_runtime.Value]{1, ann, literal})}
 	case "ConstructorBinder":
-		tyn := tc_cndFieldOf(obj, "typeName", func(value tcCursor) gopurs_runtime.Value {
-			return tc_cndQualified(value, func(inner tcCursor) gopurs_runtime.Value { return gopurs_runtime.Str(tc_cndString(inner)) })
-		})
-		con := tc_cndAlt(
+		rawTyn := c.reqField(obj, "typeName")
+		c.pushKey("typeName")
+		tyn := c.qualified(rawTyn)
+		c.pop()
+		conVal := c.alt(
 			func() gopurs_runtime.Value {
-				return tc_cndFieldOf(obj, "name", func(value tcCursor) gopurs_runtime.Value {
-					return tc_cndQualified(value, tc_cndIdent)
-				})
+				rawCon := c.reqField(obj, "name")
+				c.pushKey("name")
+				q := c.qualified(rawCon)
+				c.pop()
+				return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagQualified, UnsafePtr: unsafe.Pointer(q)}
 			},
 			func() gopurs_runtime.Value {
-				return tc_cndFieldOf(obj, "constructorName", func(value tcCursor) gopurs_runtime.Value {
-					return tc_cndQualified(value, tc_cndIdent)
-				})
+				rawCon := c.reqField(obj, "constructorName")
+				c.pushKey("constructorName")
+				q := c.qualified(rawCon)
+				c.pop()
+				return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagQualified, UnsafePtr: unsafe.Pointer(q)}
 			})
-		binders := tc_cndArrayOfField(obj, "binders", func(value tcCursor) gopurs_runtime.Value { return tc_cndBinder(decAnn, value) })
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderConstructor, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderConstructor[gopurs_runtime.Value]{1, ann, (*Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string])(tyn.UnsafePtr), (*Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string])(con.UnsafePtr), tc_cndValues(binders)})}
+		rawBinders := c.reqField(obj, "binders")
+		c.pushKey("binders")
+		binders := c.binderArray(rawBinders)
+		c.pop()
+		return c.mkBinderConstructor(ann, tyn, (*Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string])(conVal.UnsafePtr), binders)
 	case "NamedBinder":
-		identifier := tc_cndFieldOf(obj, "identifier", tc_cndIdent)
-		binder := tc_cndFieldOf(obj, "binder", func(value tcCursor) gopurs_runtime.Value { return tc_cndBinder(decAnn, value) })
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderNamed, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNamed[gopurs_runtime.Value]{1, ann, identifier.StrVal(), binder})}
+		identifier := c.stringField(obj, "identifier")
+		rawInner := c.reqField(obj, "binder")
+		c.pushKey("binder")
+		inner := c.binder(rawInner)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinderNamed, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BinderNamed[gopurs_runtime.Value]{1, ann, identifier, inner})}
 	}
 	tc_cndFail("Binder")
 	return gopurs_runtime.Value{}
 }
 
-func tc_cndLiteral(dec func(tcCursor) gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
-	obj := tc_cndObject(raw)
-	kind := tc_cndFieldOf(obj, "literalType", tcBorrowedTag).StrVal()
+func (c *tc_cndCtx) scalarLiteral(obj tc_ntObject, kind string) (gopurs_runtime.Value, bool) {
 	switch kind {
 	case "IntLiteral":
-		value := tc_cndFieldOf(obj, "value", tc_cndIntValue)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitInt, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitInt[gopurs_runtime.Value]{1, value.IntVal})}
+		value := c.intField(obj, "value")
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitInt, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitInt[gopurs_runtime.Value]{1, value})}, true
 	case "NumberLiteral":
-		value := tc_cndFieldOf(obj, "value", tc_cndNumberValue)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitNumber, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitNumber[gopurs_runtime.Value]{1, float64(value.FloatVal())})}
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		value := tc_cndNumber(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitNumber, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitNumber[gopurs_runtime.Value]{1, value})}, true
 	case "StringLiteral":
-		value := tc_cndFieldOf(obj, "value", tc_cndStringLiteralValue)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitString, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitString[gopurs_runtime.Value]{1, value.StrVal()})}
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		value := tc_cndStringLiteralValue(c, rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitString, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitString[gopurs_runtime.Value]{1, value.StrVal()})}, true
 	case "CharLiteral":
-		value := tc_cndFieldOf(obj, "value", tc_cndCharValue)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitChar, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitChar[gopurs_runtime.Value]{1, value.StrVal()})}
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		value := tc_cndCharValue(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitChar, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitChar[gopurs_runtime.Value]{1, value.StrVal()})}, true
 	case "BooleanLiteral":
-		value := tc_cndFieldOf(obj, "value", tc_cndBooleanValue)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitBoolean, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitBoolean[gopurs_runtime.Value]{1, value.BoolVal()})}
+		value := c.boolField(obj, "value")
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitBoolean, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitBoolean[gopurs_runtime.Value]{1, value})}, true
+	}
+	return gopurs_runtime.Value{}, false
+}
+
+func (c *tc_cndCtx) exprLiteral(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	kind := c.tagField(obj, "literalType")
+	if value, ok := c.scalarLiteral(obj, kind); ok {
+		return value
+	}
+	switch kind {
 	case "ArrayLiteral":
-		value := tc_cndFieldOf(obj, "value", func(inner tcCursor) gopurs_runtime.Value { return tc_cndArrayDecode(inner, dec) })
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitArray, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value]{1, tc_cndValues(value)})}
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		items := c.exprArray(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitArray, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value]{1, items})}
 	case "ObjectLiteral":
-		value := tc_cndFieldOf(obj, "value", func(inner tcCursor) gopurs_runtime.Value { return tc_cndRecord(inner, dec) })
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitRecord, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value]{1, tc_cndProps(value)})}
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		props := c.exprProps(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitRecord, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value]{1, props})}
 	}
 	tc_cndFail("Literal")
 	return gopurs_runtime.Value{}
 }
 
-// tc_cndRecord mirrors decodeRecord = decodeArray <<< decodeProp.
-func tc_cndRecord(raw tcCursor, dec func(tcCursor) gopurs_runtime.Value) gopurs_runtime.Value {
-	return tc_cndArrayDecode(raw, func(element tcCursor) gopurs_runtime.Value {
-		elements := tc_cndElements(element)
-		if elements.count != 2 {
-			tc_cndFail("Tuple")
-		}
-		key := tc_cndStringLiteralValue(elements.at(0))
-		value := dec(elements.at(1))
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagProp, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Prop[gopurs_runtime.Value]{1, key.StrVal(), value})}
-	})
+func (c *tc_cndCtx) binderLiteral(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	kind := c.tagField(obj, "literalType")
+	if value, ok := c.scalarLiteral(obj, kind); ok {
+		return value
+	}
+	switch kind {
+	case "ArrayLiteral":
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		items := c.binderArray(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitArray, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value]{1, items})}
+	case "ObjectLiteral":
+		rawVal := c.reqField(obj, "value")
+		c.pushKey("value")
+		props := c.binderProps(rawVal)
+		c.pop()
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLitRecord, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value]{1, props})}
+	}
+	tc_cndFail("Literal")
+	return gopurs_runtime.Value{}
 }
 
-func tc_cndComment(raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) comment(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	if value, failure := tc_cndTry(func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "LineComment", tc_cndStringValue) }); failure == nil {
+	if value, failure := c.try(func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "LineComment")) }); failure == nil {
 		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagLineComment, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_LineComment{1, value.StrVal()})}
 	}
-	value := tc_cndFieldOf(obj, "BlockComment", tc_cndStringValue)
-	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBlockComment, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BlockComment{1, value.StrVal()})}
+	value := c.stringField(obj, "BlockComment")
+	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBlockComment, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_BlockComment{1, value})}
 }
 
 // ---- binds and module parts ----
 
-func tc_cndBind(typeTable []gopurs_runtime.Value, decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) bind(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	kind := tc_cndFieldOf(obj, "bindType", tcBorrowedTag).StrVal()
+	kind := c.tagField(obj, "bindType")
 	switch kind {
 	case "NonRec":
-		binding := tc_cndBinding(typeTable, decAnn, obj)
-		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagNonRec, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_NonRec[gopurs_runtime.Value]{1, tc_cndBindingPointer(binding)})}
+		binding := c.binding(obj)
+		return c.mkNonRec(binding)
 	case "Rec":
-		binds := tc_cndArrayOfField(obj, "binds", func(value tcCursor) gopurs_runtime.Value {
-			return tc_cndBinding(typeTable, decAnn, tc_cndObject(value))
-		})
-		bindings := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value], 0, len(tc_cndValues(binds)))
-		for _, binding := range tc_cndValues(binds) {
-			bindings = append(bindings, tc_cndBindingPointer(binding))
+		rawBinds := c.reqField(obj, "binds")
+		c.pushKey("binds")
+		elements := tc_cndElements(rawBinds)
+		bindings := make([]*Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value], elements.count)
+		for cursorLoop := elements.iter(); cursorLoop.more(); {
+			index, element := cursorLoop.next()
+			c.pushIndex(int64(index))
+			bindings[index] = c.binding(tc_cndObject(element))
+			c.pop()
 		}
+		c.pop()
 		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagRec, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Rec[gopurs_runtime.Value]{1, bindings})}
 	}
 	tc_cndFail("Bind")
 	return gopurs_runtime.Value{}
 }
 
-func tc_cndBindingPointer(value gopurs_runtime.Value) *Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value] {
-	return (*Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value])(value.UnsafePtr)
+func (c *tc_cndCtx) binding(obj tc_ntObject) *Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value] {
+	rawAnn := c.reqField(obj, "annotation")
+	c.pushKey("annotation")
+	ann := c.annWithUsage(rawAnn)
+	c.pop()
+	identifier := c.stringField(obj, "identifier")
+	rawExpr := c.reqField(obj, "expression")
+	c.pushKey("expression")
+	expression := c.expr(rawExpr)
+	c.pop()
+	return c.mkBinding(ann, identifier, expression)
 }
 
-func tc_cndBinding(typeTable []gopurs_runtime.Value, decAnn tc_cndAnnDecoder, obj tc_ntObject) gopurs_runtime.Value {
-	ann := tc_cndFieldOf(obj, "annotation", decAnn)
-	identifier := tc_cndFieldOf(obj, "identifier", tc_cndIdent)
-	expression := tc_cndFieldOf(obj, "expression", func(value tcCursor) gopurs_runtime.Value { return tc_cndExpr(typeTable, decAnn, value) })
-	return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagBinding, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Binding[gopurs_runtime.Value]{1, ann, identifier.StrVal(), expression})}
-}
-
-func tc_cndImport(decAnn tc_cndAnnDecoder, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) importDecl(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	ann := tc_cndFieldOf(obj, "annotation", decAnn)
-	name := tc_cndFieldOf(obj, "moduleName", tc_cndModuleNameValue)
-	return gopurs_runtime.Value{Type: 9, IntVal: 2024897590, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Import[gopurs_runtime.Value]{1, ann, name.StrVal()})}
+	rawAnn := c.reqField(obj, "annotation")
+	c.pushKey("annotation")
+	ann := c.annWithUsage(rawAnn)
+	c.pop()
+	rawMod := c.reqField(obj, "moduleName")
+	c.pushKey("moduleName")
+	name := tc_cndModuleName(rawMod)
+	c.pop()
+	return gopurs_runtime.Value{Type: 9, IntVal: 2024897590, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Import[gopurs_runtime.Value]{1, ann, name})}
 }
 
-func tc_cndReExports(raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) reExports(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
 	keys := obj.Keys()
 	sort.Strings(keys)
@@ -1957,142 +3019,193 @@ func tc_cndReExports(raw tcCursor) gopurs_runtime.Value {
 		// decodeReExports decodes each value directly with decodeArray; there is
 		// no getField wrapper, so failures are not tagged with the key.
 		rawIdents, _ := obj.Lookup(moduleName)
-		idents := tc_cndArrayDecode(rawIdents, tc_cndIdent)
-		for _, ident := range tc_cndValues(idents) {
+		idents := c.arrayDecode(rawIdents, tc_cndIdent)
+		for _, ident := range idents {
 			out = append(out, gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagReExport, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ReExport{1, moduleName, ident.StrVal()})})
 		}
 	}
-	return gopurs_runtime.Array(out)
+	return c.arrayValue(out)
 }
 
-func tc_cndDataConstructor(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) dataConstructor(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	name := tc_cndAlt(
-		func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "name", tc_cndStringValue) },
-		func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "constructorName", tc_cndStringValue) })
-	fieldIDs := tc_cndAlt(
-		func() gopurs_runtime.Value { return tc_cndArrayOfField(obj, "fields", tc_cndIntValue) },
-		func() gopurs_runtime.Value { return tc_cndArrayOfField(obj, "fieldTypes", tc_cndIntValue) })
-	fields := make([]gopurs_runtime.Value, 0, len(tc_cndValues(fieldIDs)))
-	for _, fieldID := range tc_cndValues(fieldIDs) {
-		id := fieldID.IntVal
-		if id < 0 || id >= int64(len(typeTable)) {
-			tc_cndFail("ConstructorField")
-		}
-		fields = append(fields, typeTable[id])
-	}
-	return gopurs_runtime.RecordDict2("fields", "name", gopurs_runtime.Array(fields), gopurs_runtime.Str(name.StrVal()))
-}
-
-func tc_cndDataDecl(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
-	obj := tc_cndObject(raw)
-	name := tc_cndAlt(
-		func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "name", tc_cndStringValue) },
-		func() gopurs_runtime.Value { return tc_cndFieldOf(obj, "typeName", tc_cndStringValue) })
-	mbVars := tc_cndAlt(
+	name := c.alt(
+		func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "name")) },
+		func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "constructorName")) })
+	fieldIDs := c.alt(
 		func() gopurs_runtime.Value {
-			return tc_cndOptionalFieldOf(obj, "vars", func(value tcCursor) gopurs_runtime.Value { return tc_cndArrayDecode(value, tc_cndStringValue) })
+			rawF := c.reqField(obj, "fields")
+			c.pushKey("fields")
+			out := c.arrayDecode(rawF, func(v tcCursor) gopurs_runtime.Value { return gopurs_runtime.Int(tc_cndInt(v)) })
+			c.pop()
+			return c.arrayValue(out)
 		},
 		func() gopurs_runtime.Value {
-			return tc_cndOptionalFieldOf(obj, "typeVars", func(value tcCursor) gopurs_runtime.Value { return tc_cndArrayDecode(value, tc_cndStringValue) })
+			rawF := c.reqField(obj, "fieldTypes")
+			c.pushKey("fieldTypes")
+			out := c.arrayDecode(rawF, func(v tcCursor) gopurs_runtime.Value { return gopurs_runtime.Int(tc_cndInt(v)) })
+			c.pop()
+			return c.arrayValue(out)
 		})
-	constructors := tc_cndArrayOfField(obj, "constructors", func(value tcCursor) gopurs_runtime.Value { return tc_cndDataConstructor(typeTable, value) })
+	ids := tc_cndValues(fieldIDs)
+	fields := c.allocValues(len(ids))
+	for i, fieldID := range ids {
+		id := fieldID.IntVal
+		if id < 0 || id >= int64(len(c.typeTable)) {
+			tc_cndFail("ConstructorField")
+		}
+		fields[i] = c.typeTable[id]
+	}
+	return c.rec2(tc_cndKeysDataCtor, c.arrayValue(fields), name)
+}
+
+func (c *tc_cndCtx) dataDecl(raw tcCursor) gopurs_runtime.Value {
+	obj := tc_cndObject(raw)
+	name := c.alt(
+		func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "name")) },
+		func() gopurs_runtime.Value { return gopurs_runtime.Str(c.stringField(obj, "typeName")) })
+	mbVars := c.alt(
+		func() gopurs_runtime.Value {
+			return c.optionalFieldOf(obj, "vars", func(value tcCursor) gopurs_runtime.Value {
+				return c.arrayValue(c.arrayDecode(value, tc_cndStringValue))
+			})
+		},
+		func() gopurs_runtime.Value {
+			return c.optionalFieldOf(obj, "typeVars", func(value tcCursor) gopurs_runtime.Value {
+				return c.arrayValue(c.arrayDecode(value, tc_cndStringValue))
+			})
+		})
+	rawCtors := c.reqField(obj, "constructors")
+	c.pushKey("constructors")
+	constructors := c.arrayValue(c.arrayDecode(rawCtors, c.dataConstructor))
+	c.pop()
 	vars := gopurs_runtime.Array(nil)
 	if tc_cndIsJust(mbVars) {
 		vars = tc_cndFromJust(mbVars)
 	}
-	return gopurs_runtime.RecordDict3("constructors", "name", "vars",
-		constructors, gopurs_runtime.Str(name.StrVal()), vars)
+	return c.rec3(tc_cndKeysDataDecl, constructors, name, vars)
 }
 
-func tc_cndClassDecl(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) classDecl(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	name := tc_cndFieldOf(obj, "name", tc_cndStringValue)
-	mbVars := tc_cndOptionalFieldOf(obj, "vars", func(value tcCursor) gopurs_runtime.Value { return tc_cndArrayDecode(value, tc_cndStringValue) })
+	name := c.stringField(obj, "name")
+	mbVars := c.optionalFieldOf(obj, "vars", func(value tcCursor) gopurs_runtime.Value {
+		return c.arrayValue(c.arrayDecode(value, tc_cndStringValue))
+	})
 	var vars gopurs_runtime.Value
 	if tc_cndIsJust(mbVars) {
 		vars = tc_cndFromJust(mbVars)
 	} else {
 		vars = gopurs_runtime.Array(nil)
 	}
-	superclasses := tc_cndArrayOfField(obj, "superclasses", func(value tcCursor) gopurs_runtime.Value { return tc_cndConstraint(typeTable, value) })
-	methods := tc_cndArrayOfField(obj, "methods", func(value tcCursor) gopurs_runtime.Value { return tc_cndMethod(typeTable, value) })
-	return gopurs_runtime.RecordDict4("methods", "name", "superclasses", "vars",
-		methods, gopurs_runtime.Str(name.StrVal()), superclasses, vars)
+	rawSup := c.reqField(obj, "superclasses")
+	c.pushKey("superclasses")
+	superclasses := c.arrayValue(c.arrayDecode(rawSup, c.constraint))
+	c.pop()
+	rawMeth := c.reqField(obj, "methods")
+	c.pushKey("methods")
+	methods := c.arrayValue(c.arrayDecode(rawMeth, c.method))
+	c.pop()
+	return c.rec4(tc_cndKeysClassDecl, methods, gopurs_runtime.Str(name), superclasses, vars)
 }
 
-func tc_cndMethod(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) method(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	name := tc_cndFieldOf(obj, "name", tc_cndStringValue)
-	typeID := tc_cndFieldOf(obj, "type", tc_cndIntValue)
-	id := typeID.IntVal
-	if id < 0 || id >= int64(len(typeTable)) {
+	name := c.stringField(obj, "name")
+	id := c.intField(obj, "type")
+	if id < 0 || id >= int64(len(c.typeTable)) {
 		tc_cndFail("MethodType")
 	}
-	return tc_cndTuple(name, typeTable[id])
+	return tc_cndTuple(gopurs_runtime.Str(name), c.typeTable[id])
 }
 
-func tc_cndConstraint(typeTable []gopurs_runtime.Value, raw tcCursor) gopurs_runtime.Value {
+func (c *tc_cndCtx) constraint(raw tcCursor) gopurs_runtime.Value {
 	obj := tc_cndObject(raw)
-	fqn := tc_cndArrayOfField(obj, "fqn", tc_cndStringValue)
-	argIDs := tc_cndArrayOfField(obj, "args", tc_cndIntValue)
-	args := make([]gopurs_runtime.Value, 0, len(tc_cndValues(argIDs)))
-	for _, argID := range tc_cndValues(argIDs) {
-		id := argID.IntVal
-		if id < 0 || id >= int64(len(typeTable)) {
+	rawFqn := c.reqField(obj, "fqn")
+	c.pushKey("fqn")
+	fqn := c.arrayValue(c.arrayDecode(rawFqn, tc_cndStringValue))
+	c.pop()
+	rawArgs := c.reqField(obj, "args")
+	c.pushKey("args")
+	argIDs := c.intArrayDecode(rawArgs)
+	c.pop()
+	args := c.allocValues(len(argIDs))
+	for i, id := range argIDs {
+		if id < 0 || id >= int64(len(c.typeTable)) {
 			tc_cndFail("ConstraintArg")
 		}
-		args = append(args, typeTable[id])
+		args[i] = c.typeTable[id]
 	}
-	return tc_cndTuple(fqn, gopurs_runtime.Array(args))
+	return tc_cndTuple(fqn, c.arrayValue(args))
 }
 
 // ---- module ----
 
-func tc_cndModulePrime(moduleName string, obj tc_ntObject, path string) gopurs_runtime.Value {
-	typeTable := []gopurs_runtime.Value{}
+func (c *tc_cndCtx) modulePrime(moduleName string, obj tc_ntObject, path string) gopurs_runtime.Value {
+	c.moduleName = moduleName
+	c.emptySpan = Get_PureScript_Backend_Optimizer_CoreFn_emptySpan()
+	c.typeTable = nil
+	c.typeJusts = nil
 	if rawTypeTable, present := obj.Lookup("typeTable"); present && !tc_cndIsNull(rawTypeTable) {
 		decoded := tc_decodeTypeTableNative(rawTypeTable)
 		if tc_cndIsLeft(decoded) {
 			tc_cndFailValue(tc_ntAtKey("typeTable", tc_cndLeftPayload(decoded)))
 		}
-		typeTable = tc_cndValues((*Constructor_Data_Either_Right[gopurs_runtime.Value, gopurs_runtime.Value])(decoded.UnsafePtr).V0)
-	}
-	decAnn := func(raw tcCursor) gopurs_runtime.Value { return tc_cndAnnWithUsage(moduleName, typeTable, raw) }
-	span := tc_cndFieldOf(obj, "sourceSpan", func(value tcCursor) gopurs_runtime.Value { return tc_cndSourceSpan(path, value) })
-	imports := tc_cndArrayOfField(obj, "imports", func(value tcCursor) gopurs_runtime.Value { return tc_cndImport(decAnn, value) })
-	exports := tc_cndArrayOfField(obj, "exports", tc_cndIdent)
-	reExports := tc_cndFieldOf(obj, "reExports", tc_cndReExports)
-	mbDataDecls := tc_cndOptionalFieldOf(obj, "dataDecls", func(value tcCursor) gopurs_runtime.Value {
-		return tc_cndArrayDecode(value, func(inner tcCursor) gopurs_runtime.Value { return tc_cndDataDecl(typeTable, inner) })
-	})
-	var dataDecls []gopurs_runtime.Value
-	if tc_cndIsJust(mbDataDecls) {
-		dataDecls = tc_cndValues(tc_cndFromJust(mbDataDecls))
-	}
-	mbClassDecls := tc_cndOptionalFieldOf(obj, "classDecls", func(value tcCursor) gopurs_runtime.Value {
-		return tc_cndArrayDecode(value, func(inner tcCursor) gopurs_runtime.Value { return tc_cndClassDecl(typeTable, inner) })
-	})
-	var classDecls []gopurs_runtime.Value
-	if tc_cndIsJust(mbClassDecls) {
-		classDecls = tc_cndValues(tc_cndFromJust(mbClassDecls))
-	}
-	decls := tc_cndArrayOfField(obj, "decls", func(value tcCursor) gopurs_runtime.Value { return tc_cndBind(typeTable, decAnn, value) })
-	foreignArr := tc_cndArrayOfField(obj, "foreign", tc_cndIdent)
-	var foreignAnnotations tc_ntObject
-	if rawAnnotations, present := obj.Lookup("foreignAnnotations"); present && !tc_cndIsNull(rawAnnotations) {
-		if _, failure := tc_cndTry(func() gopurs_runtime.Value {
-			foreignAnnotations = tc_cndObject(rawAnnotations)
-			return gopurs_runtime.Value{}
-		}); failure != nil {
-			tc_cndFailValue(tc_ntAtKey("foreignAnnotations", failure.err))
+		c.typeTable = tc_cndValues((*Constructor_Data_Either_Right[gopurs_runtime.Value, gopurs_runtime.Value])(decoded.UnsafePtr).V0)
+		if len(c.typeTable) > 0 {
+			c.typeJusts = make([]Constructor_Data_Maybe_Just[gopurs_runtime.Value], len(c.typeTable))
+			for i, tv := range c.typeTable {
+				c.typeJusts[i] = Constructor_Data_Maybe_Just[gopurs_runtime.Value]{1, tv}
+			}
 		}
 	}
-	foreignList := make([]gopurs_runtime.Value, 0, len(tc_cndValues(foreignArr)))
-	for _, ident := range tc_cndValues(foreignArr) {
+	rawSpan := c.reqField(obj, "sourceSpan")
+	c.pushKey("sourceSpan")
+	span := tc_cndSourceSpan(path, rawSpan)
+	c.pop()
+	rawImports := c.reqField(obj, "imports")
+	c.pushKey("imports")
+	imports := c.arrayValue(c.arrayDecode(rawImports, c.importDecl))
+	c.pop()
+	rawExports := c.reqField(obj, "exports")
+	c.pushKey("exports")
+	exports := c.arrayValue(c.arrayDecode(rawExports, tc_cndIdent))
+	c.pop()
+	rawReExports := c.reqField(obj, "reExports")
+	c.pushKey("reExports")
+	reExports := c.reExports(rawReExports)
+	c.pop()
+	var dataDecls []gopurs_runtime.Value
+	if rawDD, present := obj.Lookup("dataDecls"); present && !tc_cndIsNull(rawDD) {
+		c.pushKey("dataDecls")
+		dataDecls = c.arrayDecode(rawDD, c.dataDecl)
+		c.pop()
+	}
+	var classDecls []gopurs_runtime.Value
+	if rawCD, present := obj.Lookup("classDecls"); present && !tc_cndIsNull(rawCD) {
+		c.pushKey("classDecls")
+		classDecls = c.arrayDecode(rawCD, c.classDecl)
+		c.pop()
+	}
+	rawDecls := c.reqField(obj, "decls")
+	c.pushKey("decls")
+	decls := c.arrayValue(c.bindArray(rawDecls))
+	c.pop()
+	rawForeign := c.reqField(obj, "foreign")
+	c.pushKey("foreign")
+	foreignArr := c.arrayDecode(rawForeign, tc_cndIdent)
+	c.pop()
+	var foreignAnnotations tc_ntObject
+	if rawAnnotations, present := obj.Lookup("foreignAnnotations"); present && !tc_cndIsNull(rawAnnotations) {
+		c.pushKey("foreignAnnotations")
+		foreignAnnotations = tc_cndObject(rawAnnotations)
+		c.pop()
+	}
+	foreignList := make([]gopurs_runtime.Value, 0, len(foreignArr))
+	for _, ident := range foreignArr {
 		typeValue := tc_cndNothing()
 		if rawAnn, ok := foreignAnnotations.Lookup(ident.StrVal()); ok {
-			ann := tc_cndAnn(typeTable, rawAnn)
+			ann := c.ann(rawAnn)
 			typeValue = gopurs_runtime.RecordGet(ann, "type")
 		}
 		foreignList = append(foreignList, tc_cndTuple(gopurs_runtime.Str(ident.StrVal()), typeValue))
@@ -2100,13 +3213,16 @@ func tc_cndModulePrime(moduleName string, obj tc_ntObject, path string) gopurs_r
 	// Use the public generic function: specialization names depend on the
 	// optimizer and must not be embedded in this native decoder.
 	foreignMap := gopurs_runtime.Apply3(Get_Data_Map_Internal_fromFoldable(), Get_Data_Ord_ordString(), Get_Data_Foldable_foldableArray(), gopurs_runtime.Array(foreignList))
-	comments := tc_cndArrayOfField(obj, "comments", tc_cndComment)
+	rawComments := c.reqField(obj, "comments")
+	c.pushKey("comments")
+	comments := c.arrayValue(c.arrayDecode(rawComments, c.comment))
+	c.pop()
 	return gopurs_runtime.RecordDict(
 		[]string{"classDecls", "comments", "dataDecls", "decls", "exports", "foreign", "imports", "name", "path", "reExports", "span"},
 		[]gopurs_runtime.Value{
-			gopurs_runtime.Array(classDecls),
+			c.arrayValue(classDecls),
 			comments,
-			gopurs_runtime.Array(dataDecls),
+			c.arrayValue(dataDecls),
 			decls,
 			exports,
 			foreignMap,
@@ -2118,23 +3234,33 @@ func tc_cndModulePrime(moduleName string, obj tc_ntObject, path string) gopurs_r
 		})
 }
 
+// tc_cndModulePrime preserves the package-level entry point exercised by native tests.
+func tc_cndModulePrime(moduleName string, obj tc_ntObject, path string) gopurs_runtime.Value {
+	var ctx tc_cndCtx
+	return ctx.modulePrime(moduleName, obj, path)
+}
+
 // DecodeModuleImpl mirrors CoreFn.Json.decodeModule. The PureScript fallback
 // argument is only used by the JavaScript backend.
 func tcDecodeModule(fallback gopurs_runtime.Value, validate gopurs_runtime.Value, json tcCursor) (result gopurs_runtime.Value) {
 	_ = fallback
+	var ctx tc_cndCtx
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			if failure, ok := recovered.(tc_cndFailure); ok {
-				result = tc_cndLeft(failure.err)
+				result = tc_cndLeft(ctx.wrapFrom(0, failure.err))
 				return
 			}
 			panic(recovered)
 		}
 	}()
 	obj := tc_cndObject(json)
-	name := tc_cndFieldOf(obj, "moduleName", tc_cndModuleNameValue)
-	path := tc_cndFieldOf(obj, "modulePath", tc_cndStringValue)
-	module := tc_cndModulePrime(name.StrVal(), obj, path.StrVal())
+	rawName := ctx.reqField(obj, "moduleName")
+	ctx.pushKey("moduleName")
+	name := tc_cndModuleName(rawName)
+	ctx.pop()
+	path := ctx.stringField(obj, "modulePath")
+	module := ctx.modulePrime(name, obj, path)
 	validation := gopurs_runtime.Apply(validate, module)
 	if tc_cndIsLeft(validation) {
 		tc_cndFailValue(tc_cndLeftPayload(validation))
@@ -2155,7 +3281,7 @@ var directTokenPool = sync.Pool{}
 
 const (
 	directMaxPoolTokens  = 2 << 20
-	directStringArenaCap = 4096
+	directStringArenaCap = 16384
 )
 
 type directDocument struct {
@@ -2268,14 +3394,25 @@ func directIndex(text string) (directCursor, bool) {
 	return directCursor{&p.document, 0}, true
 }
 func (p *directParser) space() {
-	for p.pos < len(p.document.text) {
-		switch p.document.text[p.pos] {
+	if p.pos < len(p.document.text) && p.document.text[p.pos] > ' ' {
+		return
+	}
+	p.spaceSlow()
+}
+func (p *directParser) spaceSlow() {
+	pos := p.pos
+	text := p.document.text
+	n := len(text)
+	for pos < n {
+		switch text[pos] {
 		case ' ', '\t', '\n', '\r':
-			p.pos++
+			pos++
 		default:
+			p.pos = pos
 			return
 		}
 	}
+	p.pos = pos
 }
 func (p *directParser) take(c byte) bool {
 	if p.pos < len(p.document.text) && p.document.text[p.pos] == c {
@@ -2371,94 +3508,137 @@ func (p *directParser) string() bool {
 	if !p.take('"') {
 		return false
 	}
+	pos := p.pos
+	n := len(text)
+	rawBytes := unsafe.Slice(unsafe.StringData(text), n)
 	escaped, nonASCII := false, false
-	for p.pos < len(text) {
-		c := text[p.pos]
-		p.pos++
-		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
-			continue
+	for pos < n {
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(rawBytes[pos:])
+			ctrlOrHi := ((w - 0x2020202020202020) | w) & 0x8080808080808080
+			q := w ^ 0x2222222222222222
+			isQuote := (q - 0x0101010101010101) & ^q & 0x8080808080808080
+			s := w ^ 0x5c5c5c5c5c5c5c5c
+			isSlash := (s - 0x0101010101010101) & ^s & 0x8080808080808080
+			if mask := ctrlOrHi | isQuote | isSlash; mask != 0 {
+				pos += bits.TrailingZeros64(mask) >> 3
+				goto special
+			}
+			pos += 8
 		}
+		for pos < n {
+			c := text[pos]
+			if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+				pos++
+				continue
+			}
+			goto special
+		}
+		p.pos = pos
+		return false
+	special:
+		c := text[pos]
+		pos++
 		if c == '"' {
-			end := uint32(p.pos)
-			if escaped || (nonASCII && !utf8.ValidString(text[start+1:p.pos-1])) {
+			end := uint32(pos)
+			if escaped || (nonASCII && !utf8.ValidString(text[start+1:pos-1])) {
 				end |= directNormalize
 			}
+			p.pos = pos
 			p.document.tokens = append(p.document.tokens, directToken{uint32(start), end, uint32(len(p.document.tokens) + 1)})
 			return true
 		}
 		if c < 0x20 {
+			p.pos = pos
 			return false
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-			for p.pos < len(text) && text[p.pos] >= utf8.RuneSelf {
-				p.pos++
+			for pos < n && text[pos] >= utf8.RuneSelf {
+				pos++
 			}
 			continue
 		}
 		escaped = true
-		if p.pos == len(text) {
+		if pos == n {
+			p.pos = pos
 			return false
 		}
-		escape := text[p.pos]
-		p.pos++
+		escape := text[pos]
+		pos++
 		switch escape {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 		case 'u':
-			if _, ok := argonautJSONHex4(text, p.pos); !ok {
+			if _, ok := argonautJSONHex4(text, pos); !ok {
+				p.pos = pos
 				return false
 			}
-			p.pos += 4
+			pos += 4
 		default:
+			p.pos = pos
 			return false
 		}
 	}
+	p.pos = pos
 	return false
 }
 func (p *directParser) number() bool {
 	text := p.document.text
+	n := len(text)
 	start := p.pos
-	p.take('-')
-	if p.pos == len(text) {
+	pos := start
+	if pos < n && text[pos] == '-' {
+		pos++
+	}
+	if pos == n {
+		p.pos = pos
 		return false
 	}
-	if !p.take('0') {
-		if text[p.pos] < '1' || text[p.pos] > '9' {
+	if text[pos] == '0' {
+		pos++
+	} else {
+		if text[pos] < '1' || text[pos] > '9' {
+			p.pos = pos
 			return false
 		}
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		pos++
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
 	}
 	integer := true
-	if p.take('.') {
+	if pos < n && text[pos] == '.' {
 		integer = false
-		digits := p.pos
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		pos++
+		digits := pos
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
-		if digits == p.pos {
+		if digits == pos {
+			p.pos = pos
 			return false
 		}
 	}
-	if p.pos < len(text) && (text[p.pos] == 'e' || text[p.pos] == 'E') {
+	if pos < n && (text[pos] == 'e' || text[pos] == 'E') {
 		integer = false
-		p.pos++
-		if !p.take('+') {
-			p.take('-')
+		pos++
+		if pos < n && (text[pos] == '+' || text[pos] == '-') {
+			pos++
 		}
-		digits := p.pos
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		digits := pos
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
-		if digits == p.pos {
+		if digits == pos {
+			p.pos = pos
 			return false
 		}
 	}
+	p.pos = pos
 	// Short integers are finite by construction. Overflow in every other
 	// number must fail even if the schema never reads that member.
-	if !integer || p.pos-start > 15 {
-		if _, err := strconv.ParseFloat(text[start:p.pos], 64); err != nil {
+	if !integer || pos-start > 15 {
+		if _, err := strconv.ParseFloat(text[start:pos], 64); err != nil {
 			return false
 		}
 	}
@@ -2671,12 +3851,24 @@ func (a tcArray) at(index int) tcCursor {
 	return tcCursor{c.document, at}
 }
 func (c tcCursor) Lookup(key string) (tcCursor, bool) {
-	if c.kind() != '{' {
+	if c.document == nil {
 		return tcCursor{}, false
 	}
-	for at := c.document.tokens[c.index].end; at != 0; at = c.document.tokens[at].next {
-		if (directCursor{c.document, at}).string(false) == key {
-			return tcCursor{c.document, at + 1}, true
+	doc := c.document
+	tokens := doc.tokens
+	text := doc.text
+	if text[tokens[c.index].start] != '{' {
+		return tcCursor{}, false
+	}
+	keyLen := uint32(len(key))
+	for at := tokens[c.index].end; at != 0; at = tokens[at].next {
+		tok := tokens[at]
+		if tok.end&directNormalize == 0 {
+			if tok.end-tok.start-2 == keyLen && text[tok.start+1:tok.end-1] == key {
+				return tcCursor{doc, at + 1}, true
+			}
+		} else if (directCursor{doc, at}).string(false) == key {
+			return tcCursor{doc, at + 1}, true
 		}
 	}
 	return tcCursor{}, false

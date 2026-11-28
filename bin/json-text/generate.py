@@ -82,6 +82,7 @@ def specialize(text):
         'cndNumber':'func cndNumber(raw any) float64 { if n,ok:=raw.number();ok{return n};cndFail("Number");return 0 }',
         'cndElements':'func cndElements(raw any) tcArray { if a,ok:=raw.array();ok{return a};cndFail("Array");return tcArray{} }',
         'cndIsNull':"func cndIsNull(raw any) bool { return raw.kind() == 'n' }",
+        'cndTagField':'func cndTagField(obj ntObject, key string) (string, bool) { raw, present := obj.Lookup(key); if !present { return "", false }; value, ok := raw.borrowedText(); if !ok { cndFail("String") }; return value, true }',
     }
     for name, body in bodies.items():
         text = function(text, name, body)
@@ -90,12 +91,11 @@ def specialize(text):
     for typ, method in [('string','text'),('float64','number'),('bool','boolean'),('[]any','array')]:
         text = re.sub(r'(\w+)\.\('+re.escape(typ)+r'\)', rf'\1.{method}()', text)
     text = text.replace('for i := range entries {\n\t\ttable.refs[i] = table.decodeRef(entries[i])', 'for i, entry := range entries.each {\n\t\ttable.refs[i] = table.decodeRef(entry)')
-    text = re.sub(r'len\((arr|entries|elements)\)', r'\1.count', text)
+    text = re.sub(r'len\((arr|entries|elements|pair)\)', r'\1.count', text)
     text = re.sub(r'range (arr|elements)\b', r'range \1.each', text)
     text = text.replace('range cndElements(raw) {', 'range cndElements(raw).each {')
     text = re.sub(r'for (\w+), (\w+) := range ([^\n]+)\.each \{', r'for cursorLoop := \3.iter(); cursorLoop.more(); {\n\1, \2 := cursorLoop.next()', text)
-    text = re.sub(r'elements\[(\d+)\]', r'elements.at(\1)', text)
-    text = re.sub(r'cndString\((cndFieldOf\([^\n]+?\))\)', r'\1.StrVal()', text)
+    text = re.sub(r'(elements|pair)\[(\d+)\]', r'\1.at(\2)', text)
     text = text.replace('jsonValue := gopurs_runtime.Box(raw)', 'jsonValue := gopurs_runtime.Box(directMaterialize(directCursor(raw)))')
     text = text.replace('json gopurs_runtime.Value) (result gopurs_runtime.Value)', 'json tcCursor) (result gopurs_runtime.Value)')
     text = re.sub(r'\bany\b', 'tcCursor', text)
@@ -107,10 +107,6 @@ def specialize(text):
     }.items():
         assert text.count(before) == 1, before
         text = text.replace(before, after)
-    for label in ['type','binderType','literalType','bindType']:
-        before = f'kind := tc_cndFieldOf(obj, "{label}", tc_cndStringValue).StrVal()'
-        assert text.count(before) == 1, before
-        text = text.replace(before, before.replace('tc_cndStringValue', 'tcBorrowedTag'))
     return text
 
 def generate():

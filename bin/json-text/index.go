@@ -4,6 +4,8 @@ package purescript
 // ignored members, is validated before schema decoding starts. Strings become
 // owned only when they enter the final result; cursors never escape as Json.
 import (
+	"encoding/binary"
+	"math/bits"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,7 +22,7 @@ var directTokenPool = sync.Pool{}
 
 const (
 	directMaxPoolTokens  = 2 << 20
-	directStringArenaCap = 4096
+	directStringArenaCap = 16384
 )
 
 type directDocument struct {
@@ -133,14 +135,25 @@ func directIndex(text string) (directCursor, bool) {
 	return directCursor{&p.document, 0}, true
 }
 func (p *directParser) space() {
-	for p.pos < len(p.document.text) {
-		switch p.document.text[p.pos] {
+	if p.pos < len(p.document.text) && p.document.text[p.pos] > ' ' {
+		return
+	}
+	p.spaceSlow()
+}
+func (p *directParser) spaceSlow() {
+	pos := p.pos
+	text := p.document.text
+	n := len(text)
+	for pos < n {
+		switch text[pos] {
 		case ' ', '\t', '\n', '\r':
-			p.pos++
+			pos++
 		default:
+			p.pos = pos
 			return
 		}
 	}
+	p.pos = pos
 }
 func (p *directParser) take(c byte) bool {
 	if p.pos < len(p.document.text) && p.document.text[p.pos] == c {
@@ -236,94 +249,137 @@ func (p *directParser) string() bool {
 	if !p.take('"') {
 		return false
 	}
+	pos := p.pos
+	n := len(text)
+	rawBytes := unsafe.Slice(unsafe.StringData(text), n)
 	escaped, nonASCII := false, false
-	for p.pos < len(text) {
-		c := text[p.pos]
-		p.pos++
-		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
-			continue
+	for pos < n {
+		for pos+8 <= n {
+			w := binary.LittleEndian.Uint64(rawBytes[pos:])
+			ctrlOrHi := ((w - 0x2020202020202020) | w) & 0x8080808080808080
+			q := w ^ 0x2222222222222222
+			isQuote := (q - 0x0101010101010101) & ^q & 0x8080808080808080
+			s := w ^ 0x5c5c5c5c5c5c5c5c
+			isSlash := (s - 0x0101010101010101) & ^s & 0x8080808080808080
+			if mask := ctrlOrHi | isQuote | isSlash; mask != 0 {
+				pos += bits.TrailingZeros64(mask) >> 3
+				goto special
+			}
+			pos += 8
 		}
+		for pos < n {
+			c := text[pos]
+			if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+				pos++
+				continue
+			}
+			goto special
+		}
+		p.pos = pos
+		return false
+	special:
+		c := text[pos]
+		pos++
 		if c == '"' {
-			end := uint32(p.pos)
-			if escaped || (nonASCII && !utf8.ValidString(text[start+1:p.pos-1])) {
+			end := uint32(pos)
+			if escaped || (nonASCII && !utf8.ValidString(text[start+1:pos-1])) {
 				end |= directNormalize
 			}
+			p.pos = pos
 			p.document.tokens = append(p.document.tokens, directToken{uint32(start), end, uint32(len(p.document.tokens) + 1)})
 			return true
 		}
 		if c < 0x20 {
+			p.pos = pos
 			return false
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-			for p.pos < len(text) && text[p.pos] >= utf8.RuneSelf {
-				p.pos++
+			for pos < n && text[pos] >= utf8.RuneSelf {
+				pos++
 			}
 			continue
 		}
 		escaped = true
-		if p.pos == len(text) {
+		if pos == n {
+			p.pos = pos
 			return false
 		}
-		escape := text[p.pos]
-		p.pos++
+		escape := text[pos]
+		pos++
 		switch escape {
 		case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
 		case 'u':
-			if _, ok := argonautJSONHex4(text, p.pos); !ok {
+			if _, ok := argonautJSONHex4(text, pos); !ok {
+				p.pos = pos
 				return false
 			}
-			p.pos += 4
+			pos += 4
 		default:
+			p.pos = pos
 			return false
 		}
 	}
+	p.pos = pos
 	return false
 }
 func (p *directParser) number() bool {
 	text := p.document.text
+	n := len(text)
 	start := p.pos
-	p.take('-')
-	if p.pos == len(text) {
+	pos := start
+	if pos < n && text[pos] == '-' {
+		pos++
+	}
+	if pos == n {
+		p.pos = pos
 		return false
 	}
-	if !p.take('0') {
-		if text[p.pos] < '1' || text[p.pos] > '9' {
+	if text[pos] == '0' {
+		pos++
+	} else {
+		if text[pos] < '1' || text[pos] > '9' {
+			p.pos = pos
 			return false
 		}
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		pos++
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
 	}
 	integer := true
-	if p.take('.') {
+	if pos < n && text[pos] == '.' {
 		integer = false
-		digits := p.pos
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		pos++
+		digits := pos
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
-		if digits == p.pos {
+		if digits == pos {
+			p.pos = pos
 			return false
 		}
 	}
-	if p.pos < len(text) && (text[p.pos] == 'e' || text[p.pos] == 'E') {
+	if pos < n && (text[pos] == 'e' || text[pos] == 'E') {
 		integer = false
-		p.pos++
-		if !p.take('+') {
-			p.take('-')
+		pos++
+		if pos < n && (text[pos] == '+' || text[pos] == '-') {
+			pos++
 		}
-		digits := p.pos
-		for p.pos < len(text) && text[p.pos] >= '0' && text[p.pos] <= '9' {
-			p.pos++
+		digits := pos
+		for pos < n && text[pos] >= '0' && text[pos] <= '9' {
+			pos++
 		}
-		if digits == p.pos {
+		if digits == pos {
+			p.pos = pos
 			return false
 		}
 	}
+	p.pos = pos
 	// Short integers are finite by construction. Overflow in every other
 	// number must fail even if the schema never reads that member.
-	if !integer || p.pos-start > 15 {
-		if _, err := strconv.ParseFloat(text[start:p.pos], 64); err != nil {
+	if !integer || pos-start > 15 {
+		if _, err := strconv.ParseFloat(text[start:pos], 64); err != nil {
 			return false
 		}
 	}

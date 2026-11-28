@@ -177,26 +177,63 @@ func vsArray(value gopurs_runtime.Value) []gopurs_runtime.Value {
 	return nil
 }
 
-var vsEmptyUsageValue = gopurs_runtime.RecordDict2("bindingUsage", "variableUse",
-	gopurs_runtime.Value{Type: 9, IntVal: vsTagJust},
-	gopurs_runtime.Value{Type: 9, IntVal: vsTagJust})
-
-func vsEmptyUsage() gopurs_runtime.Value {
-	return vsEmptyUsageValue
+// Fast record field accessors for the canonical shapes produced by the decoder,
+// always falling back to RecordGet for any non-canonical record representation.
+func vsGetSourceUsage(ann gopurs_runtime.Value) gopurs_runtime.Value {
+	if ann.Type == gopurs_runtime.TypeRecord4 && ann.UnsafePtr != nil {
+		r := (*gopurs_runtime.RecordData4)(ann.UnsafePtr)
+		if r.K1 == "sourceUsage" {
+			return r.V1
+		}
+	}
+	return gopurs_runtime.RecordGet(ann, "sourceUsage")
 }
 
-// usage: the annotation's sourceUsage facts, defaulting to empty.
-func vsUsage(ann gopurs_runtime.Value) gopurs_runtime.Value {
-	sourceUsage := gopurs_runtime.RecordGet(ann, "sourceUsage")
-	if vsIsJust(sourceUsage) {
-		return vsFromJust(sourceUsage)
+func vsGetUsageFields(info gopurs_runtime.Value) (gopurs_runtime.Value, gopurs_runtime.Value) {
+	if info.Type == gopurs_runtime.TypeRecord2 && info.UnsafePtr != nil {
+		r := (*gopurs_runtime.RecordData2)(info.UnsafePtr)
+		if r.K0 == "bindingUsage" && r.K1 == "variableUse" {
+			return r.V0, r.V1
+		}
 	}
-	return vsEmptyUsage()
+	return gopurs_runtime.RecordGet(info, "bindingUsage"), gopurs_runtime.RecordGet(info, "variableUse")
+}
+
+func vsGetBindingField(v gopurs_runtime.Value) gopurs_runtime.Value {
+	if v.UnsafePtr != nil {
+		switch v.Type {
+		case gopurs_runtime.TypeRecord3:
+			r := (*gopurs_runtime.RecordData3)(v.UnsafePtr)
+			if r.K0 == "binding" {
+				return r.V0
+			}
+		case gopurs_runtime.TypeRecord2:
+			r := (*gopurs_runtime.RecordData2)(v.UnsafePtr)
+			if r.K0 == "binding" {
+				return r.V0
+			}
+		}
+	}
+	return gopurs_runtime.RecordGet(v, "binding")
+}
+
+func vsGetIdentityFields(identity gopurs_runtime.Value) (int64, string) {
+	if identity.Type == gopurs_runtime.TypeRecord2 && identity.UnsafePtr != nil {
+		r := (*gopurs_runtime.RecordData2)(identity.UnsafePtr)
+		if r.K0 == "bindingId" && r.K1 == "moduleName" {
+			return r.V0.IntVal, r.V1.StrVal()
+		}
+	}
+	return gopurs_runtime.RecordGet(identity, "bindingId").IntVal, gopurs_runtime.RecordGet(identity, "moduleName").StrVal()
 }
 
 func (c *vsChecker) plain(ann gopurs_runtime.Value) {
-	info := vsUsage(ann)
-	if !vsIsJust(gopurs_runtime.RecordGet(info, "bindingUsage")) && !vsIsJust(gopurs_runtime.RecordGet(info, "variableUse")) {
+	sourceUsage := vsGetSourceUsage(ann)
+	if !vsIsJust(sourceUsage) {
+		return
+	}
+	bu, vu := vsGetUsageFields(vsFromJust(sourceUsage))
+	if !vsIsJust(bu) && !vsIsJust(vu) {
 		return
 	}
 	c.fail("source usage facts on a nonlocal annotation")
@@ -205,14 +242,17 @@ func (c *vsChecker) plain(ann gopurs_runtime.Value) {
 // register returns the scope extended with ident. Scopes are persistent linked
 // frames allocated from the checker's temporary slab.
 func (c *vsChecker) register(moduleName string, scope *vsScope, ann gopurs_runtime.Value, ident string) *vsScope {
-	info := vsUsage(ann)
-	if vsIsJust(gopurs_runtime.RecordGet(info, "variableUse")) {
+	sourceUsage := vsGetSourceUsage(ann)
+	if !vsIsJust(sourceUsage) {
+		return c.allocScope(scope, ident, false, 0)
+	}
+	bu, vu := vsGetUsageFields(vsFromJust(sourceUsage))
+	if vsIsJust(vu) {
 		c.fail("variableUse on a binding annotation")
 	}
-	if bindingUsage := gopurs_runtime.RecordGet(info, "bindingUsage"); vsIsJust(bindingUsage) {
-		identity := gopurs_runtime.RecordGet(vsFromJust(bindingUsage), "binding")
-		bindingID := gopurs_runtime.RecordGet(identity, "bindingId").IntVal
-		origin := gopurs_runtime.RecordGet(identity, "moduleName").StrVal()
+	if vsIsJust(bu) {
+		identity := vsGetBindingField(vsFromJust(bu))
+		bindingID, origin := vsGetIdentityFields(identity)
 		if origin != moduleName {
 			c.fail("source binding from another module")
 		}
@@ -252,12 +292,16 @@ func (c *vsChecker) expression(moduleName string, scope *vsScope, expr gopurs_ru
 	switch expr.IntVal {
 	case vsTagExprVar:
 		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_ExprVar[gopurs_runtime.Value])(expr.UnsafePtr)
-		info := vsUsage(value.V0)
-		if vsIsJust(gopurs_runtime.RecordGet(info, "bindingUsage")) {
+		sourceUsage := vsGetSourceUsage(value.V0)
+		if !vsIsJust(sourceUsage) {
+			return
+		}
+		bu, vu := vsGetUsageFields(vsFromJust(sourceUsage))
+		if vsIsJust(bu) {
 			c.fail("bindingUsage on a variable occurrence")
 		}
-		if variableUse := gopurs_runtime.RecordGet(info, "variableUse"); vsIsJust(variableUse) {
-			use := vsFromJust(variableUse)
+		if vsIsJust(vu) {
+			use := vsFromJust(vu)
 			qualified := value.V1
 			var targetID int64
 			hasTarget := false
@@ -267,16 +311,26 @@ func (c *vsChecker) expression(moduleName string, scope *vsScope, expr gopurs_ru
 					hasTarget = true
 				}
 			}
-			expected := gopurs_runtime.RecordGet(use, "binding")
-			if !hasTarget || c.moduleName != gopurs_runtime.RecordGet(expected, "moduleName").StrVal() || targetID != gopurs_runtime.RecordGet(expected, "bindingId").IntVal {
+			expected := vsGetBindingField(use)
+			expectedID, expectedMod := vsGetIdentityFields(expected)
+			if !hasTarget || c.moduleName != expectedMod || targetID != expectedID {
 				c.fail("variableUse outside its lexical binding")
 			}
 		}
 	case vsTagExprLit:
 		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_ExprLit[gopurs_runtime.Value])(expr.UnsafePtr)
 		c.plain(value.V0)
-		for _, item := range vsLiteralValues(value.V1) {
-			c.expression(moduleName, scope, item)
+		switch value.V1.IntVal {
+		case vsTagLitArray:
+			lit := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value])(value.V1.UnsafePtr)
+			for _, item := range lit.V0 {
+				c.expression(moduleName, scope, item)
+			}
+		case vsTagLitRecord:
+			lit := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value])(value.V1.UnsafePtr)
+			for _, prop := range lit.V0 {
+				c.expression(moduleName, scope, prop.V1)
+			}
 		}
 	case vsTagExprConstructor:
 		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_ExprConstructor[gopurs_runtime.Value])(expr.UnsafePtr)
@@ -370,30 +424,23 @@ func (c *vsChecker) binder(moduleName string, scope *vsScope, binderValue gopurs
 		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_BinderLit[gopurs_runtime.Value])(binderValue.UnsafePtr)
 		c.plain(value.V0)
 		inner := scope
-		for _, item := range vsLiteralValues(value.V1) {
-			inner = c.binder(moduleName, inner, item)
+		switch value.V1.IntVal {
+		case vsTagLitArray:
+			lit := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value])(value.V1.UnsafePtr)
+			for _, item := range lit.V0 {
+				inner = c.binder(moduleName, inner, item)
+			}
+		case vsTagLitRecord:
+			lit := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value])(value.V1.UnsafePtr)
+			for _, prop := range lit.V0 {
+				inner = c.binder(moduleName, inner, prop.V1)
+			}
 		}
 		return inner
 	default:
 		c.fail("Binder")
 		return scope
 	}
-}
-
-func vsLiteralValues(literal gopurs_runtime.Value) []gopurs_runtime.Value {
-	switch literal.IntVal {
-	case vsTagLitArray:
-		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitArray[gopurs_runtime.Value])(literal.UnsafePtr)
-		return value.V0
-	case vsTagLitRecord:
-		value := (*Constructor_PureScript_Backend_Optimizer_CoreFn_LitRecord[gopurs_runtime.Value])(literal.UnsafePtr)
-		out := make([]gopurs_runtime.Value, len(value.V0))
-		for i, prop := range value.V0 {
-			out[i] = prop.V1
-		}
-		return out
-	}
-	return nil
 }
 
 func (c *vsChecker) top(bind gopurs_runtime.Value) {
