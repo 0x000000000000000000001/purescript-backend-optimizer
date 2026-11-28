@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 	"unsafe"
@@ -223,6 +224,9 @@ func tc_ntStringArrayField(obj tc_ntObject, key string) ([]string, gopurs_runtim
 	if !ok {
 		return nil, tc_ntAtKey(key, tc_ntTypeMismatch("Failed decode")), false
 	}
+	if arr.count == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
 	out := make([]string, arr.count)
 	for cursorLoop := arr.iter(); cursorLoop.more(); {
 		i, element := cursorLoop.next()
@@ -235,7 +239,7 @@ func tc_ntStringArrayField(obj tc_ntObject, key string) ([]string, gopurs_runtim
 	return out, gopurs_runtime.Value{}, true
 }
 
-func tc_ntIntArrayField(obj tc_ntObject, key string) ([]int64, gopurs_runtime.Value, bool) {
+func (t *tc_ntTable) tc_ntIntArrayField(obj tc_ntObject, key string) ([]int64, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup(key)
 	if !ok {
 		return nil, tc_ntAtKey(key, tc_ntMissingValue()), false
@@ -244,7 +248,23 @@ func tc_ntIntArrayField(obj tc_ntObject, key string) ([]int64, gopurs_runtime.Va
 	if !ok {
 		return nil, tc_ntAtKey(key, tc_ntTypeMismatch("Failed decode")), false
 	}
-	out := make([]int64, arr.count)
+	n := arr.count
+	if n == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
+	start := len(t.argsSlab)
+	if start+n <= cap(t.argsSlab) {
+		t.argsSlab = t.argsSlab[:start+n]
+	} else {
+		newCap := cap(t.argsSlab) * 2
+		if newCap < start+n {
+			newCap = start + n
+		}
+		grown := make([]int64, start+n, newCap)
+		copy(grown, t.argsSlab)
+		t.argsSlab = grown
+	}
+	out := t.argsSlab[start : start+n : start+n]
 	for cursorLoop := arr.iter(); cursorLoop.more(); {
 		i, element := cursorLoop.next()
 		value, err, ok := tc_ntInt(element)
@@ -350,7 +370,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		if !ok {
 			return tc_ntRef{value: err}
 		}
-		args, err, ok := tc_ntIntArrayField(obj, "args")
+		args, err, ok := t.tc_ntIntArrayField(obj, "args")
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -360,10 +380,10 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		if !ok {
 			return tc_ntRef{value: err}
 		}
-		args, argsErr, argsOK := tc_ntIntArrayField(obj, "args")
+		args, argsErr, argsOK := t.tc_ntIntArrayField(obj, "args")
 		return tc_ntRef{ok: true, kind: tc_ntRefTypeApp, link: ctor, args: args, argsOK: argsOK, value: argsErr}
 	case "Func":
-		args, err, ok := tc_ntIntArrayField(obj, "args")
+		args, err, ok := t.tc_ntIntArrayField(obj, "args")
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -422,7 +442,7 @@ func (t *tc_ntTable) decodeRef(raw tcCursor) tc_ntRef {
 		}
 		return tc_ntRef{ok: true, kind: tc_ntRefForAll, names: vars, link: body}
 	case "ConstrainedType":
-		constraints, err, ok := tc_ntDecodeConstraints(obj)
+		constraints, err, ok := t.tc_ntDecodeConstraints(obj)
 		if !ok {
 			return tc_ntRef{value: err}
 		}
@@ -495,7 +515,7 @@ func tc_ntDecodeFields(obj tc_ntObject) ([]tc_ntFieldRef, gopurs_runtime.Value, 
 	return out, gopurs_runtime.Value{}, true
 }
 
-func tc_ntDecodeConstraints(obj tc_ntObject) ([]tc_ntConstraintRef, gopurs_runtime.Value, bool) {
+func (t *tc_ntTable) tc_ntDecodeConstraints(obj tc_ntObject) ([]tc_ntConstraintRef, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup("constraints")
 	if !ok {
 		return nil, tc_ntAtKey("constraints", tc_ntMissingValue()), false
@@ -515,7 +535,7 @@ func tc_ntDecodeConstraints(obj tc_ntObject) ([]tc_ntConstraintRef, gopurs_runti
 		if !ok {
 			return nil, tc_ntAtKey("constraints", err), false
 		}
-		args, err, ok := tc_ntIntArrayField(constraint, "args")
+		args, err, ok := t.tc_ntIntArrayField(constraint, "args")
 		if !ok {
 			return nil, tc_ntAtKey("constraints", err), false
 		}
@@ -532,10 +552,20 @@ type tc_ntResult struct {
 	slice []gopurs_runtime.Value
 }
 
+type tc_ntTableScratch struct {
+	refs     []tc_ntRef
+	pending  []int64
+	state    []uint8
+	argsSlab []int64
+}
+
+var tc_ntTableScratchPool = sync.Pool{}
+
 type tc_ntTable struct {
-	refs    []tc_ntRef
-	pending []int64
-	state   []uint8
+	refs     []tc_ntRef
+	pending  []int64
+	state    []uint8
+	argsSlab []int64
 	// state distinguishes a stored error (1) from a resolved type (2).
 	values []gopurs_runtime.Value
 }
@@ -595,6 +625,9 @@ func (t *tc_ntTable) checkArgs(args []int64, force bool) tc_ntResult {
 
 // Materialize only after all dependencies needed by the constructor are ready.
 func (t *tc_ntTable) argumentValues(args []int64, force bool) []gopurs_runtime.Value {
+	if len(args) == 0 {
+		return nil
+	}
 	values := make([]gopurs_runtime.Value, len(args))
 	for i, id := range args {
 		values[i] = t.resolveId(id, force).value
@@ -786,12 +819,51 @@ func tc_decodeTypeTableNative(raw tcCursor) gopurs_runtime.Value {
 		return tc_ntLeft(tc_ntTypeMismatch("Array"))
 	}
 	count := entries.count
-	table := &tc_ntTable{
-		refs:    make([]tc_ntRef, count),
-		pending: make([]int64, count),
-		state:   make([]uint8, count),
-		values:  make([]gopurs_runtime.Value, count),
+	var scratch *tc_ntTableScratch
+	if v := tc_ntTableScratchPool.Get(); v != nil {
+		scratch = v.(*tc_ntTableScratch)
+	} else {
+		scratch = &tc_ntTableScratch{}
 	}
+	if cap(scratch.refs) < count {
+		scratch.refs = make([]tc_ntRef, count)
+	} else {
+		scratch.refs = scratch.refs[:count]
+	}
+	if cap(scratch.pending) < count {
+		scratch.pending = make([]int64, count)
+	} else {
+		scratch.pending = scratch.pending[:count]
+	}
+	if cap(scratch.state) < count {
+		scratch.state = make([]uint8, count)
+	} else {
+		scratch.state = scratch.state[:count]
+		clear(scratch.state)
+	}
+	wantArgs := count * 2
+	if wantArgs < 64 {
+		wantArgs = 64
+	}
+	if cap(scratch.argsSlab) < wantArgs {
+		scratch.argsSlab = make([]int64, 0, wantArgs)
+	} else {
+		scratch.argsSlab = scratch.argsSlab[:0]
+	}
+	table := &tc_ntTable{
+		refs:     scratch.refs,
+		pending:  scratch.pending,
+		state:    scratch.state,
+		argsSlab: scratch.argsSlab,
+		values:   make([]gopurs_runtime.Value, count),
+	}
+	defer func() {
+		clear(scratch.refs)
+		scratch.argsSlab = table.argsSlab[:0]
+		if cap(scratch.refs) <= 1<<18 && cap(scratch.pending) <= 1<<18 && cap(scratch.state) <= 1<<18 && cap(scratch.argsSlab) <= 1<<19 {
+			tc_ntTableScratchPool.Put(scratch)
+		}
+	}()
 	for cursorLoop := entries.iter(); cursorLoop.more(); {
 		i, entry := cursorLoop.next()
 		table.refs[i] = table.decodeRef(entry)
@@ -1418,12 +1490,32 @@ func tc_cndAlt(first func() gopurs_runtime.Value, second func() gopurs_runtime.V
 // ---- leaf decoders ----
 
 func tc_cndModuleName(raw tcCursor) string {
-	values := tc_cndValues(tc_cndArrayDecode(raw, tc_cndStringValue))
-	parts := make([]string, len(values))
-	for i, value := range values {
-		parts[i] = value.StrVal()
+	elements := tc_cndElements(raw)
+	n := elements.count
+	if n == 0 {
+		return ""
 	}
-	return strings.Join(parts, ".")
+	if n == 1 {
+		s, ok := elements.at(0).text()
+		if !ok {
+			tc_cndFailValue(gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, 0, tc_ntTypeMismatch("String")})})
+		}
+		return s
+	}
+	var stackBuf [128]byte
+	buf := stackBuf[:0]
+	for cursorLoop := elements.iter(); cursorLoop.more(); {
+		i, element := cursorLoop.next()
+		s, ok := element.borrowedText()
+		if !ok {
+			tc_cndFailValue(gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, int64(i), tc_ntTypeMismatch("String")})})
+		}
+		if i > 0 {
+			buf = append(buf, '.')
+		}
+		buf = append(buf, s...)
+	}
+	return raw.document.cloneBytesOwned(buf)
 }
 
 func tc_cndModuleNameValue(raw tcCursor) gopurs_runtime.Value {
@@ -1438,15 +1530,15 @@ func tc_cndQualified(raw tcCursor, nameDecode func(tcCursor) gopurs_runtime.Valu
 	obj := tc_cndObject(raw)
 	var maybe *Constructor_Data_Maybe_Just[string]
 	if rawModule, present := obj.Lookup("moduleName"); present && !tc_cndIsNull(rawModule) {
-		name, failure := tc_cndTryString(func() string { return tc_cndModuleName(rawModule) })
-		if failure != nil {
-			tc_cndFailValue(failure.err)
-		}
+		name := tc_cndModuleName(rawModule)
 		maybe = &Constructor_Data_Maybe_Just[string]{1, name}
 	}
 	rawIdentifier, present := obj.Lookup("identifier")
 	if !present {
 		tc_cndFailValue(tc_ntAtKey("identifier", tc_ntMissingValue()))
+	}
+	if identifier, ok := rawIdentifier.text(); ok {
+		return gopurs_runtime.Value{Type: 9, IntVal: tc_cndTagQualified, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]{1, maybe, identifier})}
 	}
 	identifier, failure := tc_cndTryString(func() string { return nameDecode(rawIdentifier).StrVal() })
 	if failure != nil {
@@ -2058,10 +2150,85 @@ func tcDecodeModule(fallback gopurs_runtime.Value, validate gopurs_runtime.Value
 // their length, and objects the last key token. Key.next links to the preceding
 // key in that object; value.next always skips the complete value subtree.
 type directToken struct{ start, end, next uint32 }
+
+var directTokenPool = sync.Pool{}
+
+const (
+	directMaxPoolTokens  = 2 << 20
+	directStringArenaCap = 4096
+)
+
 type directDocument struct {
-	text   string
-	tokens []directToken
+	text        string
+	tokens      []directToken
+	pooled      *[]directToken
+	stringChunk []byte
 }
+
+func (d *directDocument) release() {
+	if d == nil || d.pooled == nil {
+		return
+	}
+	buf := d.tokens
+	d.tokens = nil
+	p := d.pooled
+	d.pooled = nil
+	if cap(buf) <= directMaxPoolTokens {
+		*p = buf[:0]
+		directTokenPool.Put(p)
+	}
+}
+
+func (d *directDocument) cloneBytesOwned(src []byte) string {
+	n := len(src)
+	if n == 0 {
+		return ""
+	}
+	if cap(d.stringChunk)-len(d.stringChunk) >= n {
+		off := len(d.stringChunk)
+		d.stringChunk = append(d.stringChunk, src...)
+		return unsafe.String(&d.stringChunk[off], n)
+	}
+	return d.cloneBytesOwnedSlow(src)
+}
+
+func (d *directDocument) cloneBytesOwnedSlow(src []byte) string {
+	n := len(src)
+	if n > directStringArenaCap/2 {
+		b := make([]byte, n)
+		copy(b, src)
+		return unsafe.String(&b[0], n)
+	}
+	b := make([]byte, n, directStringArenaCap)
+	copy(b, src)
+	d.stringChunk = b
+	return unsafe.String(&b[0], n)
+}
+
+func (d *directDocument) cloneOwned(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	if cap(d.stringChunk)-len(d.stringChunk) >= n {
+		off := len(d.stringChunk)
+		d.stringChunk = append(d.stringChunk, s...)
+		return unsafe.String(&d.stringChunk[off], n)
+	}
+	return d.cloneOwnedSlow(s)
+}
+
+func (d *directDocument) cloneOwnedSlow(s string) string {
+	n := len(s)
+	if n > directStringArenaCap/2 {
+		return strings.Clone(s)
+	}
+	b := make([]byte, n, directStringArenaCap)
+	copy(b, s)
+	d.stringChunk = b
+	return unsafe.String(&b[0], n)
+}
+
 type directCursor struct {
 	document *directDocument
 	index    uint32
@@ -2077,12 +2244,25 @@ func directIndex(text string) (directCursor, bool) {
 	if uint64(len(text)) >= uint64(directNormalize) {
 		return directCursor{}, false
 	}
-	p := directParser{document: directDocument{text: text, tokens: make([]directToken, 0, len(text)/6+8)}}
+	wantCap := len(text)/6 + 8
+	var pooled *[]directToken
+	var tokens []directToken
+	if v := directTokenPool.Get(); v != nil {
+		pooled = v.(*[]directToken)
+		tokens = (*pooled)[:0]
+	}
+	if cap(tokens) < wantCap {
+		tokens = make([]directToken, 0, wantCap)
+		pooled = &tokens
+	}
+	p := directParser{document: directDocument{text: text, tokens: tokens, pooled: pooled}}
 	if !p.value(0) {
+		p.document.release()
 		return directCursor{}, false
 	}
 	p.space()
 	if p.pos != len(text) {
+		p.document.release()
 		return directCursor{}, false
 	}
 	return directCursor{&p.document, 0}, true
@@ -2195,6 +2375,9 @@ func (p *directParser) string() bool {
 	for p.pos < len(text) {
 		c := text[p.pos]
 		p.pos++
+		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+			continue
+		}
 		if c == '"' {
 			end := uint32(p.pos)
 			if escaped || (nonASCII && !utf8.ValidString(text[start+1:p.pos-1])) {
@@ -2208,8 +2391,9 @@ func (p *directParser) string() bool {
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-		}
-		if c != '\\' {
+			for p.pos < len(text) && text[p.pos] >= utf8.RuneSelf {
+				p.pos++
+			}
 			continue
 		}
 		escaped = true
@@ -2294,7 +2478,17 @@ func (cursor directCursor) string(owned bool) string {
 		return value
 	}
 	if owned {
-		return strings.Clone(text)
+		d := cursor.document
+		n := len(text)
+		if n == 0 {
+			return ""
+		}
+		if cap(d.stringChunk)-len(d.stringChunk) >= n {
+			off := len(d.stringChunk)
+			d.stringChunk = append(d.stringChunk, text...)
+			return unsafe.String(&d.stringChunk[off], n)
+		}
+		return d.cloneOwnedSlow(text)
 	}
 	return text
 }
@@ -2501,6 +2695,7 @@ func ParseModuleTextImpl(fallback, validate, printError gopurs_runtime.Value, te
 	if !ok {
 		return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text))
 	}
+	defer cursor.document.release()
 	result := tcDecodeModule(gopurs_runtime.Value{}, validate, tcCursor(cursor))
 	if tc_cndIsLeft(result) {
 		return tc_cndLeft(gopurs_runtime.Apply(printError, tc_cndLeftPayload(result)))

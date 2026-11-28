@@ -33,6 +33,35 @@ def specialize(text):
             '\t\tfor _, element := range cndElements(raw) {\n'
             '\t\t\tindexedElements = append(indexedElements, element)\n\t\t}')
     text = function(text, 'cndStringLiteralValue', indexed_literals)
+    text = function(text, 'cndModuleName',
+        'func cndModuleName(raw any) string {\n'
+        '\telements := cndElements(raw)\n'
+        '\tn := elements.count\n'
+        '\tif n == 0 {\n'
+        '\t\treturn ""\n'
+        '\t}\n'
+        '\tif n == 1 {\n'
+        '\t\ts, ok := elements.at(0).text()\n'
+        '\t\tif !ok {\n'
+        '\t\t\tcndFailValue(gopurs_runtime.Value{Type: 9, IntVal: cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, 0, ntTypeMismatch("String")})})\n'
+        '\t\t}\n'
+        '\t\treturn s\n'
+        '\t}\n'
+        '\tvar stackBuf [128]byte\n'
+        '\tbuf := stackBuf[:0]\n'
+        '\tfor cursorLoop := elements.iter(); cursorLoop.more(); {\n'
+        '\t\ti, element := cursorLoop.next()\n'
+        '\t\ts, ok := element.borrowedText()\n'
+        '\t\tif !ok {\n'
+        '\t\t\tcndFailValue(gopurs_runtime.Value{Type: 9, IntVal: cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, int64(i), ntTypeMismatch("String")})})\n'
+        '\t\t}\n'
+        '\t\tif i > 0 {\n'
+        '\t\t\tbuf = append(buf, \'.\')\n'
+        '\t\t}\n'
+        '\t\tbuf = append(buf, s...)\n'
+        '\t}\n'
+        '\treturn raw.document.cloneBytesOwned(buf)\n'
+        '}')
     # Keep the text decoder's existing native Int-literal policy: the frontend
     # emits Int32-min as negate 2147483648. Type-table indices still use ntInt's
     # Int32 check; only ndInt/cndInt accept the operand before negation.
@@ -104,6 +133,7 @@ def generate():
 func ParseModuleTextImpl(fallback, validate, printError gopurs_runtime.Value, text string) gopurs_runtime.Value {
     cursor, ok := directIndex(text)
     if !ok { return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text)) }
+    defer cursor.document.release()
     result := tcDecodeModule(gopurs_runtime.Value{}, validate, tcCursor(cursor))
     if tc_cndIsLeft(result) {
         return tc_cndLeft(gopurs_runtime.Apply(printError, tc_cndLeftPayload(result)))

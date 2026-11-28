@@ -7,7 +7,7 @@ package PureScript_Backend_Optimizer_CoreFn_Usage
 // JavaScript backend.
 
 import (
-	"strconv"
+	"sync"
 	"unsafe"
 
 	"gopurs/output/gopurs_runtime"
@@ -45,32 +45,101 @@ const (
 	vsTagLitRecord       = 3197411319
 )
 
-// A scope entry is nil for an unannotated local (which still hides an outer
-// annotated variable of the same name) and non-nil for a known identity.
-type vsIdentity struct {
-	moduleName string
-	bindingID  int64
-}
-
 // Scopes are persistent: register prepends a frame instead of copying the map.
+// Every binding registered inside a module shares c.moduleName, so embedding
+// hasIdentity and bindingID avoids a separate heap vsIdentity allocation.
 type vsScope struct {
-	parent   *vsScope
-	ident    string
-	identity *vsIdentity
+	parent      *vsScope
+	ident       string
+	bindingID   int64
+	hasIdentity bool
 }
 
-func (s *vsScope) lookup(ident string) (*vsIdentity, bool) {
+func (s *vsScope) lookup(ident string) (int64, bool, bool) {
 	for current := s; current != nil; current = current.parent {
 		if current.ident == ident {
-			return current.identity, true
+			return current.bindingID, current.hasIdentity, true
 		}
 	}
-	return nil, false
+	return 0, false, false
 }
 
+const vsBitsetWords = 1024 // covers bindingID in [0, 65536) without map allocation
+
 type vsChecker struct {
-	moduleName string
-	seen       map[string]bool
+	moduleName   string
+	seenBits     [vsBitsetWords]uint64
+	dirtyWords   []int
+	seenOverflow map[int64]struct{}
+	scopeSlab    []vsScope
+}
+
+var vsCheckerPool = sync.Pool{
+	New: func() any {
+		return &vsChecker{
+			dirtyWords: make([]int, 0, 64),
+			scopeSlab:  make([]vsScope, 0, 256),
+		}
+	},
+}
+
+func (c *vsChecker) reset() {
+	for _, w := range c.dirtyWords {
+		c.seenBits[w] = 0
+	}
+	c.dirtyWords = c.dirtyWords[:0]
+	if len(c.seenOverflow) > 0 {
+		clear(c.seenOverflow)
+	}
+	if cap(c.scopeSlab) <= 1<<17 {
+		clear(c.scopeSlab)
+		c.scopeSlab = c.scopeSlab[:0]
+	} else {
+		c.scopeSlab = nil
+	}
+	c.moduleName = ""
+}
+
+func (c *vsChecker) allocScope(parent *vsScope, ident string, hasIdentity bool, bindingID int64) *vsScope {
+	if len(c.scopeSlab) == cap(c.scopeSlab) {
+		newCap := cap(c.scopeSlab) * 2
+		if newCap < 256 {
+			newCap = 256
+		}
+		c.scopeSlab = make([]vsScope, 0, newCap)
+	}
+	idx := len(c.scopeSlab)
+	c.scopeSlab = c.scopeSlab[:idx+1]
+	s := &c.scopeSlab[idx]
+	s.parent = parent
+	s.ident = ident
+	s.bindingID = bindingID
+	s.hasIdentity = hasIdentity
+	return s
+}
+
+func (c *vsChecker) markSeen(bindingID int64) bool {
+	if uint64(bindingID) < uint64(vsBitsetWords*64) {
+		word := int(uint64(bindingID) >> 6)
+		mask := uint64(1) << (uint64(bindingID) & 63)
+		prev := c.seenBits[word]
+		if prev&mask != 0 {
+			return false
+		}
+		if prev == 0 {
+			c.dirtyWords = append(c.dirtyWords, word)
+		}
+		c.seenBits[word] = prev | mask
+		return true
+	}
+	if c.seenOverflow == nil {
+		c.seenOverflow = make(map[int64]struct{}, 8)
+	}
+	if _, exists := c.seenOverflow[bindingID]; exists {
+		return false
+	}
+	c.seenOverflow[bindingID] = struct{}{}
+	return true
 }
 
 type vsFailure struct {
@@ -133,8 +202,8 @@ func (c *vsChecker) plain(ann gopurs_runtime.Value) {
 	c.fail("source usage facts on a nonlocal annotation")
 }
 
-// register returns the scope extended with ident. Scopes are copied because
-// PureScript scopes are persistent maps.
+// register returns the scope extended with ident. Scopes are persistent linked
+// frames allocated from the checker's temporary slab.
 func (c *vsChecker) register(moduleName string, scope *vsScope, ann gopurs_runtime.Value, ident string) *vsScope {
 	info := vsUsage(ann)
 	if vsIsJust(gopurs_runtime.RecordGet(info, "variableUse")) {
@@ -147,14 +216,12 @@ func (c *vsChecker) register(moduleName string, scope *vsScope, ann gopurs_runti
 		if origin != moduleName {
 			c.fail("source binding from another module")
 		}
-		key := origin + "#" + strconv.FormatInt(bindingID, 10)
-		if c.seen[key] {
+		if !c.markSeen(bindingID) {
 			c.fail("duplicate source bindingId")
 		}
-		c.seen[key] = true
-		return &vsScope{parent: scope, ident: ident, identity: &vsIdentity{moduleName: origin, bindingID: bindingID}}
+		return c.allocScope(scope, ident, true, bindingID)
 	}
-	return &vsScope{parent: scope, ident: ident}
+	return c.allocScope(scope, ident, false, 0)
 }
 
 func (c *vsChecker) bindings(moduleName string, scope *vsScope, group []gopurs_runtime.Value) *vsScope {
@@ -192,14 +259,16 @@ func (c *vsChecker) expression(moduleName string, scope *vsScope, expr gopurs_ru
 		if variableUse := gopurs_runtime.RecordGet(info, "variableUse"); vsIsJust(variableUse) {
 			use := vsFromJust(variableUse)
 			qualified := value.V1
-			var target *vsIdentity
+			var targetID int64
+			hasTarget := false
 			if qualified.V0 == nil {
-				if entry, found := scope.lookup(qualified.V1); found {
-					target = entry
+				if id, hasID, found := scope.lookup(qualified.V1); found && hasID {
+					targetID = id
+					hasTarget = true
 				}
 			}
 			expected := gopurs_runtime.RecordGet(use, "binding")
-			if target == nil || target.moduleName != gopurs_runtime.RecordGet(expected, "moduleName").StrVal() || target.bindingID != gopurs_runtime.RecordGet(expected, "bindingId").IntVal {
+			if !hasTarget || c.moduleName != gopurs_runtime.RecordGet(expected, "moduleName").StrVal() || targetID != gopurs_runtime.RecordGet(expected, "bindingId").IntVal {
 				c.fail("variableUse outside its lexical binding")
 			}
 		}
@@ -358,7 +427,12 @@ func ValidateSourceUsageModuleImpl(fallback gopurs_runtime.Value, moduleValue go
 		}
 	}()
 	name := gopurs_runtime.RecordGet(moduleValue, "name").StrVal()
-	checker := &vsChecker{moduleName: name, seen: map[string]bool{}}
+	checker := vsCheckerPool.Get().(*vsChecker)
+	checker.moduleName = name
+	defer func() {
+		checker.reset()
+		vsCheckerPool.Put(checker)
+	}()
 	for _, importValue := range vsArray(gopurs_runtime.RecordGet(moduleValue, "imports")) {
 		imported := (*Constructor_PureScript_Backend_Optimizer_CoreFn_Import[gopurs_runtime.Value])(importValue.UnsafePtr)
 		checker.plain(imported.V0)

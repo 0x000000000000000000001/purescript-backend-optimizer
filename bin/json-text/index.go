@@ -6,17 +6,94 @@ package purescript
 import (
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
 
 // Scalars store their source end (plus a string-normalization flag), arrays
 // their length, and objects the last key token. Key.next links to the preceding
 // key in that object; value.next always skips the complete value subtree.
 type directToken struct{ start, end, next uint32 }
+
+var directTokenPool = sync.Pool{}
+
+const (
+	directMaxPoolTokens  = 2 << 20
+	directStringArenaCap = 4096
+)
+
 type directDocument struct {
-	text   string
-	tokens []directToken
+	text        string
+	tokens      []directToken
+	pooled      *[]directToken
+	stringChunk []byte
 }
+
+func (d *directDocument) release() {
+	if d == nil || d.pooled == nil {
+		return
+	}
+	buf := d.tokens
+	d.tokens = nil
+	p := d.pooled
+	d.pooled = nil
+	if cap(buf) <= directMaxPoolTokens {
+		*p = buf[:0]
+		directTokenPool.Put(p)
+	}
+}
+
+func (d *directDocument) cloneBytesOwned(src []byte) string {
+	n := len(src)
+	if n == 0 {
+		return ""
+	}
+	if cap(d.stringChunk)-len(d.stringChunk) >= n {
+		off := len(d.stringChunk)
+		d.stringChunk = append(d.stringChunk, src...)
+		return unsafe.String(&d.stringChunk[off], n)
+	}
+	return d.cloneBytesOwnedSlow(src)
+}
+
+func (d *directDocument) cloneBytesOwnedSlow(src []byte) string {
+	n := len(src)
+	if n > directStringArenaCap/2 {
+		b := make([]byte, n)
+		copy(b, src)
+		return unsafe.String(&b[0], n)
+	}
+	b := make([]byte, n, directStringArenaCap)
+	copy(b, src)
+	d.stringChunk = b
+	return unsafe.String(&b[0], n)
+}
+
+func (d *directDocument) cloneOwned(s string) string {
+	n := len(s)
+	if n == 0 {
+		return ""
+	}
+	if cap(d.stringChunk)-len(d.stringChunk) >= n {
+		off := len(d.stringChunk)
+		d.stringChunk = append(d.stringChunk, s...)
+		return unsafe.String(&d.stringChunk[off], n)
+	}
+	return d.cloneOwnedSlow(s)
+}
+
+func (d *directDocument) cloneOwnedSlow(s string) string {
+	n := len(s)
+	if n > directStringArenaCap/2 {
+		return strings.Clone(s)
+	}
+	b := make([]byte, n, directStringArenaCap)
+	copy(b, s)
+	d.stringChunk = b
+	return unsafe.String(&b[0], n)
+}
+
 type directCursor struct {
 	document *directDocument
 	index    uint32
@@ -32,12 +109,25 @@ func directIndex(text string) (directCursor, bool) {
 	if uint64(len(text)) >= uint64(directNormalize) {
 		return directCursor{}, false
 	}
-	p := directParser{document: directDocument{text: text, tokens: make([]directToken, 0, len(text)/6+8)}}
+	wantCap := len(text)/6 + 8
+	var pooled *[]directToken
+	var tokens []directToken
+	if v := directTokenPool.Get(); v != nil {
+		pooled = v.(*[]directToken)
+		tokens = (*pooled)[:0]
+	}
+	if cap(tokens) < wantCap {
+		tokens = make([]directToken, 0, wantCap)
+		pooled = &tokens
+	}
+	p := directParser{document: directDocument{text: text, tokens: tokens, pooled: pooled}}
 	if !p.value(0) {
+		p.document.release()
 		return directCursor{}, false
 	}
 	p.space()
 	if p.pos != len(text) {
+		p.document.release()
 		return directCursor{}, false
 	}
 	return directCursor{&p.document, 0}, true
@@ -150,6 +240,9 @@ func (p *directParser) string() bool {
 	for p.pos < len(text) {
 		c := text[p.pos]
 		p.pos++
+		if c >= 0x20 && c != '"' && c != '\\' && c < utf8.RuneSelf {
+			continue
+		}
 		if c == '"' {
 			end := uint32(p.pos)
 			if escaped || (nonASCII && !utf8.ValidString(text[start+1:p.pos-1])) {
@@ -163,8 +256,9 @@ func (p *directParser) string() bool {
 		}
 		if c >= utf8.RuneSelf {
 			nonASCII = true
-		}
-		if c != '\\' {
+			for p.pos < len(text) && text[p.pos] >= utf8.RuneSelf {
+				p.pos++
+			}
 			continue
 		}
 		escaped = true
@@ -249,7 +343,17 @@ func (cursor directCursor) string(owned bool) string {
 		return value
 	}
 	if owned {
-		return strings.Clone(text)
+		d := cursor.document
+		n := len(text)
+		if n == 0 {
+			return ""
+		}
+		if cap(d.stringChunk)-len(d.stringChunk) >= n {
+			off := len(d.stringChunk)
+			d.stringChunk = append(d.stringChunk, text...)
+			return unsafe.String(&d.stringChunk[off], n)
+		}
+		return d.cloneOwnedSlow(text)
 	}
 	return text
 }

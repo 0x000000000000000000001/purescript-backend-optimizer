@@ -12,6 +12,7 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unsafe"
 
@@ -269,6 +270,9 @@ func ntStringArrayField(obj ntObject, key string) ([]string, gopurs_runtime.Valu
 	if !ok {
 		return nil, ntAtKey(key, ntTypeMismatch("Failed decode")), false
 	}
+	if len(arr) == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
 	out := make([]string, len(arr))
 	for i, element := range arr {
 		value, ok := ntNative(element).(string)
@@ -280,7 +284,7 @@ func ntStringArrayField(obj ntObject, key string) ([]string, gopurs_runtime.Valu
 	return out, gopurs_runtime.Value{}, true
 }
 
-func ntIntArrayField(obj ntObject, key string) ([]int64, gopurs_runtime.Value, bool) {
+func (t *ntTable) ntIntArrayField(obj ntObject, key string) ([]int64, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup(key)
 	if !ok {
 		return nil, ntAtKey(key, ntMissingValue()), false
@@ -289,7 +293,23 @@ func ntIntArrayField(obj ntObject, key string) ([]int64, gopurs_runtime.Value, b
 	if !ok {
 		return nil, ntAtKey(key, ntTypeMismatch("Failed decode")), false
 	}
-	out := make([]int64, len(arr))
+	n := len(arr)
+	if n == 0 {
+		return nil, gopurs_runtime.Value{}, true
+	}
+	start := len(t.argsSlab)
+	if start+n <= cap(t.argsSlab) {
+		t.argsSlab = t.argsSlab[:start+n]
+	} else {
+		newCap := cap(t.argsSlab) * 2
+		if newCap < start+n {
+			newCap = start + n
+		}
+		grown := make([]int64, start+n, newCap)
+		copy(grown, t.argsSlab)
+		t.argsSlab = grown
+	}
+	out := t.argsSlab[start : start+n : start+n]
 	for i, element := range arr {
 		value, err, ok := ntInt(element)
 		if !ok {
@@ -394,7 +414,7 @@ func (t *ntTable) decodeRef(raw any) ntRef {
 		if !ok {
 			return ntRef{value: err}
 		}
-		args, err, ok := ntIntArrayField(obj, "args")
+		args, err, ok := t.ntIntArrayField(obj, "args")
 		if !ok {
 			return ntRef{value: err}
 		}
@@ -404,10 +424,10 @@ func (t *ntTable) decodeRef(raw any) ntRef {
 		if !ok {
 			return ntRef{value: err}
 		}
-		args, argsErr, argsOK := ntIntArrayField(obj, "args")
+		args, argsErr, argsOK := t.ntIntArrayField(obj, "args")
 		return ntRef{ok: true, kind: ntRefTypeApp, link: ctor, args: args, argsOK: argsOK, value: argsErr}
 	case "Func":
-		args, err, ok := ntIntArrayField(obj, "args")
+		args, err, ok := t.ntIntArrayField(obj, "args")
 		if !ok {
 			return ntRef{value: err}
 		}
@@ -466,7 +486,7 @@ func (t *ntTable) decodeRef(raw any) ntRef {
 		}
 		return ntRef{ok: true, kind: ntRefForAll, names: vars, link: body}
 	case "ConstrainedType":
-		constraints, err, ok := ntDecodeConstraints(obj)
+		constraints, err, ok := t.ntDecodeConstraints(obj)
 		if !ok {
 			return ntRef{value: err}
 		}
@@ -538,7 +558,7 @@ func ntDecodeFields(obj ntObject) ([]ntFieldRef, gopurs_runtime.Value, bool) {
 	return out, gopurs_runtime.Value{}, true
 }
 
-func ntDecodeConstraints(obj ntObject) ([]ntConstraintRef, gopurs_runtime.Value, bool) {
+func (t *ntTable) ntDecodeConstraints(obj ntObject) ([]ntConstraintRef, gopurs_runtime.Value, bool) {
 	raw, ok := obj.Lookup("constraints")
 	if !ok {
 		return nil, ntAtKey("constraints", ntMissingValue()), false
@@ -557,7 +577,7 @@ func ntDecodeConstraints(obj ntObject) ([]ntConstraintRef, gopurs_runtime.Value,
 		if !ok {
 			return nil, ntAtKey("constraints", err), false
 		}
-		args, err, ok := ntIntArrayField(constraint, "args")
+		args, err, ok := t.ntIntArrayField(constraint, "args")
 		if !ok {
 			return nil, ntAtKey("constraints", err), false
 		}
@@ -574,10 +594,20 @@ type ntResult struct {
 	slice []gopurs_runtime.Value
 }
 
+type ntTableScratch struct {
+	refs     []ntRef
+	pending  []int64
+	state    []uint8
+	argsSlab []int64
+}
+
+var ntTableScratchPool = sync.Pool{}
+
 type ntTable struct {
-	refs    []ntRef
-	pending []int64
-	state   []uint8
+	refs     []ntRef
+	pending  []int64
+	state    []uint8
+	argsSlab []int64
 	// state distinguishes a stored error (1) from a resolved type (2).
 	values []gopurs_runtime.Value
 }
@@ -637,6 +667,9 @@ func (t *ntTable) checkArgs(args []int64, force bool) ntResult {
 
 // Materialize only after all dependencies needed by the constructor are ready.
 func (t *ntTable) argumentValues(args []int64, force bool) []gopurs_runtime.Value {
+	if len(args) == 0 {
+		return nil
+	}
 	values := make([]gopurs_runtime.Value, len(args))
 	for i, id := range args {
 		values[i] = t.resolveId(id, force).value
@@ -844,12 +877,51 @@ func decodeTypeTableNative(raw any) gopurs_runtime.Value {
 		return ntLeft(ntTypeMismatch("Array"))
 	}
 	count := len(entries)
-	table := &ntTable{
-		refs:    make([]ntRef, count),
-		pending: make([]int64, count),
-		state:   make([]uint8, count),
-		values:  make([]gopurs_runtime.Value, count),
+	var scratch *ntTableScratch
+	if v := ntTableScratchPool.Get(); v != nil {
+		scratch = v.(*ntTableScratch)
+	} else {
+		scratch = &ntTableScratch{}
 	}
+	if cap(scratch.refs) < count {
+		scratch.refs = make([]ntRef, count)
+	} else {
+		scratch.refs = scratch.refs[:count]
+	}
+	if cap(scratch.pending) < count {
+		scratch.pending = make([]int64, count)
+	} else {
+		scratch.pending = scratch.pending[:count]
+	}
+	if cap(scratch.state) < count {
+		scratch.state = make([]uint8, count)
+	} else {
+		scratch.state = scratch.state[:count]
+		clear(scratch.state)
+	}
+	wantArgs := count * 2
+	if wantArgs < 64 {
+		wantArgs = 64
+	}
+	if cap(scratch.argsSlab) < wantArgs {
+		scratch.argsSlab = make([]int64, 0, wantArgs)
+	} else {
+		scratch.argsSlab = scratch.argsSlab[:0]
+	}
+	table := &ntTable{
+		refs:     scratch.refs,
+		pending:  scratch.pending,
+		state:    scratch.state,
+		argsSlab: scratch.argsSlab,
+		values:   make([]gopurs_runtime.Value, count),
+	}
+	defer func() {
+		clear(scratch.refs)
+		scratch.argsSlab = table.argsSlab[:0]
+		if cap(scratch.refs) <= 1<<18 && cap(scratch.pending) <= 1<<18 && cap(scratch.state) <= 1<<18 && cap(scratch.argsSlab) <= 1<<19 {
+			ntTableScratchPool.Put(scratch)
+		}
+	}()
 	for i := range entries {
 		table.refs[i] = table.decodeRef(entries[i])
 		table.pending[i] = int64(i)
@@ -1549,12 +1621,31 @@ func cndAlt(first func() gopurs_runtime.Value, second func() gopurs_runtime.Valu
 // ---- leaf decoders ----
 
 func cndModuleName(raw any) string {
-	values := cndValues(cndArrayDecode(raw, cndStringValue))
-	parts := make([]string, len(values))
-	for i, value := range values {
-		parts[i] = value.StrVal()
+	elements := cndElements(raw)
+	n := len(elements)
+	if n == 0 {
+		return ""
 	}
-	return strings.Join(parts, ".")
+	if n == 1 {
+		s, ok := ntNative(elements[0]).(string)
+		if !ok {
+			cndFailValue(gopurs_runtime.Value{Type: 9, IntVal: cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, 0, ntTypeMismatch("String")})})
+		}
+		return s
+	}
+	var stackBuf [128]byte
+	buf := stackBuf[:0]
+	for i, element := range elements {
+		s, ok := ntNative(element).(string)
+		if !ok {
+			cndFailValue(gopurs_runtime.Value{Type: 9, IntVal: cndTagAtIndex, UnsafePtr: unsafe.Pointer(&Constructor_Data_Argonaut_Decode_Error_AtIndex{1, int64(i), ntTypeMismatch("String")})})
+		}
+		if i > 0 {
+			buf = append(buf, '.')
+		}
+		buf = append(buf, s...)
+	}
+	return string(buf)
 }
 
 func cndModuleNameValue(raw any) gopurs_runtime.Value {
@@ -1569,15 +1660,15 @@ func cndQualified(raw any, nameDecode func(any) gopurs_runtime.Value) gopurs_run
 	obj := cndObject(raw)
 	var maybe *Constructor_Data_Maybe_Just[string]
 	if rawModule, present := obj.Lookup("moduleName"); present && !cndIsNull(rawModule) {
-		name, failure := cndTryString(func() string { return cndModuleName(rawModule) })
-		if failure != nil {
-			cndFailValue(failure.err)
-		}
+		name := cndModuleName(rawModule)
 		maybe = &Constructor_Data_Maybe_Just[string]{1, name}
 	}
 	rawIdentifier, present := obj.Lookup("identifier")
 	if !present {
 		cndFailValue(ntAtKey("identifier", ntMissingValue()))
+	}
+	if identifier, ok := ntNative(rawIdentifier).(string); ok {
+		return gopurs_runtime.Value{Type: 9, IntVal: cndTagQualified, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[string]{1, maybe, identifier})}
 	}
 	identifier, failure := cndTryString(func() string { return nameDecode(rawIdentifier).StrVal() })
 	if failure != nil {
