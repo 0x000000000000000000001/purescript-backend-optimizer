@@ -79,6 +79,7 @@ import Data.Semigroup.First (First(..))
 import Data.Semigroup.Foldable (maximum)
 import Data.Set (Set)
 import Data.Set as Set
+import Data.String as String
 import Data.Traversable (class Foldable, Accum, foldr, for, mapAccumL, mapAccumR, sequence, traverse)
 import Data.TraversableWithIndex (forWithIndex)
 import Data.Tuple (Tuple(..), fst, snd)
@@ -354,12 +355,15 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
       , moduleImplementations = insertQualifiedIdentImpl qualifiedIdentCompare qualifiedIdent impl env.moduleImplementations
       , optimizationSteps = maybe env.optimizationSteps (Array.snoc env.optimizationSteps <<< Tuple qualifiedIdent) $ NonEmptyArray.fromArray mbSteps
       , directives =
-          case inferTransitiveDirective env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn of
+          case inferTransitiveDirective env.currentModule env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn of
             Just dirs ->
               Map.alter
                 case _ of
                   Just oldDirs ->
-                    Just $ Map.union oldDirs dirs
+                    if Map.lookup InlineRef oldDirs == Just InlineNever then
+                      Just oldDirs
+                    else
+                      Just $ Map.union oldDirs dirs
                   Nothing ->
                     Just dirs
                 (EvalExtern (Qualified (Just env.currentModule) ident))
@@ -376,46 +380,117 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
 maxInlineDictionaryMemberSize :: Int
 maxInlineDictionaryMemberSize = 64
 
-inferTransitiveDirective :: Semantics.DirectiveLookup -> InlineDirectiveMap -> Int -> ExternImpl -> BackendExpr -> Expr Ann -> Maybe (Map InlineAccessor InlineDirective)
-inferTransitiveDirective lookupDirective directives dictSize impl backendExpr cfn = fromImpl <|> fromBackendExpr
+inferTransitiveDirective :: ModuleName -> Semantics.DirectiveLookup -> InlineDirectiveMap -> Int -> ExternImpl -> BackendExpr -> Expr Ann -> Maybe (Map InlineAccessor InlineDirective)
+inferTransitiveDirective currentModule lookupDirective directives dictSize impl backendExpr cfn = fromImpl <|> fromBackendExpr
   where
+  stripNeutral = case _ of
+    NeutralExpr (Typed _ inner) -> stripNeutral inner
+    NeutralExpr (Syn.TypeApp inner _) -> stripNeutral inner
+    other -> other
+
+  stripBackend = case _ of
+    ExprSyntax _ (Typed _ inner) -> stripBackend inner
+    ExprSyntax _ (Syn.TypeApp inner _) -> stripBackend inner
+    other -> other
+
   fromImpl = case impl of
-    ExternExpr _ (NeutralExpr (App (NeutralExpr (Var qual)) args)) ->
-      case lookupDirective (EvalExtern qual) directives of
-        Just dirs -> do
-          let
-            newDirs = foldrWithIndex
-              ( \ix dir accum -> case ix, dir of
-                  InlineRef, (InlineArity n) ->
-                    accum
-                      # Map.insert InlineRef (InlineArity (n - NonEmptyArray.length args))
-                  InlineSpineProp prop, _ ->
-                    accum
-                      # Map.insert (InlineProp prop) dir
-                      # Map.insert (InlineSpineProp prop) dir
-                  _, _ ->
-                    accum
-              )
-              Map.empty
-              dirs
-          if Map.isEmpty newDirs then
-            Nothing
-          else
-            Just newDirs
+    ExternExpr group expr -> case stripNeutral expr of
+      NeutralExpr (Var qual) ->
+        case lookupDirective (EvalExtern qual) directives of
+          Just d -> Just d
+          Nothing | Array.null group -> Just $ Map.singleton InlineRef InlineAlways
+          Nothing -> Nothing
+      NeutralExpr (App fn args)
+        | NeutralExpr (Var qual) <- stripNeutral fn ->
+            case lookupDirective (EvalExtern qual) directives of
+              Just dirs -> do
+                let
+                  newDirs = foldrWithIndex
+                    ( \ix dir accum -> case ix, dir of
+                        InlineRef, (InlineArity n) ->
+                          accum
+                            # Map.insert InlineRef (InlineArity (n - NonEmptyArray.length args))
+                        InlineSpineProp prop, _ ->
+                          accum
+                            # Map.insert (InlineProp prop) dir
+                            # Map.insert (InlineSpineProp prop) dir
+                        _, _ ->
+                          accum
+                    )
+                    Map.empty
+                    dirs
+                if Map.isEmpty newDirs then
+                  Nothing
+                else
+                  Just newDirs
+              _ ->
+                Nothing
+      NeutralExpr (Accessor target (GetProp prop)) -> case stripNeutral target of
+        NeutralExpr (App fn _)
+          | NeutralExpr (Var qual) <- stripNeutral fn ->
+              case lookupDirective (EvalExtern qual) directives >>= Map.lookup (InlineSpineProp prop) of
+                Just (InlineArity n) ->
+                  Just $ Map.singleton InlineRef (InlineArity n)
+                Just InlineAlways ->
+                  Just $ Map.singleton InlineRef InlineAlways
+                _ ->
+                  Nothing
+        NeutralExpr (Var qual) ->
+          case lookupDirective (EvalExtern qual) directives >>= Map.lookup (InlineProp prop) of
+            Just dir ->
+              Just $ Map.singleton InlineRef dir
+            _ ->
+              Nothing
         _ ->
           Nothing
-    ExternExpr _ (NeutralExpr (Accessor (NeutralExpr (App (NeutralExpr (Var qual)) _)) (GetProp prop))) ->
-      case lookupDirective (EvalExtern qual) directives >>= Map.lookup (InlineSpineProp prop) of
-        Just (InlineArity n) ->
-          Just $ Map.singleton InlineRef (InlineArity n)
-        _ ->
-          Nothing
+      _ ->
+        Nothing
     _ ->
       Nothing
 
   fromBackendExpr = case cfn of
+    cfn' | Tuple isDict props <- isTypeClassDictionaryWithProps cfn', isDict, isSafeUserValueDict currentModule cfn' ->
+      let
+        isGenericRepDict =
+          Array.length props == 2 && Array.elem "from" props && Array.elem "to" props
+        memberBudget =
+          if isGenericRepDict then 512 else 96
+        isRecursiveGroup = case impl of
+          ExternExpr g _ -> not (Array.null g)
+          ExternDict g _ -> not (Array.null g)
+          _ -> false
+        refDirectives =
+          if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
+        memberDirectives = case impl of
+          ExternDict _ members -> members >>= \(Prop prop (Tuple analysis _)) ->
+            if (unwrap analysis).size <= memberBudget then
+              [ Tuple (InlineProp prop) InlineAlways
+              , Tuple (InlineSpineProp prop) InlineAlways
+              ]
+            else []
+          _ | dictSize <= 512 ->
+                props >>= \p -> [ Tuple (InlineProp p) InlineAlways, Tuple (InlineSpineProp p) InlineAlways ]
+            | otherwise ->
+                []
+      in
+        case refDirectives <> memberDirectives of
+          [] -> Nothing
+          dirs -> Just $ Map.fromFoldable dirs
     ExprApp (Ann { meta: Just IsSyntheticApp }) _ _ ->
-      Just $ Map.singleton InlineRef InlineAlways
+      let
+        spinePropDirs = case stripBackend backendExpr of
+          ExprSyntax _ (App fn _)
+            | ExprSyntax _ (Var qual) <- stripBackend fn
+            , Just targetDirs <- lookupDirective (EvalExtern qual) directives ->
+                Array.mapMaybe
+                  (\(Tuple acc dir) -> case acc of
+                    InlineSpineProp prop -> Just (Tuple (InlineProp prop) dir)
+                    _ -> Nothing
+                  )
+                  (Map.toUnfoldable targetDirs)
+          _ -> []
+      in
+        Just $ Map.fromFoldable (Array.cons (Tuple InlineRef InlineAlways) spinePropDirs)
     ExprAbs (Ann { meta: Just meta }) _ _
       | meta == IsTypeClassConstructor || meta == IsNewtype
       , dictSize <= 512 ->
@@ -428,12 +503,23 @@ inferTransitiveDirective lookupDirective directives dictSize impl backendExpr cf
       -- `Eq Term`, `Eq QueryTerm` and `Eq RepeatSpec` inside itself, and each
       -- expansion repeats the constructor paths of every nested field. Bound
       -- each member by its own size so large instances remain runtime calls.
+      -- Exception: `Data.Generic.Rep.Generic` (`from`/`to`) is always
+      -- non-recursive (it encodes one ADT layer into Sum/Product/Constructor)
+      -- and cancels completely inside `genericEq`/`genericCompare`/`genericShow`.
       let
+        isGenericRepDict =
+          Array.length props == 2 && Array.elem "from" props && Array.elem "to" props
+        memberBudget =
+          if isGenericRepDict then 512 else maxInlineDictionaryMemberSize
+        isRecursiveGroup = case impl of
+          ExternExpr g _ -> not (Array.null g)
+          ExternDict g _ -> not (Array.null g)
+          _ -> false
         refDirectives =
-          if dictSize <= 512 then [ Tuple InlineRef InlineAlways ] else []
+          if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
         memberDirectives = case impl of
           ExternDict _ members -> members >>= \(Prop prop (Tuple analysis _)) ->
-            if (unwrap analysis).size <= maxInlineDictionaryMemberSize then
+            if (unwrap analysis).size <= memberBudget then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
               ]
@@ -449,17 +535,62 @@ inferTransitiveDirective lookupDirective directives dictSize impl backendExpr cf
         case refDirectives <> memberDirectives of
           [] -> Nothing
           dirs -> Just $ Map.fromFoldable dirs
-    _ -> case backendExpr of
-      ExprSyntax _ (App (ExprSyntax _ (Var qual)) args) ->
-        case lookupDirective (EvalExtern qual) directives >>= Map.lookup InlineRef of
-          Just (InlineArity n)
-            | arity <- NonEmptyArray.length args
-            , arity >= n ->
-                Just $ Map.singleton InlineRef InlineAlways
-          _ ->
-            Nothing
+    _ -> case stripBackend backendExpr of
+      ExprSyntax _ (App fn args)
+        | ExprSyntax _ (Var qual) <- stripBackend fn ->
+            case lookupDirective (EvalExtern qual) directives of
+              Just targetDirs ->
+                let
+                  refDirs = case Map.lookup InlineRef targetDirs of
+                    Just (InlineArity n) | NonEmptyArray.length args >= n ->
+                      [ Tuple InlineRef InlineAlways ]
+                    _ -> []
+                  propDirs = Array.mapMaybe
+                    (\(Tuple acc dir) -> case acc of
+                      InlineSpineProp prop -> Just (Tuple (InlineProp prop) dir)
+                      _ -> Nothing
+                    )
+                    (Map.toUnfoldable targetDirs)
+                in
+                  case refDirs <> propDirs of
+                    [] -> Nothing
+                    ds -> Just $ Map.fromFoldable ds
+              Nothing ->
+                Nothing
       _ ->
         Nothing
+
+-- Pure value-level class dictionaries (Ord, Eq, Semiring, Ring, EuclideanRing,
+-- Generic) built directly from a closed record literal can safely inline their
+-- small methods without hiding container-level backend intrinsics (such as
+-- Foldable/Traversable/Unfoldable/MonadRec/Show/Lazy/Semigroupoid).
+-- Standard Prelude instances (ordInt, eqArray, etc.) are excluded so backend
+-- intrinsics matching those exact named dictionaries continue to fire.
+isSafeUserValueDict :: ModuleName -> Expr Ann -> Boolean
+isSafeUserValueDict currentModule = case _ of
+  ExprLet _ _ body -> isSafeUserValueDict currentModule body
+  ExprTypeApp _ inner _ -> isSafeUserValueDict currentModule inner
+  ExprApp _ lhs (ExprLit _ (LitRecord _)) -> case dictCtorQual lhs of
+    Just (Qualified (Just mn@(ModuleName mod)) (Ident ctor)) | mn /= currentModule ->
+      let
+        baseCtor = case String.indexOf (String.Pattern "__") ctor of
+          Just idx -> String.take idx ctor
+          Nothing -> ctor
+      in
+        (mod == "Data.Ord" && baseCtor == "Ord$Dict")
+          || (mod == "Data.Eq" && baseCtor == "Eq$Dict")
+          || (mod == "Data.Semiring" && baseCtor == "Semiring$Dict")
+          || (mod == "Data.Ring" && baseCtor == "Ring$Dict")
+          || (mod == "Data.EuclideanRing" && baseCtor == "EuclideanRing$Dict")
+          || (mod == "Data.Generic.Rep" && baseCtor == "Generic$Dict")
+    _ -> false
+  _ -> false
+  where
+  dictCtorQual = case _ of
+    ExprTypeApp _ inner _ -> dictCtorQual inner
+    ExprApp _ inner _ -> dictCtorQual inner
+    ExprVar _ qual -> Just qual
+    _ -> Nothing
 
 isTypeClassDictionaryWithProps :: Expr Ann -> Tuple Boolean (Array String)
 isTypeClassDictionaryWithProps = go false
@@ -488,6 +619,7 @@ isTypeClassDictionaryWithProps = go false
 
   getConstructorMeta expr' = case expr' of
     ExprVar (Ann { meta: Just meta }) _ -> Just meta
+    ExprVar _ (Qualified _ (Ident name)) | String.contains (String.Pattern "$Dict") name -> Just IsTypeClassConstructor
     ExprConstructor _ _ _ _ -> Just IsTypeClassConstructor
     ExprApp _ lhs' _ -> getConstructorMeta lhs'
     ExprTypeApp _ lhs' _ -> getConstructorMeta lhs'
@@ -535,6 +667,8 @@ toExternImpl env group isDict expr = case unwrapTyped expr of
     Tuple (Tuple analysis (ExternExpr group expr')) expr'
   where
   getLitRecord = case _ of
+    ExprSyntax _ (Typed _ inner) -> getLitRecord inner
+    ExprSyntax _ (Syn.TypeApp inner _) -> getLitRecord inner
     ExprSyntax _ (App _ rhs) -> getLitRecord (NonEmptyArray.last rhs)
     ExprSyntax _ (Lit (LitRecord props)) -> Just props
     _ -> Nothing

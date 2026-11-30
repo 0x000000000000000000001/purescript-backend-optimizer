@@ -40,6 +40,9 @@ defaultDirectives =
   Test.Polymorphism.polyLoop always
   Test.Polymorphism.polyLoop1 always
   Data.Semiring.add always
+  Data.Semiring.mul always
+  Data.Semiring.zero always
+  Data.Semiring.one always
   Data.Semiring.semiringInt always
   Data.Semiring.semiringNumber always
   Data.Ord.compare always
@@ -64,7 +67,6 @@ defaultDirectives =
   Control.Monad.whenM arity=1
   Control.Monad.unlessM arity=1
 
-  Control.Semigroupoid.composeFlipped arity=1
   Control.Semigroupoid.semigroupoidFn.compose arity=2
 
   Data.Array.ST.freeze arity=1
@@ -107,17 +109,99 @@ defaultDirectives =
   Data.DivisionRing.divisionringNumber.recip arity=1
 
   Data.Eq.notEq arity=1
-  Data.Eq.eqArray arity=1
+  Data.Eq.eqArray never
   Data.Eq.eqRec arity=2
   Data.Eq.eqRowCons arity=4
   Data.Eq.notEq1 arity=1
 
-  Data.Eq.Generic.genericEq arity=1
-  Data.Eq.Generic.genericEq' arity=1
-  Data.Eq.Generic.genericEqSum.genericEq' arity=2
-  Data.Eq.Generic.genericEqProduct.genericEq' arity=2
-  Data.Eq.Generic.genericEqConstructor.genericEq' arity=1
-  Data.Eq.Generic.genericEqArgument.genericEq' arity=1
+  Data.Eq.Generic.genericEq never
+  Data.Eq.Generic.genericEqSum never
+  Data.Eq.Generic.genericEqConstructor never
+  Data.Eq.Generic.genericEqProduct never
+  Data.Eq.Generic.genericEqArgument never
+  Data.Eq.Generic.genericEqNoArguments never
+
+  Data.Ord.Generic.genericCompare never
+  Data.Ord.Generic.genericOrdSum never
+  Data.Ord.Generic.genericOrdConstructor never
+  Data.Ord.Generic.genericOrdProduct never
+  Data.Ord.Generic.genericOrdArgument never
+  Data.Ord.Generic.genericOrdNoArguments never
+
+  Data.Show.Generic.genericShow never
+  Data.Show.Generic.genericShowSum never
+  Data.Show.Generic.genericShowConstructor never
+  Data.Show.Generic.genericShowArgsProduct never
+  Data.Show.Generic.genericShowArgsArgument never
+  Data.Show.Generic.genericShowArgsNoArguments never
+
+  -- Monad transformers & newtype monads (acyclic method/function directives only;
+  -- omit apply*T/monad*T InlineRef to avoid the ap/Monad/Bind superclass cycle)
+  Data.Identity.functorIdentity.map always
+  Data.Identity.applicativeIdentity.pure always
+  Data.Identity.bindIdentity.bind always
+  Data.Monoid.Endo.semigroupEndo (..).append arity=2
+  Data.Monoid.Endo.monoidEndo (..).mempty always
+  Effect.Class.liftEffect arity=1
+  Effect.Class.monadEffectEffect.liftEffect always
+  Effect.functorEffect.map arity=2
+  Effect.applicativeEffect.pure arity=1
+  Effect.bindEffect.bind arity=2
+  Control.Applicative.pure arity=1
+  Control.Bind.bind arity=1
+  Control.Monad.State.Class.state arity=1
+  Control.Monad.State.Class.get arity=1
+  Control.Monad.State.Class.gets arity=1
+  Control.Monad.State.Class.put arity=1
+  Control.Monad.State.Class.modify arity=1
+  Control.Monad.State.Class.modify_ arity=1
+  Control.Monad.Reader.Class.ask arity=1
+  Control.Monad.Reader.Class.asks arity=1
+  Control.Monad.Reader.Class.local arity=1
+  Control.Monad.Writer.Class.tell arity=1
+  Control.Monad.Error.Class.throwError arity=1
+  Control.Monad.Error.Class.catchError arity=1
+  Control.Monad.State.Trans.runStateT arity=1
+  Control.Monad.State.Trans.evalStateT arity=2
+  Control.Monad.State.Trans.execStateT arity=2
+  Control.Monad.State.Trans.functorStateT (..).map arity=2
+  Control.Monad.State.Trans.applicativeStateT arity=1
+  Control.Monad.State.Trans.applicativeStateT (..).pure arity=1
+  Control.Monad.State.Trans.bindStateT arity=1
+  Control.Monad.State.Trans.bindStateT (..).bind arity=2
+  Control.Monad.State.Trans.monadStateStateT (..).state arity=1
+  Control.Monad.State.Trans.monadEffectState (..).liftEffect arity=1
+  Control.Monad.State.Trans.monadThrowStateT (..).throwError arity=1
+  Control.Monad.State.Trans.monadErrorStateT (..).catchError arity=2
+  Control.Monad.State.Trans.monadAskStateT (..).ask always
+  Control.Monad.State.Trans.monadReaderStateT (..).local arity=2
+  Control.Monad.Reader.Trans.runReaderT arity=1
+  Control.Monad.Reader.Trans.functorReaderT (..).map arity=2
+  Control.Monad.Reader.Trans.applicativeReaderT arity=1
+  Control.Monad.Reader.Trans.applicativeReaderT (..).pure arity=1
+  Control.Monad.Reader.Trans.bindReaderT arity=1
+  Control.Monad.Reader.Trans.bindReaderT (..).bind arity=2
+  Control.Monad.Reader.Trans.monadAskReaderT (..).ask always
+  Control.Monad.Reader.Trans.monadReaderReaderT (..).local arity=2
+  Control.Monad.Reader.Trans.monadStateReaderT (..).state arity=1
+  Control.Monad.Reader.Trans.monadEffectReader (..).liftEffect arity=1
+  Control.Monad.Except.Trans.runExceptT arity=1
+  Control.Monad.Except.Trans.functorExceptT (..).map arity=2
+  Control.Monad.Except.Trans.applicativeExceptT arity=1
+  Control.Monad.Except.Trans.applicativeExceptT (..).pure arity=1
+  Control.Monad.Except.Trans.bindExceptT arity=1
+  Control.Monad.Except.Trans.bindExceptT (..).bind arity=2
+  Control.Monad.Except.Trans.monadThrowExceptT (..).throwError arity=1
+  Control.Monad.Except.Trans.monadErrorExceptT (..).catchError arity=2
+  Control.Monad.Except.Trans.monadStateExceptT (..).state arity=1
+  Control.Monad.Writer.Trans.runWriterT arity=1
+  Control.Monad.Writer.Trans.execWriterT arity=2
+  Control.Monad.Writer.Trans.functorWriterT (..).map arity=2
+  Control.Monad.Writer.Trans.applicativeWriterT arity=1
+  Control.Monad.Writer.Trans.applicativeWriterT (..).pure arity=1
+  Control.Monad.Writer.Trans.bindWriterT arity=1
+  Control.Monad.Writer.Trans.bindWriterT (..).bind arity=2
+  Control.Monad.Writer.Trans.monadTellWriterT (..).tell arity=1
 
   Data.EuclideanRing.gcd arity=4
   Data.EuclideanRing.lcm arity=4
@@ -165,9 +249,20 @@ defaultDirectives =
   Data.Semigroup.semigroupRecordCons arity=4
 
   Data.Show.showArray arity=1
-  Data.Show.showRecord arity=3
-  Data.Show.showRecordFieldsConsNil arity=2
-  Data.Show.showRecordFieldsCons arity=3
+  Data.Show.showRecord never
+  Data.Show.showRecordFieldsCons never
+  Data.Show.showRecordFieldsConsNil never
+  Data.Show.showRecordFieldsNil never
+  Data.Foldable.foldM never
+  Control.Monad.Rec.Class.monadRecEither.tailRecM never
+  Control.Monad.Rec.Class.monadRecMaybe.tailRecM never
+  Control.Monad.Rec.Class.monadRecIdentity.tailRecM never
+  Effect.Exception.try never
+  Data.List.filter never
+  Data.List.reverse never
+  Data.List.zipWith never
+  Data.List.Types.listMap never
+  Data.List.Types.foldableList.foldl never
 
   Control.Monad.ST.Internal.modify arity=2
   Effect.applyEffect.apply arity=2

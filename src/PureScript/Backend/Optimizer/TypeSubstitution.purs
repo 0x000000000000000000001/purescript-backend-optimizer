@@ -30,7 +30,13 @@ substitute substitution
     ADT name path args -> ADT name path (map go args)
     TypeApp fn args -> TypeApp (go fn) (map go args)
     Func args result -> Func (map go args) (go result)
-    Row fields tail -> Row (map (map go) fields) (map go tail)
+    Row fields tail ->
+      let
+        fields' = map (map go) fields
+      in
+        case map go tail of
+          Just (Row tailFields tailRest) -> Row (fields' <> tailFields) tailRest
+          tail' -> Row fields' tail'
     Record row -> Record (go row)
     ForAll vars body ->
       let
@@ -146,6 +152,7 @@ mightChange substitution = go
       if Array.any (\(Tuple _ ty) -> go ty) fields then true
       else case tail of
         Nothing -> false
+        Just (Row _ _) -> true
         Just ty -> go ty
     Record row -> go row
     ConstrainedType constraints body ->
