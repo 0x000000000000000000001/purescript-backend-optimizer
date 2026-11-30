@@ -38,11 +38,54 @@ unify (Record row1) (Record row2) acc = unify row1 row2 acc
 unify (Row props1 _) (Row props2 _) acc =
   foldl (\acc' (Tuple (Tuple _ t1) (Tuple _ t2)) -> unify t1 t2 acc') acc (Array.zip props1 props2)
 unify (TypeApp c1 a1) (TypeApp c2 a2) acc =
-  foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 c2 acc) (Array.zip a1 a2)
+  let
+    len1 = Array.length a1
+    len2 = Array.length a2
+  in
+    if len1 == len2 then
+      foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 c2 acc) (Array.zip a1 a2)
+    else if len1 < len2 then
+      let
+        split = len2 - len1
+        c2' = TypeApp c2 (Array.take split a2)
+      in
+        foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 c2' acc) (Array.zip a1 (Array.drop split a2))
+    else
+      let
+        split = len1 - len2
+        c1' = TypeApp c1 (Array.take split a1)
+      in
+        foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1' c2 acc) (Array.zip (Array.drop split a1) a2)
 unify (TypeApp c1 a1) (ADT name path a2) acc =
-  foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 (ADT name path []) acc) (Array.zip a1 a2)
+  let
+    len1 = Array.length a1
+    len2 = Array.length a2
+  in
+    if len1 <= len2 then
+      let
+        split = len2 - len1
+        c2 = ADT name path (Array.take split a2)
+      in
+        foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 c2 acc) (Array.zip a1 (Array.drop split a2))
+    else
+      acc
 unify (ADT name path a1) (TypeApp c2 a2) acc =
-  foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify (ADT name path []) c2 acc) (Array.zip a1 a2)
+  let
+    len1 = Array.length a1
+    len2 = Array.length a2
+  in
+    if len2 <= len1 then
+      let
+        split = len1 - len2
+        c1 = ADT name path (Array.take split a1)
+      in
+        foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') (unify c1 c2 acc) (Array.zip (Array.drop split a1) a2)
+    else
+      acc
+unify (TypeApp c1 [ t1 ]) (Array t2) acc =
+  unify t1 t2 (unify c1 (ADT "Prim.Array" [ "Prim", "Array" ] []) acc)
+unify (Array t1) (TypeApp c2 [ t2 ]) acc =
+  unify t1 t2 (unify (ADT "Prim.Array" [ "Prim", "Array" ] []) c2 acc)
 unify (ADT name1 _ a1) (ADT name2 _ a2) acc | name1 == name2 =
   foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') acc (Array.zip a1 a2)
 unify _ _ acc = acc
@@ -62,6 +105,9 @@ substituteExprType subst t = case t of
       args' = map (substituteExprType subst) args
     in
       case c' of
+        ADT "Prim.Array" _ [] -> case args' of
+          [ elem ] -> Array elem
+          _ -> ADT "Prim.Array" [ "Prim", "Array" ] args'
         ADT name path cArgs -> ADT name path (cArgs <> args')
         _ -> TypeApp c' args'
   ADT name path args -> ADT name path (map (substituteExprType subst) args)
