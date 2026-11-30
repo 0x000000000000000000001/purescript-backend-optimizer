@@ -401,7 +401,8 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
           Nothing | Array.null group -> Just $ Map.singleton InlineRef InlineAlways
           Nothing -> Nothing
       NeutralExpr (App fn args)
-        | NeutralExpr (Var qual) <- stripNeutral fn ->
+        | dictSize <= 512
+        , NeutralExpr (Var qual) <- stripNeutral fn ->
             case lookupDirective (EvalExtern qual) directives of
               Just dirs -> do
                 let
@@ -476,7 +477,8 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
         case refDirectives <> memberDirectives of
           [] -> Nothing
           dirs -> Just $ Map.fromFoldable dirs
-    ExprApp (Ann { meta: Just IsSyntheticApp }) _ _ ->
+    ExprApp (Ann { meta: Just IsSyntheticApp }) _ _
+      | dictSize <= 512 ->
       let
         spinePropDirs = case stripBackend backendExpr of
           ExprSyntax _ (App fn _)
@@ -535,7 +537,7 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
         case refDirectives <> memberDirectives of
           [] -> Nothing
           dirs -> Just $ Map.fromFoldable dirs
-    _ -> case stripBackend backendExpr of
+    _ | dictSize <= 512 -> case stripBackend backendExpr of
       ExprSyntax _ (App fn args)
         | ExprSyntax _ (Var qual) <- stripBackend fn ->
             case lookupDirective (EvalExtern qual) directives of
@@ -559,6 +561,8 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
                 Nothing
       _ ->
         Nothing
+    _ ->
+      Nothing
 
 -- Pure value-level class dictionaries (Ord, Eq, Semiring, Ring, EuclideanRing,
 -- Generic) built directly from a closed record literal can safely inline their
