@@ -2021,9 +2021,9 @@ build ctx = case _ of
     | ExprSyntax _ (Branch bs def) <- untypedExpr expr
     , Just expr' <- shouldDistributeBranchPrimOp2R (analysisOf expr) bs def lhs op2 ->
         expr'
-  EffectBind ident level (ExprSyntax _ (EffectPure binding)) body ->
-    build ctx $ EffectDefer $ build ctx $ Let ident level binding body
   EffectBind ident level binding1 body
+    | ExprSyntax _ (EffectPure binding) <- unwrapBackendExpr binding1 ->
+        build ctx $ EffectDefer $ build ctx $ Let ident level binding body
     | ExprSyntax _ (EffectDefer binding) <- unwrapBackendExpr binding1 ->
         build ctx $ EffectBind ident level binding body
   EffectBind ident level binding body1
@@ -2142,16 +2142,18 @@ rewriteInline ident level binding body = do
 
 -- | Décide si une fonction peut subir une eta-réduction (ex: transformer \x -> f x en f).
 shouldEtaReduce :: Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
-shouldEtaReduce level1 binding = case _ of
-  ExprSyntax _ (Abs args1 (ExprSyntax _ (App (ExprSyntax _ (Local _ level2)) args2)))
-    | level1 == level2
+shouldEtaReduce level1 binding body = case untypedExpr body of
+  ExprSyntax _ (Abs args1 inner)
+    | ExprSyntax _ (App fn args2) <- untypedExpr inner
+    , ExprSyntax _ (Local _ level2) <- untypedExpr fn
+    , level1 == level2
     , NonEmptyArray.length args1 == NonEmptyArray.length args2
     , and $ NonEmptyArray.zipWith isSameArg args1 args2 ->
         Just binding
   _ ->
     Nothing
   where
-  isSameArg (Tuple _ l1) = case _ of
+  isSameArg (Tuple _ l1) arg = case untypedExpr arg of
     ExprSyntax _ (Local _ l2) -> l1 == l2
     _ -> false
 
@@ -2159,7 +2161,7 @@ shouldEtaReduce level1 binding = case _ of
 shouldUnpackCtor :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
 shouldUnpackCtor ident level a body = do
   let BackendAnalysis s2 = analysisOf body
-  case a of
+  case untypedExpr a of
     ExprSyntax _ (CtorSaturated qual ct ty tag fields)
       | Just (Usage us) <- Map.lookup level s2.usages
       , us.total == us.access + us.case -> do
@@ -2173,7 +2175,7 @@ shouldUnpackCtor ident level a body = do
 shouldUnpackRecord :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
 shouldUnpackRecord ident level binding body = do
   let BackendAnalysis s2 = analysisOf body
-  case binding of
+  case untypedExpr binding of
     ExprSyntax _ (Lit (LitRecord props))
       | Just (Usage us) <- Map.lookup level s2.usages
       , us.total == us.access + us.update -> do
@@ -2187,7 +2189,7 @@ shouldUnpackRecord ident level binding body = do
 shouldUnpackUpdate :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
 shouldUnpackUpdate ident level binding body = do
   let BackendAnalysis s2 = analysisOf body
-  case binding of
+  case untypedExpr binding of
     ExprSyntax _ (Update hd props)
       | Just (Usage us) <- Map.lookup level s2.usages
       , us.total == us.access + us.update -> do
@@ -2201,7 +2203,7 @@ shouldUnpackUpdate ident level binding body = do
 shouldUnpackArray :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
 shouldUnpackArray ident level binding body = do
   let BackendAnalysis s2 = analysisOf body
-  case binding of
+  case untypedExpr binding of
     ExprSyntax _ (Lit (LitArray exprs))
       | Just (Usage us) <- Map.lookup level s2.usages
       , us.total == us.access -> do
