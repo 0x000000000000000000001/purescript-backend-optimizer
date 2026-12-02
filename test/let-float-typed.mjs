@@ -52,3 +52,17 @@ test("a typed binding without an inner let keeps its own let", () => {
   assert.deepStrictEqual(result.value0, identY);
   assert.ok(result.value1 instanceof Sem.SemTyped, "an opaque typed binding is not flattened");
 });
+
+test("record and constructor literals with non-trivial fields keep their let binding", () => {
+  const recNonTrivial = new Sem.NeutLit(new C.LitRecord([new C.Prop("expensive", call())]));
+  const resRec = Sem.makeLet(identX)(recNonTrivial)(h);
+  assert.ok(resRec instanceof Sem.SemLet, "non-trivial record literal must not drop its let");
+
+  const arrNonTrivial = new Sem.NeutLit(new C.LitArray([call()]));
+  const resArr = Sem.makeLet(identX)(arrNonTrivial)(h);
+  assert.ok(resArr instanceof Sem.SemLet, "non-trivial array literal must not drop its let");
+
+  const recTrivial = new Sem.NeutLit(new C.LitRecord([new C.Prop("n", new Sem.NeutLit(new C.LitInt(7)))]));
+  const resTriv = Sem.makeLet(identX)(recTrivial)(h);
+  assert.ok(!(resTriv instanceof Sem.SemLet), "trivial record literal stays inlined");
+});

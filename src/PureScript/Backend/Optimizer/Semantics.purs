@@ -1003,6 +1003,23 @@ makeEffectBind = go
 makeLet :: Maybe Ident -> BackendSemantics -> (BackendSemantics -> BackendSemantics) -> BackendSemantics
 makeLet = floatLetWith go
   where
+  isTrivialSem :: BackendSemantics -> Boolean
+  isTrivialSem = case _ of
+    SemTyped _ a -> isTrivialSem a
+    SemRef _ [] _ -> true
+    NeutLocal _ _ -> true
+    NeutStop _ -> true
+    NeutVar _ -> true
+    NeutLit lit -> isTrivialLit lit
+    NeutData _ _ _ _ fields -> Array.all (isTrivialSem <<< snd) fields
+    _ -> false
+
+  isTrivialLit :: Literal BackendSemantics -> Boolean
+  isTrivialLit = case _ of
+    LitArray elems -> Array.all isTrivialSem elems
+    LitRecord props -> Array.all (isTrivialSem <<< propValue) props
+    _ -> true
+
   go ident binding k = case binding of
     SemRef _ [] _ ->
       k binding
@@ -1012,9 +1029,9 @@ makeLet = floatLetWith go
       k binding
     NeutVar _ ->
       k binding
-    NeutLit _ ->
+    NeutLit lit | isTrivialLit lit ->
       k binding
-    NeutData _ _ _ _ _ ->
+    NeutData _ _ _ _ fields | Array.all (isTrivialSem <<< snd) fields ->
       k binding
     _ ->
       SemLet ident binding k
