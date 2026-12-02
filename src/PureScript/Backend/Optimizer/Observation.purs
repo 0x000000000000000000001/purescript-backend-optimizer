@@ -1,4 +1,4 @@
-module PureScript.Backend.Optimizer.Observation (Reads, View, Observation, create, createWithAvailability) where
+module PureScript.Backend.Optimizer.Observation (Reads, View, Observation, create, createWithAvailability, createWithDirectiveLookup) where
 
 import Prelude
 
@@ -40,14 +40,18 @@ create :: ModuleName -> PurmetaLookup -> InlineDirectiveMap -> (ModuleName -> Ef
 create = createWithAvailability (const false)
 
 createWithAvailability :: (String -> Boolean) -> ModuleName -> PurmetaLookup -> InlineDirectiveMap -> (ModuleName -> Effect Unit) -> Effect Boolean -> Effect Observation
-createWithAvailability availableOwner current raw implementationsDirectives awaitModule pending = do
+createWithAvailability availableOwner current raw implementationsDirectives =
+  createWithDirectiveLookup availableOwner current raw (\ref -> Semantics.lookupDirective ref implementationsDirectives)
+
+createWithDirectiveLookup :: (String -> Boolean) -> ModuleName -> PurmetaLookup -> (EvalRef -> Maybe (Map InlineAccessor InlineDirective)) -> (ModuleName -> Effect Unit) -> Effect Boolean -> Effect Observation
+createWithDirectiveLookup availableOwner current raw lookupExternal awaitModule pending = do
   reads <- Ref.new { implementations: Map.empty, directives: Map.empty }
   let
     initial qual@(Qualified owner _) = unsafePerformEffect do
       case owner of
         Just name | name /= current -> awaitModule name
         _ -> pure unit
-      pure (Semantics.lookupDirective (EvalExtern qual) implementationsDirectives)
+      pure (lookupExternal (EvalExtern qual))
     implementation moduleName ident =
       let value = raw moduleName ident
           qual = Qualified (Just (ModuleName moduleName)) (Ident ident)
@@ -67,5 +71,7 @@ createWithAvailability availableOwner current raw implementationsDirectives awai
             let value = initial qual
             Ref.modify_ (\state -> state { directives = Map.insert qual value state.directives }) reads
         _ -> pure unit
-      pure (Semantics.lookupDirective ref actual)
+      pure case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
+        Just dirs -> Just dirs
+        Nothing -> lookupExternal ref
   pure { view: { implementation: raw, availableOwner, directive: initial, pending }, implementation, directive, read: Ref.read reads }

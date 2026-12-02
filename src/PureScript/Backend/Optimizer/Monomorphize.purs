@@ -26,6 +26,7 @@ module PureScript.Backend.Optimizer.Monomorphize
   , transitiveCollect
   , transitiveCollectWith
   , transitiveCollectWithReads
+  , transitiveCollectEligibleWithReads
   , TransitiveResult
   , PreparedInstantiation
   , SpecializationReads
@@ -1505,7 +1506,17 @@ transitiveCollectWithReads
   -> Map String (Binding Ann)
   -> InstantiationMap
   -> m { instantiations :: InstantiationMap, bodyReads :: Set String }
-transitiveCollectWithReads runJobs globalAstMap initialMap =
+transitiveCollectWithReads = transitiveCollectEligibleWithReads (const true)
+
+transitiveCollectEligibleWithReads
+  :: forall m
+   . MonadRec m
+  => (String -> Boolean)
+  -> (Array (Unit -> TransitiveResult) -> m (Array TransitiveResult))
+  -> Map String (Binding Ann)
+  -> InstantiationMap
+  -> m { instantiations :: InstantiationMap, bodyReads :: Set String }
+transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
   tailRecM loop
     { prepared: Map.empty
     , instantiations: initialMap
@@ -1520,10 +1531,11 @@ transitiveCollectWithReads runJobs globalAstMap initialMap =
   loop :: TransitiveState -> m (Step TransitiveState { instantiations :: InstantiationMap, bodyReads :: Set String })
   loop { prepared, instantiations: currentMap, callers: callers1 } = do
     let
-      -- Foreign declarations have no AST body from which to emit a specialization.
-      -- Keep their collected type information, but never embed nonexistent
-      -- specialized foreign names in another specialization's static arguments.
-      specializationMap = Map.filterKeys (\name -> Map.member name globalAstMap) currentMap
+      -- Foreign declarations and barrier-excluded definitions will not emit
+      -- specializations. Keep their collected type information and traverse
+      -- their bodies in `jobs`, but never rewrite calls into nonexistent
+      -- specialized names inside another specialization's static arguments.
+      specializationMap = Map.filterKeys (\name -> Map.member name globalAstMap && isEligible name) currentMap
       -- Only entries that can still contribute get a job. Foreign/intrinsic
       -- names, typed-only instantiations and caller-less entries can only
       -- return `Nothing`; filtering them here means skipped entries cost

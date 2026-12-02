@@ -2533,9 +2533,9 @@ func tc_cndSourceSpan(path string, raw tcCursor) gopurs_runtime.Value {
 	if !result.V2 {
 		tc_cndFailValue(result.V0)
 	}
-	start := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.start.column), gopurs_runtime.Int(result.V1.start.line))
-	end := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.end.column), gopurs_runtime.Int(result.V1.end.line))
-	return gopurs_runtime.RecordShape3(tc_cndKeysSpan, end, gopurs_runtime.Str(result.V1.path), start)
+	start := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.P_start.P_column), gopurs_runtime.Int(result.V1.P_start.P_line))
+	end := gopurs_runtime.RecordShape2(tc_cndKeysPos, gopurs_runtime.Int(result.V1.P_end.P_column), gopurs_runtime.Int(result.V1.P_end.P_line))
+	return gopurs_runtime.RecordShape3(tc_cndKeysSpan, end, gopurs_runtime.Str(result.V1.P_path), start)
 }
 
 // ---- expressions ----

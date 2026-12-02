@@ -37,11 +37,7 @@ type qualifiedIdentStringKey struct {
 	Identifier string
 }
 
-func qualifiedIdentStrings(v interface{}) (string, bool, string) {
-	boxed, ok := v.(gopurs_runtime.Value)
-	if !ok {
-		panic("Expected a boxed Qualified Ident key")
-	}
+func qualifiedIdentStringsVal(boxed gopurs_runtime.Value) (string, bool, string) {
 	valueView := (*Constructor_PureScript_Backend_Optimizer_CoreFn_Qualified[gopurs_runtime.Value])(boxed.UnsafePtr)
 	module := ""
 	hasModule := false
@@ -60,6 +56,30 @@ func qualifiedIdentStrings(v interface{}) (string, bool, string) {
 	return module, hasModule, (*qualifiedIdentStringKey)(boxed.UnsafePtr).Identifier
 }
 
+func qualifiedIdentStrings(v interface{}) (string, bool, string) {
+	boxed, ok := v.(gopurs_runtime.Value)
+	if !ok {
+		panic("Expected a boxed Qualified Ident key")
+	}
+	return qualifiedIdentStringsVal(boxed)
+}
+
+func compareQualifiedIdentVal(a, b gopurs_runtime.Value) int {
+	leftModule, leftHasModule, leftIdent := qualifiedIdentStringsVal(a)
+	rightModule, rightHasModule, rightIdent := qualifiedIdentStringsVal(b)
+	switch {
+	case !leftHasModule && rightHasModule:
+		return -1
+	case leftHasModule && !rightHasModule:
+		return 1
+	case leftHasModule:
+		if c := strings.Compare(leftModule, rightModule); c != 0 {
+			return c
+		}
+	}
+	return strings.Compare(leftIdent, rightIdent)
+}
+
 // StringCompare orders plain `String` keys (and their newtypes `Ident`,
 // `ModuleName`, `ProperName`…) with `strings.Compare` on the unboxed string.
 var StringCompare = func(a, b interface{}) int {
@@ -73,50 +93,56 @@ func unboxStringKey(v interface{}) string {
 	return v.(string)
 }
 
-func nativeCompare(compare gopurs_runtime.Value) CompareFn {
-	return CompareFn(compare.AnyVal().(func(interface{}, interface{}) int))
-}
-
-func nativeLookupValue(compare gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	if val, ok := Data_Map_Internal_LookupNative(nativeCompare(compare), k, m); ok {
-		return gopurs_runtime.Apply(Get_Data_Maybe_Just(), val.(gopurs_runtime.Value))
+func maybeVal(val gopurs_runtime.Value, ok bool) gopurs_runtime.Value {
+	if ok {
+		return gopurs_runtime.Apply(Get_Data_Maybe_Just(), val)
 	}
 	return Get_Data_Maybe_Nothing()
 }
 
-// LookupQualifiedIdentImpl routes a `Map (Qualified Ident)` lookup to the
-// native-comparator B-tree entry: no `Ord` dictionary dispatch and no boxing
-// per comparison. The `Maybe` lives in the backend, the comparator in Go.
-func LookupQualifiedIdentImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeLookupValue(compare, k, m)
+// LookupQualifiedIdentImpl routes a `Map (Qualified Ident)` lookup directly to
+// OrdMap.LookupCmp with a Value comparator: zero interface{} boxing per node.
+func LookupQualifiedIdentImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	om := gopurs_runtime.AsOrdMap(m)
+	if om.Size() == 0 {
+		return Get_Data_Maybe_Nothing()
+	}
+	val, ok := om.LookupCmp(k, compareQualifiedIdentVal)
+	return maybeVal(val, ok)
 }
 
 // InsertQualifiedIdentImpl is the insertion counterpart.
-func InsertQualifiedIdentImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_InsertNative(nativeCompare(compare), k, v, m))
+func InsertQualifiedIdentImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapVal(gopurs_runtime.AsOrdMap(m).InsertCmp(k, v, compareQualifiedIdentVal))
 }
 
-// LookupStringImpl/InsertStringImpl are the same for String-keyed maps.
-func LookupStringImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeLookupValue(compare, k, m)
+// LookupStringImpl/InsertStringImpl use the unboxed string OrdMap fast path.
+func LookupStringImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	val, ok := gopurs_runtime.OrdMapLookupStr(k.StrVal(), m)
+	return maybeVal(val, ok)
 }
 
-func InsertStringImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_InsertNative(nativeCompare(compare), k, v, m))
+func InsertStringImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapInsertStr(k.StrVal(), v, m)
 }
 
-func InsertWithStringImpl(compare gopurs_runtime.Value, f func(interface{}) func(interface{}) interface{}, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_InsertWithImpl(nativeCompare(compare), f, k, v, m))
+func InsertWithStringImpl(_ gopurs_runtime.Value, f gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	ks := k.StrVal()
+	if existing, ok := gopurs_runtime.OrdMapLookupStr(ks, m); ok {
+		return gopurs_runtime.OrdMapInsertStr(ks, gopurs_runtime.Apply2(f, existing, v), m)
+	}
+	return gopurs_runtime.OrdMapInsertStr(ks, v, m)
 }
 
-// UnionStringImpl/UnionWithStringImpl rebuild a String-keyed map with the
-// native comparator; only the combine callback (overlapping keys) stays PS.
-func UnionStringImpl(compare gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_UnionWithNative(nativeCompare(compare), keepLeftValue, m1, m2))
+// UnionStringImpl/UnionWithStringImpl use the unboxed string OrdMap merge path.
+func UnionStringImpl(_ gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapUnionStr(m1, m2)
 }
 
-func UnionWithStringImpl(compare gopurs_runtime.Value, f func(interface{}) func(interface{}) interface{}, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeUnionValue(compare, f, m1, m2)
+func UnionWithStringImpl(_ gopurs_runtime.Value, f gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapUnionWithStr(m1, m2, func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return gopurs_runtime.Apply2(f, a, b)
+	})
 }
 
 // IntCompare orders `Int` keys (and newtypes such as `Level`) numerically.
@@ -146,16 +172,19 @@ func unboxIntKey(v interface{}) int64 {
 	panic("Expected a boxed Int key")
 }
 
-func LookupIntImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeLookupValue(compare, k, m)
+func LookupIntImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	val, ok := gopurs_runtime.OrdMapLookupInt(k.IntVal, m)
+	return maybeVal(val, ok)
 }
 
-func InsertIntImpl(compare gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_InsertNative(nativeCompare(compare), k, v, m))
+func InsertIntImpl(_ gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapInsertInt(k.IntVal, v, m)
 }
 
-func UnionWithIntImpl(compare gopurs_runtime.Value, f func(interface{}) func(interface{}) interface{}, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeUnionValue(compare, f, m1, m2)
+func UnionWithIntImpl(_ gopurs_runtime.Value, f gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapUnionWithInt(m1, m2, func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return gopurs_runtime.Apply2(f, a, b)
+	})
 }
 
 // Generated constructor tags (hashString) for the reference-like key types
@@ -184,8 +213,7 @@ var EvalRefCompare = func(a, b interface{}) int {
 	return compareRefLikeKeys(evalRefKeyOf(a), evalRefKeyOf(b))
 }
 
-func evalRefKeyOf(v interface{}) refLikeKey {
-	boxed := v.(gopurs_runtime.Value)
+func evalRefKeyOfVal(boxed gopurs_runtime.Value) refLikeKey {
 	switch boxed.IntVal {
 	case evalExternTag:
 		e := (*Constructor_PureScript_Backend_Optimizer_Semantics_EvalExtern)(boxed.UnsafePtr)
@@ -208,13 +236,20 @@ func evalRefKeyOf(v interface{}) refLikeKey {
 	panic("Expected a boxed EvalRef key")
 }
 
+func evalRefKeyOf(v interface{}) refLikeKey {
+	return evalRefKeyOfVal(v.(gopurs_runtime.Value))
+}
+
+func compareEvalRefVal(a, b gopurs_runtime.Value) int {
+	return compareRefLikeKeys(evalRefKeyOfVal(a), evalRefKeyOfVal(b))
+}
+
 // TcoRefCompare is the same ordering for `TcoRef` (`TcoTopLevel` first).
 var TcoRefCompare = func(a, b interface{}) int {
 	return compareRefLikeKeys(tcoRefKeyOf(a), tcoRefKeyOf(b))
 }
 
-func tcoRefKeyOf(v interface{}) refLikeKey {
-	boxed := v.(gopurs_runtime.Value)
+func tcoRefKeyOfVal(boxed gopurs_runtime.Value) refLikeKey {
 	switch boxed.IntVal {
 	case tcoTopLevelTag:
 		e := (*Constructor_PureScript_Backend_Optimizer_Codegen_Tco_TcoTopLevel)(boxed.UnsafePtr)
@@ -235,6 +270,14 @@ func tcoRefKeyOf(v interface{}) refLikeKey {
 		return key
 	}
 	panic("Expected a boxed TcoRef key")
+}
+
+func tcoRefKeyOf(v interface{}) refLikeKey {
+	return tcoRefKeyOfVal(v.(gopurs_runtime.Value))
+}
+
+func compareTcoRefVal(a, b gopurs_runtime.Value) int {
+	return compareRefLikeKeys(tcoRefKeyOfVal(a), tcoRefKeyOfVal(b))
 }
 
 func compareRefLikeKeys(a, b refLikeKey) int {
@@ -277,28 +320,38 @@ func compareRefLikeKeys(a, b refLikeKey) int {
 	}
 }
 
-func LookupEvalRefImpl(compare gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeLookupValue(compare, k, m)
+func LookupEvalRefImpl(_ gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	om := gopurs_runtime.AsOrdMap(m)
+	if om.Size() == 0 {
+		return Get_Data_Maybe_Nothing()
+	}
+	val, ok := om.LookupCmp(k, compareEvalRefVal)
+	return maybeVal(val, ok)
 }
 
-func InsertEvalRefImpl(compare gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
-	return gopurs_runtime.Box(Data_Map_Internal_InsertNative(nativeCompare(compare), k, v, m))
+func InsertEvalRefImpl(_ gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, v gopurs_runtime.Value, m gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.OrdMapVal(gopurs_runtime.AsOrdMap(m).InsertCmp(k, v, compareEvalRefVal))
 }
 
-func MemberEvalRefImpl(compare gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) bool {
-	_, ok := Data_Map_Internal_LookupNative(nativeCompare(compare), k, m)
+func MemberEvalRefImpl(_ gopurs_runtime.Value, _ gopurs_runtime.Value, k gopurs_runtime.Value, m gopurs_runtime.Value) bool {
+	om := gopurs_runtime.AsOrdMap(m)
+	if om.Size() == 0 {
+		return false
+	}
+	_, ok := om.LookupCmp(k, compareEvalRefVal)
 	return ok
 }
 
-func UnionWithTcoRefImpl(compare gopurs_runtime.Value, _ gopurs_runtime.Value, f func(interface{}) func(interface{}) interface{}, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
-	return nativeUnionValue(compare, f, m1, m2)
-}
-
-func nativeUnionValue(compare gopurs_runtime.Value, f func(interface{}) func(interface{}) interface{}, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
-	combine := func(v1, v2 interface{}) interface{} { return f(v1)(v2) }
-	return gopurs_runtime.Box(Data_Map_Internal_UnionWithNative(nativeCompare(compare), combine, m1, m2))
-}
-
-func keepLeftValue(v1 interface{}, _ interface{}) interface{} {
-	return v1
+func UnionWithTcoRefImpl(_ gopurs_runtime.Value, _ gopurs_runtime.Value, f gopurs_runtime.Value, m1 gopurs_runtime.Value, m2 gopurs_runtime.Value) gopurs_runtime.Value {
+	om1, om2 := gopurs_runtime.AsOrdMap(m1), gopurs_runtime.AsOrdMap(m2)
+	if om1.Size() == 0 {
+		return m2
+	}
+	if om2.Size() == 0 {
+		return m1
+	}
+	nr := om1.UnionWithCmp(om2, compareTcoRefVal, func(a, b gopurs_runtime.Value) gopurs_runtime.Value {
+		return gopurs_runtime.Apply2(f, a, b)
+	}, true)
+	return gopurs_runtime.OrdMapVal(nr)
 }

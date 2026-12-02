@@ -344,8 +344,10 @@ addStop (Env env) ref acc = Env env
       case _ of
         Just dirs ->
           Just $ Map.insert acc InlineNever dirs
-        _ ->
-          Just $ Map.singleton acc InlineNever
+        Nothing ->
+          Just $ case env.lookupDirective ref env.directives of
+            Just baseDirs -> Map.insert acc InlineNever baseDirs
+            Nothing -> Map.singleton acc InlineNever
       ref
       env.directives
   }
@@ -718,9 +720,9 @@ isAliasNeutral (NeutralExpr (Syn.TypeApp inner _)) = isAliasNeutral inner
 isAliasNeutral (NeutralExpr (Var _)) = true
 isAliasNeutral _ = false
 
-hasExplicitInlineForApp :: Boolean -> Maybe (Map InlineAccessor InlineDirective) -> Array BackendSemantics -> Array ExternSpine -> Boolean
-hasExplicitInlineForApp _ Nothing _ _ = false
-hasExplicitInlineForApp allowRef (Just dirs) args tail =
+hasExplicitInlineForApp :: Boolean -> Int -> Maybe (Map InlineAccessor InlineDirective) -> Array BackendSemantics -> Array ExternSpine -> Boolean
+hasExplicitInlineForApp _ _ Nothing _ _ = false
+hasExplicitInlineForApp allowRef exprSize (Just dirs) args tail =
   case Array.uncons tail of
     Just { head: ExternAccessor (GetProp prop), tail: rest } ->
       case Map.lookup (InlineSpineProp prop) dirs of
@@ -733,7 +735,11 @@ hasExplicitInlineForApp allowRef (Just dirs) args tail =
     _ -> refAllowed
   where
   refAllowed = case Map.lookup InlineRef dirs of
-    Just InlineAlways -> allowRef
+    -- Synthesized dictionary directives attach `InlineAlways` up to size 512.
+    -- Keep `ForAll` value-call instantiation for explicit `InlineArity`
+    -- directives and genuinely small primitives/dictionaries, without unrolling
+    -- recursive RowToList/codec chains into multi-megabyte functions.
+    Just InlineAlways -> allowRef && exprSize <= 48
     Just (InlineArity n) | Array.length args >= n -> true
     _ -> false
 
@@ -1505,12 +1511,12 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr
 -- instantiates its quantifiers from argument types and erases any remaining
 -- uninstantiated callee variables to `Any` so no unbound callee type variable
 -- can ever enter or be captured by the caller.
-evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
+evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
   | Array.all isNotTypeApp spine
   , Just { head: ExternApp args, tail } <- Array.uncons spine
-  , hasExplicitInlineForApp (Array.null group) (e.lookupDirective (EvalExtern qual) e.directives) args tail
+  , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size (e.lookupDirective (EvalExtern qual) e.directives) args tail
   , Just instantiated <- instantiateForValueCall expr args =
-      evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group instantiated)) spine
+      evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
 -- A value application does not instantiate the implementation's quantifiers.
 -- Inlining it would attach its generic annotations to caller expressions; a
 -- later caller substitution could capture those still-unbound type names.

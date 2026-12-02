@@ -35,14 +35,14 @@ runSort = go List.Nil
   go acc modIndex = case _ of
     List.Cons (Left mod) stk ->
       go (List.Cons mod acc) modIndex stk
-    List.Cons (Right name) stk
-      | Just (Tuple visited mod@(Module { imports })) <- Map.lookup name modIndex
-      , not visited -> do
+    List.Cons (Right name) stk ->
+      case Map.lookup name modIndex of
+        Just (Tuple false mod@(Module { imports })) -> do
           let modIndex' = Map.insert name (Tuple true mod) modIndex
           let stk' = foldr (List.Cons <<< Right <<< importName) (List.Cons (Left mod) stk) imports
           go acc modIndex' stk'
-    List.Cons _ stk ->
-      go acc modIndex stk
+        _ ->
+          go acc modIndex stk
     List.Nil ->
       List.reverse acc
 

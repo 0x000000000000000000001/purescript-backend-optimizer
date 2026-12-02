@@ -440,6 +440,24 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
     (\i (Module m) -> Tuple (unwrap m.name) i)
     modules
 
+  baseDirectivesByModule :: Map String InlineDirectiveMap
+  baseDirectivesByModule = foldrWithIndex addBase Map.empty options.directives
+    where
+    addBase ref dirs acc = case ref of
+      EvalExtern (Qualified (Just owner) _) ->
+        Map.alter (\prev -> Just (insertEvalRefImpl evalRefCompare compare ref dirs (fromMaybe Map.empty prev))) (unwrap owner) acc
+      _ -> acc
+
+  baseUnqualifiedDirectives :: InlineDirectiveMap
+  baseUnqualifiedDirectives = Map.filterWithKey
+    (\ref _ -> case ref of
+      EvalExtern (Qualified (Just _) _) -> false
+      _ -> true)
+    options.directives
+
+  inlineAlwaysRef :: Map InlineAccessor InlineDirective
+  inlineAlwaysRef = Map.singleton InlineRef InlineAlways
+
   importIndices :: Int -> Array Int
   importIndices i = case Array.index modules i of
     Nothing -> []
@@ -510,7 +528,6 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
     , finalized: Map.empty
     , contributions: Map.empty
     , privateGlobals: Map.empty
-    , accumulated: options.directives
     , waiting: Map.empty
     , nextCodegen: 0
     , waitingCodegen: Map.empty
@@ -682,16 +699,35 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
       , finalized: st.finalized
       }
       pendingRef
-    let directives = effectiveDirectives options.directives st.accumulated st.contributions i
+    let
+      ownName = unwrap m.name
+      ownBase = fromMaybe Map.empty (Map.lookup ownName baseDirectivesByModule)
+      localDirectives = forcePrivateInlines (untypedPrivateGlobals prepared) ownBase
+      lookupExternalDirective ref = case ref of
+        EvalExtern qual@(Qualified (Just owner) _) | owner /= m.name ->
+          let ownerName = unwrap owner
+          in case Map.lookup ownerName indexByName of
+            Just other | other < i ->
+              case Map.lookup other st.contributions of
+                Just contrib | not (Map.isEmpty contrib), Just dirs <- Semantics.lookupDirective ref contrib -> Just dirs
+                _ ->
+                  case Map.lookup ownerName baseDirectivesByModule of
+                    Just baseDirs | Just dirs <- Semantics.lookupDirective ref baseDirs -> Just dirs
+                    _ ->
+                      case Map.lookup other st.privateGlobals of
+                        Just privs | Set.member qual privs -> Just inlineAlwaysRef
+                        _ -> Nothing
+            _ ->
+              case Map.lookup ownerName baseDirectivesByModule of
+                Just baseDirs -> Semantics.lookupDirective ref baseDirs
+                Nothing -> Nothing
+        _ | not (Map.isEmpty baseUnqualifiedDirectives) -> Semantics.lookupDirective ref baseUnqualifiedDirectives
+        _ -> Nothing
+      combinedDirectiveLookup ref actual =
+        case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
+          Just dirs -> Just dirs
+          Nothing -> lookupExternalDirective ref
     let buildEnv = { implementations: Map.empty, moduleCount, moduleIndex: i }
-    -- Match the sequential builder's forced inlining of untyped private
-    -- bindings, including the current prepared module. Only finalized lower
-    -- ranks are visible; lookup of an unfinished predecessor defers the job.
-    let privateGlobals = foldrWithIndex
-          (\rank globals acc -> if rank < i then Set.union globals acc else acc)
-          (untypedPrivateGlobals prepared)
-          st.privateGlobals
-    let forcedDirectives = forcePrivateInlines privateGlobals directives
     let awaitModule (ModuleName name) = case Map.lookup name indexByName of
           Just other | other < i && not (Map.member other st.finalized) -> Ref.modify_ (Set.insert other) pendingRef
           _ -> pure unit
@@ -700,7 +736,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
           Nothing -> false
     observed <- case observer of
       Nothing -> pure Nothing
-      Just _ -> Just <$> liftEffect (Observation.createWithAvailability availableOwner m.name lookupRaw forcedDirectives awaitModule (not <<< Set.isEmpty <$> Ref.read pendingRef))
+      Just _ -> Just <$> liftEffect (Observation.createWithDirectiveLookup availableOwner m.name lookupRaw lookupExternalDirective awaitModule (not <<< Set.isEmpty <$> Ref.read pendingRef))
     mbCached <- case observer, observed of
       Just callbacks, Just inputs -> callbacks.onSkipModule buildEnv prepared inputs.view
       _, _ -> options.onSkipModule buildEnv prepared
@@ -723,7 +759,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
               Nothing -> lookupRaw
               Just inputs -> inputs.implementation
             lookupDirective = case observed of
-              Nothing -> Semantics.lookupDirective
+              Nothing -> combinedDirectiveLookup
               Just inputs -> inputs.directive
         let
           Tuple steps backendMod = toBackendModuleWithLookupsAndProfile profile lookupPurmeta lookupDirective actual
@@ -734,7 +770,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
             , toLevel: Map.empty
             , implementations: Map.empty
             , moduleImplementations: Map.empty
-            , directives: forcedDirectives
+            , directives: localDirectives
             , dataTypes: Map.empty
             , foreignSemantics: options.foreignSemantics
             , rewriteLimit: options.rewriteLimit
@@ -806,9 +842,8 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
                 Just load | result.cached -> unsafePerformEffect (load (unwrap m.name))
                 _ -> result.backendMod.implementations
             } st.finalized
-        , contributions: Map.insert result.index result.backendMod.directives st.contributions
-        , privateGlobals: Map.insert result.index (untypedPrivateGlobals result.coreFnModule) st.privateGlobals
-        , accumulated: foldrWithIndex (insertEvalRefImpl evalRefCompare compare) st.accumulated result.backendMod.directives
+        , contributions: if Map.isEmpty result.backendMod.directives then st.contributions else Map.insert result.index result.backendMod.directives st.contributions
+        , privateGlobals: let privs = untypedPrivateGlobals result.coreFnModule in if Set.isEmpty privs then st.privateGlobals else Map.insert result.index privs st.privateGlobals
         , waiting: woken.waiting
         , nextCodegen: st.nextCodegen
         , waitingCodegen: Map.insert result.index result st.waitingCodegen

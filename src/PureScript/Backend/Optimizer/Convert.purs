@@ -355,7 +355,7 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
       , moduleImplementations = insertQualifiedIdentImpl qualifiedIdentCompare qualifiedIdent impl env.moduleImplementations
       , optimizationSteps = maybe env.optimizationSteps (Array.snoc env.optimizationSteps <<< Tuple qualifiedIdent) $ NonEmptyArray.fromArray mbSteps
       , directives =
-          case inferTransitiveDirective env.currentModule env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn of
+          case inferTransitiveDirective env.optimizationProfile env.currentModule env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn of
             Just dirs ->
               Map.alter
                 case _ of
@@ -380,9 +380,13 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
 maxInlineDictionaryMemberSize :: Int
 maxInlineDictionaryMemberSize = 64
 
-inferTransitiveDirective :: ModuleName -> Semantics.DirectiveLookup -> InlineDirectiveMap -> Int -> ExternImpl -> BackendExpr -> Expr Ann -> Maybe (Map InlineAccessor InlineDirective)
-inferTransitiveDirective currentModule lookupDirective directives dictSize impl backendExpr cfn = fromImpl <|> fromBackendExpr
+inferTransitiveDirective :: OptimizationProfile -> ModuleName -> Semantics.DirectiveLookup -> InlineDirectiveMap -> Int -> ExternImpl -> BackendExpr -> Expr Ann -> Maybe (Map InlineAccessor InlineDirective)
+inferTransitiveDirective profile currentModule lookupDirective directives dictSize impl backendExpr cfn = fromImpl <|> fromBackendExpr
   where
+  isRelease = case profile of
+    Release -> true
+    Dev -> false
+
   stripNeutral = case _ of
     NeutralExpr (Typed _ inner) -> stripNeutral inner
     NeutralExpr (Syn.TypeApp inner _) -> stripNeutral inner
@@ -398,7 +402,7 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
       NeutralExpr (Var qual) ->
         case lookupDirective (EvalExtern qual) directives of
           Just d -> Just d
-          Nothing | Array.null group -> Just $ Map.singleton InlineRef InlineAlways
+          Nothing | isRelease && Array.null group -> Just $ Map.singleton InlineRef InlineAlways
           Nothing -> Nothing
       NeutralExpr (App fn args)
         | dictSize <= 512
@@ -450,7 +454,7 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
       Nothing
 
   fromBackendExpr = case cfn of
-    cfn' | Tuple isDict props <- isTypeClassDictionaryWithProps cfn', isDict, isSafeUserValueDict currentModule cfn' ->
+    cfn' | isRelease, Tuple isDict props <- isTypeClassDictionaryWithProps cfn', isDict, isSafeUserValueDict currentModule cfn' ->
       let
         isGenericRepDict =
           Array.length props == 2 && Array.elem "from" props && Array.elem "to" props
@@ -512,7 +516,7 @@ inferTransitiveDirective currentModule lookupDirective directives dictSize impl 
         isGenericRepDict =
           Array.length props == 2 && Array.elem "from" props && Array.elem "to" props
         memberBudget =
-          if isGenericRepDict then 512 else maxInlineDictionaryMemberSize
+          if isRelease && isGenericRepDict then 512 else maxInlineDictionaryMemberSize
         isRecursiveGroup = case impl of
           ExternExpr g _ -> not (Array.null g)
           ExternDict g _ -> not (Array.null g)
