@@ -1,5 +1,6 @@
 module PureScript.Backend.Optimizer.TypeSubstitution
   ( substitute
+  , substituteMaybe
   , underForAll
   , underForAllAvoid
   , underForAllAvoidLazy
@@ -9,7 +10,7 @@ module PureScript.Backend.Optimizer.TypeSubstitution
 import Prelude
 
 import Data.Array as Array
-import Data.Foldable (foldMap, foldl)
+import Data.Foldable (any, foldMap, foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
@@ -22,30 +23,110 @@ import PureScript.Backend.Optimizer.CoreFn (ExprType(..))
 substitute :: Map String ExprType -> ExprType -> ExprType
 substitute substitution
   | Map.isEmpty substitution = identity
-  | otherwise = \ty -> if mightChange substitution ty then go ty else ty
+  | otherwise = \ty -> fromMaybe ty (substituteMaybe substitution ty)
+
+-- | Single-pass structural-sharing substitution. Returns `Nothing` when no
+-- | subterm changed (and no nested row tail needed flattening), avoiding both
+-- | double traversal and copying unchanged subtrees.
+substituteMaybe :: Map String ExprType -> ExprType -> Maybe ExprType
+substituteMaybe substitution
+  | Map.isEmpty substitution = \_ -> Nothing
+  | otherwise = go
   where
   go ty = case ty of
-    TypeVar name -> fromMaybe ty (Map.lookup name substitution)
-    Array item -> Array (go item)
-    ADT name path args -> ADT name path (map go args)
-    TypeApp fn args -> TypeApp (go fn) (map go args)
-    Func args result -> Func (map go args) (go result)
+    TypeVar name -> Map.lookup name substitution
+    Array item -> map Array (go item)
+    ADT name path args -> map (ADT name path) (mapMaybeChanged go args)
+    TypeApp fn args -> case go fn, mapMaybeChanged go args of
+      Nothing, Nothing -> Nothing
+      fn', args' -> Just (TypeApp (fromMaybe fn fn') (fromMaybe args args'))
+    Func args result -> case mapMaybeChanged go args, go result of
+      Nothing, Nothing -> Nothing
+      args', result' -> Just (Func (fromMaybe args args') (fromMaybe result result'))
     Row fields tail ->
       let
-        fields' = map (map go) fields
+        fields' = mapMaybeChanged (\(Tuple k v) -> map (Tuple k) (go v)) fields
       in
-        case map go tail of
-          Just (Row tailFields tailRest) -> Row (fields' <> tailFields) tailRest
-          tail' -> Row fields' tail'
-    Record row -> Record (go row)
+        case tail of
+          Nothing -> map (\fs -> Row fs Nothing) fields'
+          Just tailTy -> case go tailTy of
+            Just (Row tailFields tailRest) ->
+              Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
+            Just tailTy' ->
+              Just (Row (fromMaybe fields fields') (Just tailTy'))
+            Nothing -> case tailTy of
+              Row tailFields tailRest ->
+                Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
+              _ -> map (\fs -> Row fs tail) fields'
+    Record row -> map Record (go row)
     ForAll vars body ->
       let
-        scoped = underForAll substitution vars body
+        scoped = foldl (flip Map.delete) substitution vars
       in
-        ForAll scoped.vars (substitute scoped.substitution scoped.body)
+        if Map.isEmpty scoped then Nothing
+        else if not (anyBoundCaptured vars scoped) then
+          map (ForAll vars) (substituteMaybe scoped body)
+        else
+          let
+            res = underForAll substitution vars body
+          in
+            Just (ForAll res.vars (substitute res.substitution res.body))
     ConstrainedType constraints body ->
-      ConstrainedType (map (map (map go)) constraints) (go body)
-    _ -> ty
+      let
+        constraints' = mapMaybeChanged (\(Tuple cls args) -> map (Tuple cls) (mapMaybeChanged go args)) constraints
+        body' = go body
+      in
+        case constraints', body' of
+          Nothing, Nothing -> Nothing
+          _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
+    _ -> Nothing
+
+-- | Zero-allocation scan over an array that copies only from the first changed
+-- | element onward, returning `Nothing` if every element returned `Nothing`.
+mapMaybeChanged :: forall a. (a -> Maybe a) -> Array a -> Maybe (Array a)
+mapMaybeChanged f xs = scan 0
+  where
+  n = Array.length xs
+  scan i
+    | i >= n = Nothing
+    | otherwise = case Array.index xs i of
+        Nothing -> Nothing
+        Just x -> case f x of
+          Nothing -> scan (i + 1)
+          Just x' -> Just (build (Array.snoc (Array.slice 0 i xs) x') (i + 1))
+  build acc i
+    | i >= n = acc
+    | otherwise = case Array.index xs i of
+        Nothing -> acc
+        Just x -> build (Array.snoc acc (fromMaybe x (f x))) (i + 1)
+
+-- | Check whether any variable in `vars` occurs free in any value of `scoped`
+-- | without allocating intermediate `List` or `Set` structures in the common
+-- | capture-free case.
+anyBoundCaptured :: Array String -> Map String ExprType -> Boolean
+anyBoundCaptured vars scoped
+  | Array.null vars || Map.isEmpty scoped = false
+  | otherwise = any (hasFreeIn vars) scoped
+  where
+  hasFreeIn targets = go
+    where
+    go = case _ of
+      TypeVar name -> Array.elem name targets
+      Array item -> go item
+      ADT _ _ args -> Array.any go args
+      TypeApp fn args -> go fn || Array.any go args
+      Func args result -> Array.any go args || go result
+      Row fields tail ->
+        Array.any (\(Tuple _ v) -> go v) fields || case tail of
+          Nothing -> false
+          Just t -> go t
+      Record row -> go row
+      ForAll bound body ->
+        let remaining = Array.filter (\v -> not (Array.elem v bound)) targets
+        in not (Array.null remaining) && hasFreeIn remaining body
+      ConstrainedType constraints body ->
+        Array.any (\(Tuple _ args) -> Array.any go args) constraints || go body
+      _ -> false
 
 -- | Return the scope for both the quantified type and its expression annotations.
 -- | The body is unchanged; the effective substitution also performs alpha-renaming.
@@ -75,12 +156,12 @@ underForAllAvoidLazy
 underForAllAvoidLazy avoid substitution vars body =
   let
     scoped = foldl (flip Map.delete) substitution vars
-    captures = foldMap freeVariables (Map.values scoped)
   in
-    if not (Array.any (flip Set.member captures) vars) then
+    if Map.isEmpty scoped || not (anyBoundCaptured vars scoped) then
       { vars, body, substitution: scoped }
     else
       let
+        captures = foldMap freeVariables (Map.values scoped)
         used = avoid unit
           <> Set.fromFoldable vars
           <> typeVariables body
@@ -134,28 +215,3 @@ collectVariables includeBound = go
     ConstrainedType constraints body ->
       foldMap (\(Tuple _ args) -> foldMap go args) constraints <> go body
     _ -> Set.empty
-
--- A conservative pre-pass: quantifiers must retain capture avoidance even when
--- none of the substitution keys occurs in the body.
-mightChange :: Map String ExprType -> ExprType -> Boolean
-mightChange substitution = go
-  where
-  go :: ExprType -> Boolean
-  go = case _ of
-    TypeVar name -> Map.member name substitution
-    ForAll _ _ -> true
-    Array item -> go item
-    ADT _ _ args -> Array.any go args
-    TypeApp fn args -> if go fn then true else Array.any go args
-    Func args result -> if Array.any go args then true else go result
-    Row fields tail ->
-      if Array.any (\(Tuple _ ty) -> go ty) fields then true
-      else case tail of
-        Nothing -> false
-        Just (Row _ _) -> true
-        Just ty -> go ty
-    Record row -> go row
-    ConstrainedType constraints body ->
-      if Array.any (\(Tuple _ args) -> Array.any go args) constraints then true
-      else go body
-    _ -> false

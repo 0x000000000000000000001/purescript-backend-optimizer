@@ -69,7 +69,7 @@ import Data.Lazy (Lazy, defer, force)
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Monoid (power)
 import Data.Newtype (class Newtype, unwrap)
 import Data.Set as Set
@@ -80,7 +80,7 @@ import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis
 import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType(..), Ident(..), Literal(..), ModuleName, Prop(..), ProperName, Qualified(..), compareIdents, compareQualifiedIdent, eqIdents, eqQualifiedIdent, findProp, propKey, propValue)
 import PureScript.Backend.Optimizer.FfiSupport (compareIntImpl)
 import PureScript.Backend.Optimizer.NativeMaps (evalRefCompare, lookupEvalRefImpl)
-import PureScript.Backend.Optimizer.Syntax (class HasSyntax, BackendAccessor(..), BackendEffect, BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorNum(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, UncurriedEffectApp, UncurriedEffectAbs, Accessor, Update, CtorSaturated, CtorDef, LetRec, Let, EffectBind, EffectPure, EffectDefer, Branch, PrimOp, PrimEffect, PrimUndefined, Fail, Typed), Level(..), Pair(..), syntaxOf)
+import PureScript.Backend.Optimizer.Syntax (class HasSyntax, BackendAccessor(..), BackendEffect(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorNum(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, UncurriedEffectApp, UncurriedEffectAbs, Accessor, Update, CtorSaturated, CtorDef, LetRec, Let, EffectBind, EffectPure, EffectDefer, Branch, PrimOp, PrimEffect, PrimUndefined, Fail, Typed), Level(..), Pair(..), syntaxOf)
 import PureScript.Backend.Optimizer.Syntax as Syn
 import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
 import PureScript.Backend.Optimizer.Utils (foldl1Array, foldr1Array)
@@ -854,20 +854,114 @@ instantiateForValueCall (NeutralExpr (Typed outerTy@(ForAll _ _) body)) args =
 instantiateForValueCall _ _ = Nothing
 
 substituteNeutralTypes :: Map String ExprType -> NeutralExpr -> NeutralExpr
-substituteNeutralTypes subst expression@(NeutralExpr syntax)
+substituteNeutralTypes subst expression
   | Map.isEmpty subst = expression
-  | otherwise = case syntax of
-      Typed (ForAll vars bodyTy) body ->
-        let
-          scope = TypeSubstitution.underForAllAvoidLazy (\_ -> typeNames expression) subst vars bodyTy
-        in
-          NeutralExpr $ Typed
-            (ForAll scope.vars (TypeSubstitution.substitute scope.substitution scope.body))
-            (substituteNeutralTypes scope.substitution body)
-      Typed ty body -> NeutralExpr $ Typed (TypeSubstitution.substitute subst ty) (substituteNeutralTypes subst body)
-      Syn.TypeApp fn ty -> NeutralExpr $ Syn.TypeApp (substituteNeutralTypes subst fn) (TypeSubstitution.substitute subst ty)
-      _ -> NeutralExpr (substituteNeutralTypes subst <$> syntax)
+  | otherwise = fromMaybe expression (substituteNeutralTypesMaybe subst expression)
+
+substituteNeutralTypesMaybe :: Map String ExprType -> NeutralExpr -> Maybe NeutralExpr
+substituteNeutralTypesMaybe subst
+  | Map.isEmpty subst = \_ -> Nothing
+  | otherwise = go
   where
+  go expression@(NeutralExpr syntax) = case syntax of
+    Var _ -> Nothing
+    Local _ _ -> Nothing
+    CtorDef _ _ _ _ -> Nothing
+    PrimUndefined -> Nothing
+    Fail _ -> Nothing
+    Lit lit -> case lit of
+      LitArray xs -> map (NeutralExpr <<< Lit <<< LitArray) (mapChanged go xs)
+      LitRecord props -> map (NeutralExpr <<< Lit <<< LitRecord) (mapChanged (\(Prop k v) -> map (Prop k) (go v)) props)
+      _ -> Nothing
+    Typed (ForAll vars bodyTy) body ->
+      let
+        scope = TypeSubstitution.underForAllAvoidLazy (\_ -> typeNames expression) subst vars bodyTy
+      in
+        if Map.isEmpty scope.substitution && scope.vars == vars then Nothing
+        else
+          let
+            ty' = TypeSubstitution.substituteMaybe scope.substitution scope.body
+            body' = substituteNeutralTypesMaybe scope.substitution body
+          in
+            if scope.vars == vars then case ty', body' of
+              Nothing, Nothing -> Nothing
+              _, _ -> Just $ NeutralExpr $ Typed (ForAll vars (fromMaybe scope.body ty')) (fromMaybe body body')
+            else
+              Just $ NeutralExpr $ Typed (ForAll scope.vars (fromMaybe scope.body ty')) (fromMaybe body body')
+    Typed ty body -> case TypeSubstitution.substituteMaybe subst ty, go body of
+      Nothing, Nothing -> Nothing
+      ty', body' -> Just $ NeutralExpr $ Typed (fromMaybe ty ty') (fromMaybe body body')
+    Syn.TypeApp fn ty -> case go fn, TypeSubstitution.substituteMaybe subst ty of
+      Nothing, Nothing -> Nothing
+      fn', ty' -> Just $ NeutralExpr $ Syn.TypeApp (fromMaybe fn fn') (fromMaybe ty ty')
+    App fn args -> case go fn, mapChangedNEA go args of
+      Nothing, Nothing -> Nothing
+      fn', args' -> Just $ NeutralExpr $ App (fromMaybe fn fn') (fromMaybe args args')
+    Abs args body -> map (NeutralExpr <<< Abs args) (go body)
+    UncurriedApp fn args -> case go fn, mapChanged go args of
+      Nothing, Nothing -> Nothing
+      fn', args' -> Just $ NeutralExpr $ UncurriedApp (fromMaybe fn fn') (fromMaybe args args')
+    UncurriedAbs args body -> map (NeutralExpr <<< UncurriedAbs args) (go body)
+    UncurriedEffectApp fn args -> case go fn, mapChanged go args of
+      Nothing, Nothing -> Nothing
+      fn', args' -> Just $ NeutralExpr $ UncurriedEffectApp (fromMaybe fn fn') (fromMaybe args args')
+    UncurriedEffectAbs args body -> map (NeutralExpr <<< UncurriedEffectAbs args) (go body)
+    Accessor a acc -> map (\a' -> NeutralExpr (Accessor a' acc)) (go a)
+    Update a props -> case go a, mapChanged (\(Prop k v) -> map (Prop k) (go v)) props of
+      Nothing, Nothing -> Nothing
+      a', props' -> Just $ NeutralExpr $ Update (fromMaybe a a') (fromMaybe props props')
+    CtorSaturated q ct p i fields ->
+      map (NeutralExpr <<< CtorSaturated q ct p i) (mapChanged (\(Tuple k v) -> map (Tuple k) (go v)) fields)
+    LetRec lvl binds body -> case mapChangedNEA (\(Tuple k v) -> map (Tuple k) (go v)) binds, go body of
+      Nothing, Nothing -> Nothing
+      binds', body' -> Just $ NeutralExpr $ LetRec lvl (fromMaybe binds binds') (fromMaybe body body')
+    Let ident lvl val body -> case go val, go body of
+      Nothing, Nothing -> Nothing
+      val', body' -> Just $ NeutralExpr $ Let ident lvl (fromMaybe val val') (fromMaybe body body')
+    EffectBind ident lvl val body -> case go val, go body of
+      Nothing, Nothing -> Nothing
+      val', body' -> Just $ NeutralExpr $ EffectBind ident lvl (fromMaybe val val') (fromMaybe body body')
+    EffectPure a -> map (NeutralExpr <<< EffectPure) (go a)
+    EffectDefer a -> map (NeutralExpr <<< EffectDefer) (go a)
+    Branch branches def -> case mapChangedNEA goPair branches, go def of
+      Nothing, Nothing -> Nothing
+      branches', def' -> Just $ NeutralExpr $ Branch (fromMaybe branches branches') (fromMaybe def def')
+    PrimOp op -> case op of
+      Op1 op1 a -> map (NeutralExpr <<< PrimOp <<< Op1 op1) (go a)
+      Op2 op2 a b -> case go a, go b of
+        Nothing, Nothing -> Nothing
+        a', b' -> Just $ NeutralExpr $ PrimOp (Op2 op2 (fromMaybe a a') (fromMaybe b b'))
+    PrimEffect eff -> case eff of
+      EffectRefNew a -> map (NeutralExpr <<< PrimEffect <<< EffectRefNew) (go a)
+      EffectRefRead a -> map (NeutralExpr <<< PrimEffect <<< EffectRefRead) (go a)
+      EffectRefWrite a b -> case go a, go b of
+        Nothing, Nothing -> Nothing
+        a', b' -> Just $ NeutralExpr $ PrimEffect (EffectRefWrite (fromMaybe a a') (fromMaybe b b'))
+
+  goPair (Pair a b) = case go a, go b of
+    Nothing, Nothing -> Nothing
+    a', b' -> Just (Pair (fromMaybe a a') (fromMaybe b b'))
+
+  mapChanged :: forall a. (a -> Maybe a) -> Array a -> Maybe (Array a)
+  mapChanged f xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case f x of
+            Nothing -> scan (i + 1)
+            Just x' -> Just (buildChanged (Array.snoc (Array.slice 0 i xs) x') (i + 1))
+    buildChanged acc i
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> buildChanged (Array.snoc acc (fromMaybe x (f x))) (i + 1)
+
+  mapChangedNEA :: forall a. (a -> Maybe a) -> NonEmptyArray a -> Maybe (NonEmptyArray a)
+  mapChangedNEA f nea = mapChanged f (NonEmptyArray.toArray nea) >>= NonEmptyArray.fromArray
+
   typeNames (NeutralExpr node) = foldMap typeNames node <> case node of
     Typed ty _ -> TypeSubstitution.typeVariables ty
     Syn.TypeApp _ ty -> TypeSubstitution.typeVariables ty

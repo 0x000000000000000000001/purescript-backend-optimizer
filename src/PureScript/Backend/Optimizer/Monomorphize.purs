@@ -174,6 +174,30 @@ mangleType (ADT _ names args) = "ADT_" <> String.joinWith "_" names <> (if Array
 mangleType (TypeVar name) = "Var_" <> name
 
 
+mangleTypeDefault :: ExprType -> String
+mangleTypeDefault Int = "Int"
+mangleTypeDefault Number = "Number"
+mangleTypeDefault String = "String"
+mangleTypeDefault Char = "Char"
+mangleTypeDefault Boolean = "Boolean"
+mangleTypeDefault Unit = "Unit"
+mangleTypeDefault Any = "Any"
+mangleTypeDefault (TypeVar _) = "Any"
+mangleTypeDefault (TypeLevelString s) = "TypeLevelString_" <> s
+mangleTypeDefault (Array t) = "Array_" <> mangleTypeDefault t
+mangleTypeDefault (Func args ret) = "Func_" <> String.joinWith "_" (map mangleTypeDefault args) <> "_" <> mangleTypeDefault ret
+mangleTypeDefault (Record row) = "Record_" <> mangleTypeDefault row
+mangleTypeDefault (Row props tail) = "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> mangleTypeDefault v) props) <> "_" <> maybe "Empty" mangleTypeDefault tail
+mangleTypeDefault (TypeApp c args) = "TypeApp_" <> mangleTypeDefault c <> "_" <> String.joinWith "_" (map mangleTypeDefault args)
+mangleTypeDefault (ForAll vars body) = "ForAll_" <> String.joinWith "_" vars <> "_" <> mangleTypeDefault body
+mangleTypeDefault (ConstrainedType constraints body) = "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map mangleTypeDefault a)) constraints) <> "_" <> mangleTypeDefault body
+mangleTypeDefault (ADT _ names args) = "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map mangleTypeDefault args))
+
+definerModuleOf :: String -> String
+definerModuleOf qualName = case String.lastIndexOf (Pattern ".") qualName of
+  Just idx -> String.take idx qualName
+  Nothing -> ""
+
 mangleExpr :: forall a. Expr a -> String
 mangleExpr = case _ of
   ExprVar _ (Qualified mbMod (Ident name)) ->
@@ -191,7 +215,7 @@ mangleExpr = case _ of
 
 specializationKey :: ExprType -> Array (Expr Ann) -> Array (Expr Ann) -> String
 specializationKey instType dictArgs normalArgs =
-  mangleType (defaultToAny instType)
+  mangleTypeDefault instType
     <> "_dict_" <> mangleArgs dictArgs
     <> "_args_" <> mangleArgs normalArgs
   where
@@ -340,7 +364,11 @@ collectExpr globalAstMap modName acc expr = case expr of
     in
       case trueGenericType of
         Just t ->
-          insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton (mangleType (defaultToAny t)) { instType: defaultToAny t, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) acc
+          let
+            instTy = if hasTypeVariables t then defaultToAny t else t
+            key = mangleType instTy
+          in
+            insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton key { instType: instTy, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) acc
         Nothing -> acc
   ExprVar _ (Qualified Nothing _) -> acc
   ExprApp _ _ _ ->
@@ -355,45 +383,47 @@ collectExpr globalAstMap modName acc expr = case expr of
         ExprVar (Ann varAnn) (Qualified (Just mod) (Ident name)) ->
           let
              qualName = unwrap mod <> "." <> name
-             trueGenericType = case Map.lookup qualName globalAstMap of
+             genericType = case Map.lookup qualName globalAstMap of
                Just (Binding (Ann bAnn) _ _) -> case bAnn.type of
                  Just t -> t
                  Nothing -> fromMaybe Any varAnn.type
                Nothing -> fromMaybe Any varAnn.type
-             genericType = trueGenericType
-             substFromTypeArgs = buildSubst genericType typeArgs
-             
-             unifySpine :: ExprType -> Array (Expr Ann) -> Map String ExprType -> Map String ExprType
-             unifySpine _ [] s = s
-             unifySpine (ForAll _ t) args' s = unifySpine t args' s
-             unifySpine (ConstrainedType constraints t) args' s =
-               let numConstraints = Array.length constraints
-               in unifySpine t (Array.drop numConstraints args') s
-             unifySpine (Func paramTypes ret) args' s =
-               let
-                 numParams = Array.length paramTypes
-                 appliedArgs = Array.take numParams args'
-                 remainingArgs = Array.drop numParams args'
-                 s1 = foldl (\currentSubst (Tuple paramType appliedArg) ->
-                        let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
-                        in unify paramType actualType currentSubst
-                      ) s (Array.zip paramTypes appliedArgs)
-               in
-                 unifySpine ret remainingArgs s1
-             unifySpine _ _ s = s
-             
-             subst = unifySpine genericType args substFromTypeArgs
-             stripForAlls = case _ of
-               ForAll _ b -> stripForAlls b
-               x -> x
-             instType = stripQuantifiers (substituteExprType subst (stripForAlls genericType))
-             { dictArgs, normalArgs } = partitionArgs genericType args
           in
              if not (hasTypeVariables genericType) then acc2
-             else if hasTypeVariables instType then acc2
              else
-               let specKey = specializationKey instType dictArgs normalArgs
-               in insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType: defaultToAny instType, dictArgs, normalArgs, callers: Set.singleton modName, subst }) acc2
+               let
+                 substFromTypeArgs = buildSubst genericType typeArgs
+                 unifySpine :: ExprType -> Array (Expr Ann) -> Map String ExprType -> Map String ExprType
+                 unifySpine _ [] s = s
+                 unifySpine (ForAll _ t) args' s = unifySpine t args' s
+                 unifySpine (ConstrainedType constraints t) args' s =
+                   let numConstraints = Array.length constraints
+                   in unifySpine t (Array.drop numConstraints args') s
+                 unifySpine (Func paramTypes ret) args' s =
+                   let
+                     numParams = Array.length paramTypes
+                     appliedArgs = Array.take numParams args'
+                     remainingArgs = Array.drop numParams args'
+                     s1 = foldl (\currentSubst (Tuple paramType appliedArg) ->
+                            let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                            in unify paramType actualType currentSubst
+                          ) s (Array.zip paramTypes appliedArgs)
+                   in
+                     unifySpine ret remainingArgs s1
+                 unifySpine _ _ s = s
+                 subst = unifySpine genericType args substFromTypeArgs
+                 stripForAlls = case _ of
+                   ForAll _ b -> stripForAlls b
+                   x -> x
+                 instType = stripQuantifiers (substituteExprType subst (stripForAlls genericType))
+               in
+                 if hasTypeVariables instType then acc2
+                 else
+                   let
+                     { dictArgs, normalArgs } = partitionArgs genericType args
+                     specKey = specializationKey instType dictArgs normalArgs
+                   in
+                     insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType, dictArgs, normalArgs, callers: Set.singleton modName, subst }) acc2
         _ -> acc2
 
   ExprLit _ lit -> foldl (collectExpr globalAstMap modName) acc lit
@@ -798,14 +828,18 @@ monomorphize globalAstMap instMap = monomorphizeWith globalAstMap (specializatio
 -- | either is not a conservative cache miss and can change generated calls.
 -- | Body lookup remains separate because dictionary unfolding reads definitions.
 monomorphizeWith :: Map String (Binding Ann) -> SpecializationLookup -> InstantiationMap -> Module Ann -> Module Ann
-monomorphizeWith globalAstMap = monomorphizeUsing (\name -> Map.lookup name globalAstMap)
+monomorphizeWith globalAstMap =
+  let lookupOwn name = Map.lookup name globalAstMap
+  in monomorphizeUsing lookupOwn lookupOwn
 
--- | Record every body lookup, including misses, used for clone generation and
--- | dictionary unfolding. Each invocation owns its Ref, so parallel modules do
--- | not share mutable observations.
+-- | Record every dictionary-unfolding body lookup (including misses).
+-- | Own-module clone generation reads its own source binding directly from
+-- | `globalAstMap` without polluting `bodyReads`, because a literal edit
+-- | inside a specialized function already re-monomorphizes its owner module.
 monomorphizeWithReads :: Map String (Binding Ann) -> SpecializationLookup -> InstantiationMap -> Module Ann -> Tuple (Module Ann) (Set String)
 monomorphizeWithReads globalAstMap lookup ownInstantiations mod =
-  trackBodyReads globalAstMap \lookupBody -> monomorphizeUsing lookupBody lookup ownInstantiations mod
+  let lookupOwn name = Map.lookup name globalAstMap
+  in trackBodyReads globalAstMap \lookupBody -> monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations mod
 
 trackBodyReads :: forall a. Map String (Binding Ann) -> (BodyLookup -> a) -> Tuple a (Set String)
 trackBodyReads globalAstMap action = unsafePerformEffect do
@@ -817,15 +851,15 @@ trackBodyReads globalAstMap action = unsafePerformEffect do
   reads <- Ref.read observed
   pure (Tuple result reads)
 
-monomorphizeUsing :: BodyLookup -> SpecializationLookup -> InstantiationMap -> Module Ann -> Module Ann
-monomorphizeUsing lookupBody lookup ownInstantiations (Module m) =
+monomorphizeUsing :: BodyLookup -> BodyLookup -> SpecializationLookup -> InstantiationMap -> Module Ann -> Module Ann
+monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
   let
     modNameStr = unwrap m.name
 
     getInjectedBindsFor qualName = case Map.lookup qualName ownInstantiations of
       Just typeMap ->
         let
-          processBinding = case lookupBody qualName of
+          processBinding = case lookupOwn qualName of
             Just (Binding ann (Ident name) expr) ->
               Array.mapMaybe
                 ( \(Tuple specKey info) ->
@@ -986,19 +1020,16 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                ForAll _ b -> stripForAlls b
                x -> x
              instType = stripQuantifiers (substituteExprType subst (stripForAlls genericType))
-             { dictArgs, normalArgs } = partitionArgs genericType args'
-             qualName = unwrap mod <> "." <> name
-             filteredArgs = Array.filter (\d -> not (isStatic d)) dictArgs <> normalArgs
-             
           in
              if hasTypeVariables instType then
                transformedExpr
              else
-                -- Missing names cannot select a specialization. Probe the index
-                -- before substitution, type closure and argument partitioning.
-                let specKey = specializationKey instType dictArgs normalArgs
+                let
+                  { dictArgs, normalArgs } = partitionArgs genericType args'
+                  specKey = specializationKey instType dictArgs normalArgs
                 in if hasSpecialization specKey then
                     let
+                       filteredArgs = Array.filter (\d -> not (isStatic d)) dictArgs <> normalArgs
                        specializedName = Ident (name <> "__" <> hashString specKey)
                        stripForAlls2 = case _ of
                          ForAll _ b -> stripForAlls2 b
@@ -1007,10 +1038,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                        -- belongs to the definition and may use different names.
                        substFn t = stripStaticConstraints dictArgs (substituteExprType subst (stripForAlls2 t))
                        newAnn = varAnn { type = map substFn varAnn.type }
-                       definerMod = case String.split (Pattern ".") qualName of
-                         parts -> String.joinWith "." (fromMaybe [] (Array.init parts))
-                       resolvedMod = Just (ModuleName definerMod)
-                       specializedVar = ExprVar (Ann newAnn) (Qualified resolvedMod specializedName)
+                       specializedVar = ExprVar (Ann newAnn) (Qualified (Just mod) specializedName)
                     in
                        rebuildSpecializedCall (Ann ann) specializedVar filteredArgs
                 else transformedExpr
@@ -1580,29 +1608,26 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
   collectEntry :: InstantiationMap -> PreparedInstantiations -> Binding Ann -> String -> String -> Instantiation -> TransitiveResult
   collectEntry specializationMap prepared (Binding _ _ expr) qualName specKey info =
     let
-      definerMod = case String.split (Pattern ".") qualName of
-        parts -> String.joinWith "." (fromMaybe [] (Array.init parts))
-
-      stripForAlls = case _ of
-        ForAll _ b -> stripForAlls b
-        x -> x
-      bodySubst = bodySubstitution info expr
-      astSubstFn t = substituteExprType bodySubst (stripForAlls t)
       cacheKey = Tuple qualName specKey
       previous = case Map.lookup cacheKey prepared of
         Just old | sameInstantiationInputs old.info info -> Just old
         _ -> Nothing
-      reused = case previous of
-        Just cached | samePreparedDependencies specializationMap cached.dependencies -> Just cached
-        _ -> Nothing
-      entry = case reused of
-        Just cached -> cached
+    in
+      case previous of
+        Just cached | samePreparedDependencies specializationMap cached.dependencies ->
+          Just { key: cacheKey, entry: cached, reused: true }
         _ ->
           let
+            definerMod = definerModuleOf qualName
             Tuple substitutedExpr bodyReads = case previous of
               Just cached -> Tuple cached.expr cached.bodyReads
               Nothing ->
                 let
+                  stripForAlls = case _ of
+                    ForAll _ b -> stripForAlls b
+                    x -> x
+                  bodySubst = bodySubstitution info expr
+                  astSubstFn t = substituteExprType bodySubst (stripForAlls t)
                   exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs expr
                   resolvedExpr = resolveGlobals definerMod Set.empty exprWithDicts
                 in trackBodyReads globalAstMap \lookupBody ->
@@ -1612,21 +1637,15 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
                 Tuple sizes _ -> mapWithIndex (\name _ -> specializationCount specializationMap name) sizes
               Nothing -> Map.fromFoldable (map (\name -> Tuple name (specializationCount specializationMap name)) (Set.toUnfoldable (collectDependencies substitutedExpr) :: Array String))
             Tuple specializedExpr lookups = specializeTracked definerMod specializationMap substitutedExpr
+            entry =
+              { info
+              , expr: substitutedExpr
+              , dependencies: Tuple dependencies lookups
+              , contribution: collectExpr globalAstMap definerMod Map.empty specializedExpr
+              , bodyReads
+              }
           in
-            { info
-            , expr: substitutedExpr
-            , dependencies: Tuple dependencies lookups
-            , contribution: collectExpr globalAstMap definerMod Map.empty specializedExpr
-            , bodyReads
-            }
-    in
-      Just
-        { key: cacheKey
-        , entry
-        , reused: case reused of
-            Just _ -> true
-            Nothing -> false
-        }
+            Just { key: cacheKey, entry, reused: false }
 
   -- Do not re-merge a contribution a previous round already merged: while its
   -- dependency key sizes hold, the cached contribution is identical, and caller

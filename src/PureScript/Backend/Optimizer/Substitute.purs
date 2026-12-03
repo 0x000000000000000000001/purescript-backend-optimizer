@@ -10,7 +10,7 @@ import Data.Array as Array
 import Data.Foldable (foldl)
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..))
+import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Newtype (unwrap)
 import Data.Tuple (Tuple(..))
 import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
@@ -91,35 +91,81 @@ unify (ADT name1 _ a1) (ADT name2 _ a2) acc | name1 == name2 =
 unify _ _ acc = acc
 
 substituteExprType :: Map String ExprType -> ExprType -> ExprType
-substituteExprType subst t = case t of
-  TypeVar a -> case Map.lookup a subst of
-    Just concrete -> concrete
-    Nothing -> t
-  Func args ret -> Func (map (substituteExprType subst) args) (substituteExprType subst ret)
-  Array inner -> Array (substituteExprType subst inner)
-  Record row -> Record (substituteExprType subst row)
-  Row props tail -> Row (map (\(Tuple k v) -> Tuple k (substituteExprType subst v)) props) (map (substituteExprType subst) tail)
-  TypeApp c args ->
-    let
-      c' = substituteExprType subst c
-      args' = map (substituteExprType subst) args
-    in
-      case c' of
-        ADT "Prim.Array" _ [] -> case args' of
-          [ elem ] -> Array elem
-          _ -> ADT "Prim.Array" [ "Prim", "Array" ] args'
-        ADT name path cArgs -> ADT name path (cArgs <> args')
-        _ -> TypeApp c' args'
-  ADT name path args -> ADT name path (map (substituteExprType subst) args)
-  ForAll vars body ->
-    let
-      subst' = subst
-      newVars = Array.filter (\v -> not (Map.member v subst')) vars
-      body' = substituteExprType subst' body
-    in
-      if Array.length newVars == 0 then body' else ForAll newVars body'
-  ConstrainedType constraints body -> ConstrainedType (map (\(Tuple c a) -> Tuple c (map (substituteExprType subst) a)) constraints) (substituteExprType subst body)
-  _ -> t
+substituteExprType subst t = fromMaybe t (substituteExprTypeMaybe subst t)
+
+substituteExprTypeMaybe :: Map String ExprType -> ExprType -> Maybe ExprType
+substituteExprTypeMaybe subst = go
+  where
+  empty = Map.isEmpty subst
+
+  go t = case t of
+    TypeVar a -> if empty then Nothing else Map.lookup a subst
+    Func args ret -> case mapChanged go args, go ret of
+      Nothing, Nothing -> Nothing
+      args', ret' -> Just (Func (fromMaybe args args') (fromMaybe ret ret'))
+    Array inner -> map Array (go inner)
+    Record row -> map Record (go row)
+    Row props tail ->
+      let
+        props' = mapChanged (\(Tuple k v) -> map (Tuple k) (go v)) props
+        tail' = case tail of
+          Nothing -> Nothing
+          Just ty -> map Just (go ty)
+      in
+        case props', tail' of
+          Nothing, Nothing -> Nothing
+          _, _ -> Just (Row (fromMaybe props props') (fromMaybe tail tail'))
+    TypeApp c args ->
+      let
+        c' = go c
+        args' = mapChanged go args
+        cVal = fromMaybe c c'
+        argsVal = fromMaybe args args'
+      in
+        case cVal of
+          ADT "Prim.Array" _ [] -> case argsVal of
+            [ elem ] -> Just (Array elem)
+            _ -> Just (ADT "Prim.Array" [ "Prim", "Array" ] argsVal)
+          ADT name path cArgs -> Just (ADT name path (cArgs <> argsVal))
+          _ -> case c', args' of
+            Nothing, Nothing -> Nothing
+            _, _ -> Just (TypeApp cVal argsVal)
+    ADT name path args -> map (ADT name path) (mapChanged go args)
+    ForAll vars body ->
+      let
+        newVars = if empty then vars else Array.filter (\v -> not (Map.member v subst)) vars
+        varsChanged = Array.length newVars /= Array.length vars
+        body' = go body
+      in
+        if Array.length newVars == 0 then Just (fromMaybe body body')
+        else if not varsChanged then map (ForAll vars) body'
+        else Just (ForAll newVars (fromMaybe body body'))
+    ConstrainedType constraints body ->
+      let
+        constraints' = mapChanged (\(Tuple c a) -> map (Tuple c) (mapChanged go a)) constraints
+        body' = go body
+      in
+        case constraints', body' of
+          Nothing, Nothing -> Nothing
+          _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
+    _ -> Nothing
+
+  mapChanged :: forall a. (a -> Maybe a) -> Array a -> Maybe (Array a)
+  mapChanged f xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case f x of
+            Nothing -> scan (i + 1)
+            Just x' -> Just (build (Array.snoc (Array.slice 0 i xs) x') (i + 1))
+    build acc i
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> build (Array.snoc acc (fromMaybe x (f x))) (i + 1)
 
 setTcoExprType :: ExprType -> TcoExpr -> TcoExpr
 setTcoExprType ty (TcoExpr analysis syn) =
