@@ -43,6 +43,7 @@ module PureScript.Backend.Optimizer.Semantics
   , makeLet
   , build
   , OptimizationProfile(..)
+  , isDevOpaqueImpl
   , evalExternFromImpl
   , evalExternFromImplWithProfile
   , evalExternRefFromImpl
@@ -69,7 +70,7 @@ import Data.Lazy (Lazy, defer, force)
 import Data.List as List
 import Data.Map (Map)
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe)
+import Data.Maybe (Maybe(..), fromMaybe, isNothing)
 import Data.Monoid (power)
 import Data.Newtype (class Newtype, unwrap)
 import Data.Set as Set
@@ -1908,6 +1909,23 @@ evalExternRefFromImpl env qual (Tuple _ impl) = case impl of
       props
   _ ->
     NeutVar qual
+
+-- | True when an external binding can never reduce across module boundaries
+-- | under the Dev profile (not a constructor, dictionary, identity, class
+-- | accessor, or simple ref/literal alias). Callers can skip reading its
+-- | implementation body entirely, avoiding unnecessary cross-module reads.
+isDevOpaqueImpl :: ExternImpl -> Boolean
+isDevOpaqueImpl = case _ of
+  ExternExpr _ expr ->
+    not (isIdentityImplementation expr)
+      && isNothing (classAccessorField expr)
+      && not (isRefOrLitNeutral expr)
+  ExternDict _ _ -> false
+  ExternCtor _ _ _ _ _ -> false
+  where
+  isRefOrLitNeutral (NeutralExpr (Typed _ inner)) = isRefOrLitNeutral inner
+  isRefOrLitNeutral (NeutralExpr (Syn.TypeApp inner _)) = isRefOrLitNeutral inner
+  isRefOrLitNeutral (NeutralExpr syntax) = isRefExpr syntax
 
 -- | Vérifie si une expression syntaxique est une simple référence (identifiant).
 isRefExpr :: forall a. BackendSyntax a -> Boolean

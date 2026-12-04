@@ -40,7 +40,7 @@ module PureScript.Backend.Optimizer.Builder
 import Prelude
 
 import Data.Array as Array
-import Data.Foldable (foldl)
+import Data.Foldable (all, foldl)
 import Data.FoldableWithIndex (foldrWithIndex)
 import Data.Function.Uncurried (mkFn2)
 import Data.List (List(..))
@@ -424,16 +424,24 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
   modules = Array.fromFoldable coreFnModules
   moduleCount = Array.length modules
 
+  restoredByIndex :: Map Int BackendModule
+  restoredByIndex =
+    if Map.isEmpty restoredHeaders then Map.empty
+    else Map.fromFoldable $ Array.mapMaybe
+      (\(Tuple i (Module m)) -> do
+        backend <- Map.lookup (unwrap m.name) restoredHeaders
+        if backend.name == m.name then Just (Tuple i backend) else Nothing)
+      (Array.mapWithIndex Tuple modules)
+
   restoredAt :: Int -> Maybe BackendModule
-  restoredAt i = do
-    Module m <- Array.index modules i
-    backend <- Map.lookup (unwrap m.name) restoredHeaders
-    if backend.name == m.name then Just backend else Nothing
+  restoredAt i =
+    if Map.isEmpty restoredByIndex then Nothing
+    else Map.lookup i restoredByIndex
 
   needsJob :: Int -> Boolean
-  needsJob i = case restoredAt i of
-    Nothing -> true
-    Just _ -> false
+  needsJob i =
+    if Map.isEmpty restoredByIndex then true
+    else not (Map.member i restoredByIndex)
 
   indexByName :: Map String Int
   indexByName = Map.fromFoldable $ Array.mapWithIndex
@@ -487,13 +495,19 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
   -- sorted list. Correctness no longer depends on these edges — every attempt
   -- reads a rank-filtered view and defers when a predecessor is missing — but
   -- the hints avoid useless retries and wasted conversions.
-  pairWaits :: Map Int (Array Int)
-  pairWaits = foldl stepPair
-    (Map.fromFoldable (map (\i -> Tuple i []) (Array.range 0 (moduleCount - 1))))
-    (Array.range 0 (moduleCount - 1))
+  pairWaits :: Map Int (Set Int)
+  pairWaits = foldl stepPair Map.empty activeIndices
     where
+    activeIndices =
+      if Map.isEmpty restoredHeaders then Array.range 0 (moduleCount - 1)
+      else Array.filter needsJob (Array.range 0 (moduleCount - 1))
     stepPair acc i = foldl
-      ( \a m -> Map.insertWith (<>) (if m > i then m else i) [ if m > i then i else m ] a)
+      (\a m ->
+        let
+          k = if m > i then m else i
+          v = if m > i then i else m
+        in Map.alter (\prev -> Just (Set.insert v (fromMaybe Set.empty prev))) k a
+      )
       acc
       (refIndices i)
 
@@ -504,23 +518,28 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
     else
       map dependencies $ Array.filter needsJob $ Array.mapWithIndex (\i _ -> i) modules
     where
-    dependencies i = Tuple i (Array.nub (importIndices i <> fromMaybe [] (Map.lookup i pairWaits)))
+    dependencies i =
+      let
+        waits = fromMaybe Set.empty (Map.lookup i pairWaits)
+        merged = foldl (flip Set.insert) waits (importIndices i)
+      in Tuple i (Set.toUnfoldable merged)
 
   -- Restored headers advance only at the canonical front, so they never need
   -- scheduling dependencies of their own. Retain every dependency of uncertain
   -- jobs, including edges to restored owners: their ordinary step still wakes
   -- the same readers when those owners become finalized.
   children :: Map Int (Array Int)
-  children = foldl
-    (\acc (Tuple i ds) -> foldl (\a d -> Map.insertWith (<>) d [ i ] a) acc ds)
-    (if Map.isEmpty restoredHeaders then
-      Map.fromFoldable $ Array.mapWithIndex (\i _ -> Tuple i []) modules
-    else Map.empty)
+  children = map Array.fromFoldable $ foldl
+    (\acc (Tuple i ds) -> foldl (\a d -> Map.alter (\prev -> Just (Cons i (fromMaybe Nil prev))) d a) acc ds)
+    Map.empty
     (Map.toUnfoldable deps :: Array _)
 
   initialState observations =
     { observations
     , pending: Map.fromFoldable (Array.mapWithIndex (\i m -> Tuple i m) modules)
+    , uncertainPending:
+        if Map.isEmpty restoredByIndex then Set.fromFoldable (Array.range 0 (moduleCount - 1))
+        else Set.fromFoldable (Array.filter needsJob (Array.range 0 (moduleCount - 1)))
     , depsLeft: depsLeft0
     , ready: Set.fromFoldable $ Array.mapMaybe
         (\(Tuple i n) -> if n == 0 then Just i else Nothing)
@@ -602,13 +621,13 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
   -- | in flight, the lowest remaining rank guarantees forward progress.
   pickModule st
     | Set.size st.inFlight >= runner.jobs = Nothing
-    | otherwise = case firstFree st.ready of
+    | otherwise = case Set.findMin st.ready of
         Just i -> Just (Tuple i false)
         Nothing ->
           let
-            pendingIndices = Set.toUnfoldable (Map.keys st.pending) :: Array Int
+            pendingIndices = Set.toUnfoldable st.uncertainPending :: Array Int
             readyToTry = Array.filter
-              (\i -> needsJob i && not (Map.member i st.waiting) && not (Set.member i st.inFlight))
+              (\i -> not (Map.member i st.waiting) && not (Set.member i st.inFlight))
               pendingIndices
           in
             case Array.find referencesReady readyToTry of
@@ -619,13 +638,12 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
                 -- que de reforker un module déjà en attente de prédécesseur.
                 -- Le repli ultime ne sert qu'au blocage complet.
                 if Set.isEmpty st.inFlight then
-                  (\i -> Tuple i true) <$> firstFree (Map.keys st.pending)
+                  (\i -> Tuple i true) <$> Set.findMin st.uncertainPending
                 else Nothing
     where
-    referencesReady i = Array.all (\d -> Map.member d st.finalized)
-      (fromMaybe [] (Map.lookup i pairWaits))
-    firstFree indices =
-      Array.find (\i -> needsJob i && not (Set.member i st.inFlight)) (Set.toUnfoldable indices :: Array Int)
+    referencesReady i = case Map.lookup i pairWaits of
+      Nothing -> true
+      Just waits -> all (\d -> Map.member d st.finalized) waits
 
   go st = case Map.lookup st.nextCodegen st.pending, restoredAt st.nextCodegen of
     Just coreFnModule, Just backendMod -> do
@@ -651,7 +669,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
             , fallbackDispatched = st.stats.fallbackDispatched + if isFallback then 1 else 0
             , maxReady = max (Set.size st.ready) st.stats.maxReady
             }
-        go (st { inFlight = Set.insert i st.inFlight, stats = stats' })
+        go (st { ready = Set.delete i st.ready, inFlight = Set.insert i st.inFlight, stats = stats' })
     Nothing ->
       if Set.isEmpty st.inFlight then
         case runner.onStats of
@@ -825,11 +843,12 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
         childIndices = fromMaybe [] (Map.lookup result.index children)
         depsLeft'' = foldl (\acc c -> Map.update (\n -> Just (n - 1)) c acc) depsLeft' childIndices
         newlyReady = Array.filter
-          (\c -> Map.lookup c depsLeft'' == Just 0 && not (Map.member c woken.waiting))
+          (\c -> Map.lookup c depsLeft'' == Just 0 && not (Map.member c woken.waiting) && not (Set.member c st.inFlight))
           childIndices
       flushCodegen
         { observations: st.observations
         , pending: Map.delete result.index st.pending
+        , uncertainPending: Set.delete result.index st.uncertainPending
         , depsLeft: depsLeft''
         , ready: foldl (flip Set.insert)
             (Set.union (Set.delete result.index st.ready) woken.ready)

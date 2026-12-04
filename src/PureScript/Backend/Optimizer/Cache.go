@@ -25,6 +25,34 @@ func NowMillis() float64 {
 // Unlike the JavaScript LRU, this first native implementation has no byte budget.
 var purmetaMu sync.RWMutex
 var purmetaModules = make(map[string]gopurs_runtime.Value)
+var purmetaBudgetBytes float64 = 64 * 1024 * 1024
+var purmetaStatsEnabled bool
+
+func SetPurmetaCacheBudgetBytes(bytes float64) float64 {
+	purmetaMu.Lock()
+	prev := purmetaBudgetBytes
+	purmetaBudgetBytes = bytes
+	purmetaMu.Unlock()
+	return prev
+}
+
+func SetPurmetaStatsEnabled(enabled bool) {
+	purmetaMu.Lock()
+	purmetaStatsEnabled = enabled
+	purmetaMu.Unlock()
+}
+
+func ReadPurmetaStatsJson() string {
+	purmetaMu.RLock()
+	enabled := purmetaStatsEnabled
+	count := len(purmetaModules)
+	budget := purmetaBudgetBytes
+	purmetaMu.RUnlock()
+	if !enabled {
+		return "null"
+	}
+	return fmt.Sprintf(`{"schema":1,"host":"go","modules":%d,"budgetBytes":%.0f}`, count, budget)
+}
 
 func BeginPurmetaBuild(_ gopurs_runtime.Value) gopurs_runtime.Value {
 	purmetaMu.Lock()

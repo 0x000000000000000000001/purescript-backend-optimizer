@@ -71,7 +71,7 @@ import Data.Function (on)
 import Data.FunctorWithIndex (mapWithIndex)
 import Data.Map (Map, SemigroupMap(..))
 import Data.Map as Map
-import Data.Maybe (Maybe(..), fromMaybe, maybe)
+import Data.Maybe (Maybe(..), fromMaybe, isNothing, maybe)
 import Data.Monoid as Monoid
 import Data.Monoid.Additive (Additive(..))
 import Data.Newtype (class Newtype, over, unwrap)
@@ -90,7 +90,7 @@ import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Bindi
 import PureScript.Backend.Optimizer.Directives (DirectiveHeaderResult, parseDirectiveHeader)
 import PureScript.Backend.Optimizer.CoreFn.Usage (invalidateSourceUsageModule)
 import PureScript.Backend.Optimizer.NativeMaps (insertQualifiedIdentImpl, insertStringImpl, lookupQualifiedIdentImpl, lookupStringImpl, qualifiedIdentCompare, stringCompare)
-import PureScript.Backend.Optimizer.Semantics (BackendExpr(..), BackendSemantics, Ctx(..), DataTypeMeta, Env(..), EvalRef(..), ExternImpl(..), ExternSpine(..), InlineAccessor(..), InlineDirective(..), InlineDirectiveMap, NeutralExpr(..), OptimizationProfile(..), build, evalExternFromImplWithProfile, evalExternRefFromImpl, freeze, optimize, unwrapSemTyped)
+import PureScript.Backend.Optimizer.Semantics (BackendExpr(..), BackendSemantics, Ctx(..), DataTypeMeta, Env(..), EvalRef(..), ExternImpl(..), ExternSpine(..), InlineAccessor(..), InlineDirective(..), InlineDirectiveMap, NeutralExpr(..), OptimizationProfile(..), build, evalExternFromImplWithProfile, evalExternRefFromImpl, freeze, isDevOpaqueImpl, optimize, unwrapSemTyped)
 import PureScript.Backend.Optimizer.Semantics.Foreign (ForeignEval)
 import PureScript.Backend.Optimizer.Semantics as Semantics
 import PureScript.Backend.Optimizer.Substitute (substituteExprType)
@@ -369,7 +369,13 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
                 (EvalExtern (Qualified (Just env.currentModule) ident))
                 env.directives
             Nothing ->
-              env.directives
+              case env.optimizationProfile of
+                Dev
+                  | isDevOpaqueImpl (snd impl)
+                  , isNothing (Map.lookup (EvalExtern qualifiedIdent) env.directives) ->
+                      Map.insert (EvalExtern qualifiedIdent) (Map.singleton (InlineProp devOpaqueProp) InlineNever) env.directives
+                _ ->
+                  env.directives
       }
   , value: Tuple ident (Tuple (unwrap (fst impl)).deps expr')
   }
@@ -698,6 +704,17 @@ unwrapExternSpine = case _ of
   ExternPrimOp op -> ExternPrimOp op
 
 
+devOpaqueProp :: String
+devOpaqueProp = "$gopurs$devOpaque"
+
+isCrossModuleDevOpaque :: ConvertEnv -> Env -> Qualified Ident -> Boolean
+isCrossModuleDevOpaque conv (Env e) qual@(Qualified mbMn _) = case conv.optimizationProfile of
+  Dev | mbMn /= Just conv.currentModule ->
+    case e.lookupDirective (EvalExtern qual) e.directives of
+      Just dirs -> Map.lookup (InlineProp devOpaqueProp) dirs == Just InlineNever
+      Nothing -> false
+  _ -> false
+
 makeExternEvalSpine :: Array (Qualified Ident) -> ConvertEnv -> Env -> Qualified Ident -> Array ExternSpine -> Maybe BackendSemantics
 makeExternEvalSpine group conv env qual spine = do
   if Array.elem qual group then
@@ -709,9 +726,11 @@ makeExternEvalSpine group conv env qual spine = do
         fn <- lookupQualifiedIdentImpl qualifiedIdentCompare qual conv.foreignSemantics
         fn env qual (Array.filter isRuntimeSpine spine')
       res = case result of
-        Nothing -> do
-          impl <- lookupImplementation conv qual
-          evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl spine'
+        Nothing ->
+          if isCrossModuleDevOpaque conv env qual then Nothing
+          else do
+            impl <- lookupImplementation conv qual
+            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl spine'
         _ ->
           result
     res
@@ -743,7 +762,7 @@ lookupPurmetaImplementation moduleName ident =
 
 makeExternEvalRef :: Array (Qualified Ident) -> ConvertEnv -> Env -> Qualified Ident -> Maybe BackendSemantics
 makeExternEvalRef group conv env qual =
-  if Array.elem qual group then
+  if Array.elem qual group || isCrossModuleDevOpaque conv env qual then
     Nothing
   else
     evalExternRefFromImpl env qual <$> lookupImplementation conv qual
@@ -767,21 +786,23 @@ getCtx env = Ctx
   , effect: false
   }
   where
-  lookupExtern qual acc = do
-    Tuple s impl <- lookupImplementation env qual
-    case impl of
-      ExternExpr _ _ ->
-        case acc of
-          Nothing -> Just s
-          _ -> Nothing
-      ExternDict _ a ->
-        case acc of
-          Just prop ->
-            fst <$> findProp prop a
-          Nothing ->
-            Just s
-      ExternCtor _ _ _ _ _ ->
-        Nothing
+  lookupExtern qual@(Qualified mbMn _) acc = case env.optimizationProfile of
+    Dev | mbMn /= Just env.currentModule -> Nothing
+    _ -> do
+      Tuple s impl <- lookupImplementation env qual
+      case impl of
+        ExternExpr _ _ ->
+          case acc of
+            Nothing -> Just s
+            _ -> Nothing
+        ExternDict _ a ->
+          case acc of
+            Just prop ->
+              fst <$> findProp prop a
+            Nothing ->
+              Just s
+        ExternCtor _ _ _ _ _ ->
+          Nothing
 
 levelUp :: forall a. ConvertM a -> ConvertM a
 levelUp f env = f (env { currentLevel = env.currentLevel + 1 })
