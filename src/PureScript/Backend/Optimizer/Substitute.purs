@@ -2,7 +2,7 @@
 -- | S'occupe du remplacement (substitution) des variables dans l'AST lors des phases d'inlining et de monomorphisation.
 -- | Inclut des algorithmes pour l'alpha-renommage (renommer des variables locales de manière unique) garantissant qu'aucune variable capturée ne rentre en conflit avec une variable globale (shadowing).
 
-module PureScript.Backend.Optimizer.Substitute (unify, substituteExprType, setTcoExprType, setBackendSyntaxType, substituteAst, mapTcoExprTypes) where
+module PureScript.Backend.Optimizer.Substitute (unify, substituteExprType, substituteExprTypeScoped, setTcoExprType, setBackendSyntaxType, substituteAst, mapTcoExprTypes) where
 
 import Prelude
 
@@ -17,6 +17,7 @@ import PureScript.Backend.Optimizer.Codegen.Tco (TcoExpr(..))
 import PureScript.Backend.Optimizer.CoreFn (ExprType(..), Ident(..), Literal(..), Prop(..), Qualified(..))
 import PureScript.Backend.Optimizer.Syntax (BackendEffect(..), BackendOperator(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, UncurriedEffectApp, UncurriedEffectAbs, Accessor, Update, CtorSaturated, CtorDef, LetRec, Let, EffectBind, EffectPure, EffectDefer, Branch, PrimOp, PrimEffect, PrimUndefined, Fail, Typed), Pair(..))
 import PureScript.Backend.Optimizer.Syntax as Syn
+import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
 
 unify :: ExprType -> ExprType -> Map String ExprType -> Map String ExprType
 unify (ForAll _ t1) t2 subst = unify t1 t2 subst
@@ -32,11 +33,28 @@ unify (Func args1 ret1) (Func args2 ret2) subst =
     acc' = foldl (\acc'' (Tuple t1 t2) -> unify t1 t2 acc'') subst (Array.zip args1' args2')
   in
     unify ret1 ret2 acc'
-unify (TypeVar a) concrete acc = Map.insert a concrete acc
+unify (TypeVar a) concrete acc =
+  case Map.lookup a acc of
+    Just existing | existing /= Any -> acc
+    _ -> Map.insert a concrete acc
 unify (Array t1) (Array t2) acc = unify t1 t2 acc
 unify (Record row1) (Record row2) acc = unify row1 row2 acc
-unify (Row props1 _) (Row props2 _) acc =
-  foldl (\acc' (Tuple (Tuple _ t1) (Tuple _ t2)) -> unify t1 t2 acc') acc (Array.zip props1 props2)
+unify (Row props1 mbTail1) (Row props2 mbTail2) acc =
+  let
+    p2Map = Map.fromFoldable props2
+    acc1 = foldl (\acc' (Tuple lbl t1) -> case Map.lookup lbl p2Map of
+      Just t2 -> unify t1 t2 acc'
+      Nothing -> acc'
+    ) acc props1
+  in
+    case mbTail1 of
+      Just tail1 ->
+        let
+          p1Map = Map.fromFoldable props1
+          remaining = Array.filter (\(Tuple lbl _) -> not (Map.member lbl p1Map)) props2
+        in
+          unify tail1 (Row remaining mbTail2) acc1
+      Nothing -> acc1
 unify (TypeApp c1 a1) (TypeApp c2 a2) acc =
   let
     len1 = Array.length a1
@@ -91,10 +109,13 @@ unify (ADT name1 _ a1) (ADT name2 _ a2) acc | name1 == name2 =
 unify _ _ acc = acc
 
 substituteExprType :: Map String ExprType -> ExprType -> ExprType
-substituteExprType subst t = fromMaybe t (substituteExprTypeMaybe subst t)
+substituteExprType subst t = fromMaybe t (substituteExprTypeMaybe false subst t)
 
-substituteExprTypeMaybe :: Map String ExprType -> ExprType -> Maybe ExprType
-substituteExprTypeMaybe subst = go
+substituteExprTypeScoped :: Map String ExprType -> ExprType -> ExprType
+substituteExprTypeScoped subst t = fromMaybe t (substituteExprTypeMaybe true subst t)
+
+substituteExprTypeMaybe :: Boolean -> Map String ExprType -> ExprType -> Maybe ExprType
+substituteExprTypeMaybe scopedForAll subst = go
   where
   empty = Map.isEmpty subst
 
@@ -132,14 +153,28 @@ substituteExprTypeMaybe subst = go
             _, _ -> Just (TypeApp cVal argsVal)
     ADT name path args -> map (ADT name path) (mapChanged go args)
     ForAll vars body ->
-      let
-        newVars = if empty then vars else Array.filter (\v -> not (Map.member v subst)) vars
-        varsChanged = Array.length newVars /= Array.length vars
-        body' = go body
-      in
-        if Array.length newVars == 0 then Just (fromMaybe body body')
-        else if not varsChanged then map (ForAll vars) body'
-        else Just (ForAll newVars (fromMaybe body body'))
+      if scopedForAll then
+        let
+          scoped = foldl (flip Map.delete) subst vars
+        in
+          if Map.isEmpty scoped then Nothing
+          else
+            let
+              res = TypeSubstitution.underForAll subst vars body
+            in
+              if res.vars == vars then
+                map (ForAll vars) (substituteExprTypeMaybe true res.substitution body)
+              else
+                Just (ForAll res.vars (substituteExprTypeScoped res.substitution res.body))
+      else
+        let
+          newVars = if empty then vars else Array.filter (\v -> not (Map.member v subst)) vars
+          varsChanged = Array.length newVars /= Array.length vars
+          body' = go body
+        in
+          if Array.length newVars == 0 then Just (fromMaybe body body')
+          else if not varsChanged then map (ForAll vars) body'
+          else Just (ForAll newVars (fromMaybe body body'))
     ConstrainedType constraints body ->
       let
         constraints' = mapChanged (\(Tuple c a) -> map (Tuple c) (mapChanged go a)) constraints

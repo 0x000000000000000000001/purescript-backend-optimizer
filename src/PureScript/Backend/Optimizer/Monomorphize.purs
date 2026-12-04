@@ -59,7 +59,7 @@ import PureScript.Backend.Optimizer.CoreFn.BindingGroups (sortBindingGroups)
 import PureScript.Backend.Optimizer.CoreFn.Usage (invalidateSourceUsageModule)
 import PureScript.Backend.Optimizer.FfiSupport (hashString)
 import PureScript.Backend.Optimizer.NativeMaps (insertWithStringImpl, stringCompare, unionStringImpl, unionWithStringImpl)
-import PureScript.Backend.Optimizer.Substitute (substituteExprType, unify)
+import PureScript.Backend.Optimizer.Substitute (substituteExprType, substituteExprTypeScoped, unify)
 
 type Instantiation =
   { instType :: ExprType
@@ -558,16 +558,35 @@ collectTypesFromAlt (CaseAlternative _ (Guarded guards)) acc = foldl (\a (Guard 
 mapAnn :: (ExprType -> ExprType) -> Ann -> Ann
 mapAnn f (Ann ann) = Ann (ann { type = map f ann.type })
 
-rewriteExpr :: Map String (Binding Ann) -> Map Ident (Expr Ann) -> Map String (Expr Ann) -> (ExprType -> ExprType) -> Expr Ann -> Expr Ann
+rewriteExpr :: Map String (Binding Ann) -> Map Ident (Expr Ann) -> Map String (Expr Ann) -> Map String ExprType -> Expr Ann -> Expr Ann
 rewriteExpr globalAstMap = rewriteExprUsing (\name -> Map.lookup name globalAstMap)
 
 type BodyLookup = String -> Maybe (Binding Ann)
 
-rewriteExprUsing :: BodyLookup -> Map Ident (Expr Ann) -> Map String (Expr Ann) -> (ExprType -> ExprType) -> Expr Ann -> Expr Ann
+leadingForAllVars :: ExprType -> Array String
+leadingForAllVars = case _ of
+  ForAll vars body -> vars <> leadingForAllVars body
+  _ -> []
+
+stripRootQuantifiers :: Expr Ann -> Expr Ann
+stripRootQuantifiers = case _ of
+  ExprVar ann q -> ExprVar (mapAnn stripQuantifiers ann) q
+  ExprLit ann lit -> ExprLit (mapAnn stripQuantifiers ann) lit
+  ExprApp ann e1 e2 -> ExprApp (mapAnn stripQuantifiers ann) e1 e2
+  ExprAbs ann id e -> ExprAbs (mapAnn stripQuantifiers ann) id e
+  ExprLet ann binds e -> ExprLet (mapAnn stripQuantifiers ann) binds e
+  ExprTypeApp ann e t -> ExprTypeApp (mapAnn stripQuantifiers ann) e t
+  ExprCase ann exprs alts -> ExprCase (mapAnn stripQuantifiers ann) exprs alts
+  ExprConstructor ann t c ids -> ExprConstructor (mapAnn stripQuantifiers ann) t c ids
+  ExprAccessor ann e prop -> ExprAccessor (mapAnn stripQuantifiers ann) e prop
+  ExprUpdate ann e props -> ExprUpdate (mapAnn stripQuantifiers ann) e props
+
+rewriteExprUsing :: BodyLookup -> Map Ident (Expr Ann) -> Map String (Expr Ann) -> Map String ExprType -> Expr Ann -> Expr Ann
 rewriteExprUsing lookupBody = goLocals
   where
-  goLocals locals globalSubst f = go
+  goLocals locals globalSubst subst = go
     where
+    f = substituteExprTypeScoped subst
     go expr = case expr of
       ExprVar ann q@(Qualified mbMod (Ident name)) ->
         let
@@ -579,14 +598,15 @@ rewriteExprUsing lookupBody = goLocals
           Nothing -> 
             let 
               -- A global function's quantifiers belong to its own declaration.
-              -- Its TypeApp arguments carry instantiations from the caller.
+              -- Local polymorphic vars preserve their own ForAll via capture-avoiding
+              -- substituteExprType without stripping inner quantifiers.
               newAnn = case mbMod, ann of
                 Just _, Ann { type: Just (ForAll _ _) } -> ann
                 _, _ -> mapAnn f ann
             in ExprVar newAnn q
       ExprLit ann lit -> ExprLit (mapAnn f ann) (map go lit)
       ExprApp ann e1 e2 -> ExprApp (mapAnn f ann) (go e1) (go e2)
-      ExprAbs ann id e -> ExprAbs (mapAnn f ann) id (goLocals (Map.delete id locals) globalSubst f e)
+      ExprAbs ann id e -> ExprAbs (mapAnn f ann) id (goLocals (Map.delete id locals) globalSubst subst e)
       ExprLet ann binds e ->
         let
           binds' = map goBind binds
@@ -597,7 +617,7 @@ rewriteExprUsing lookupBody = goLocals
             )
             locals
             binds'
-          e' = goLocals newLocals globalSubst f e
+          e' = goLocals newLocals globalSubst subst e
 
           foldFn b acc = case b of
             NonRec (Binding _ ident val) ->
@@ -631,7 +651,7 @@ rewriteExprUsing lookupBody = goLocals
           case exprs', alts of
             [ e1 ], [ CaseAlternative [ BinderConstructor _ _ _ [ BinderVar _ ident ] ] (Unconditional e2) ] ->
               case resolveDict e1 of
-                Just lit -> goLocals (Map.insert ident (ExprLit (getExprAnn e1) lit) locals) globalSubst f e2
+                Just lit -> goLocals (Map.insert ident (ExprLit (getExprAnn e1) lit) locals) globalSubst subst e2
                 Nothing -> ExprCase (mapAnn f ann) exprs' (map goAlt alts)
             _, _ -> ExprCase (mapAnn f ann) exprs' (map goAlt alts)
       ExprConstructor ann t c ids -> ExprConstructor (mapAnn f ann) t c ids
@@ -674,8 +694,14 @@ rewriteExprUsing lookupBody = goLocals
     goBinding (Binding ann id e) =
       let
         ann' = mapAnn f ann
+        boundVars = case ann of
+          Ann { type: Just ty } -> leadingForAllVars ty
+          _ -> []
+        innerSubst =
+          if Array.null boundVars then subst
+          else foldl (flip Map.delete) subst boundVars
       in
-        Binding ann' id (go e)
+        Binding ann' id (goLocals locals globalSubst innerSubst e)
 
     goAlt (CaseAlternative binders cg) = CaseAlternative (map goBinder binders) (goCaseGuard cg)
 
@@ -876,7 +902,6 @@ monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
                               x -> x
                             substFn t = stripStaticConstraints info.dictArgs (substituteExprType info.subst (stripForAlls t))
                             bodySubst = bodySubstitution info expr
-                            astSubstFn t = substituteExprType bodySubst (stripForAlls t)
 
                             exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs expr
                             resolvedExpr = resolveGlobals definerMod Set.empty exprWithDicts
@@ -888,7 +913,7 @@ monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
 
                             -- Recursive calls need the same spine rewrite as other
                             -- calls, including removal of static dictionaries.
-                            specializedExpr = monomorphizeExprWith modNameStr lookup Map.empty (rewriteExprUsing lookupBody Map.empty Map.empty astSubstFn resolvedExpr)
+                            specializedExpr = monomorphizeExprWith modNameStr lookup Map.empty (rewriteExprUsing lookupBody Map.empty Map.empty bodySubst (stripRootQuantifiers resolvedExpr))
 
                             etaExpandedExpr = case specializedExpr of
                               ExprAbs _ _ _ -> specializedExpr
@@ -1056,9 +1081,19 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
         localDicts
         binds
 
+      needsLocalMono :: Binding Ann -> Boolean
+      needsLocalMono (Binding (Ann a) (Ident name) _) =
+        if String.take 8 name == "$pgfail_" then false
+        else case a.type of
+          Nothing -> true
+          Just Any -> true
+          Just (ForAll _ _) -> true
+          Just (ConstrainedType _ _) -> true
+          Just ty -> hasTypeVariables ty
+
       boundIds = foldl (\acc -> case _ of
-          NonRec (Binding _ id _) -> Set.insert id acc
-          Rec bs -> foldl (\a (Binding _ id _) -> Set.insert id a) acc bs
+          NonRec b@(Binding _ id _) -> if needsLocalMono b then Set.insert id acc else acc
+          Rec bs -> foldl (\a b@(Binding _ id _) -> if needsLocalMono b then Set.insert id a else a) acc bs
         ) Set.empty binds
         
       localInstMap = collectLocalExpr boundIds Set.empty Map.empty (ExprLet ann binds e)
@@ -1070,21 +1105,19 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
         let
           injectType ty expr =
             let
-              stripForAlls = case _ of
-                ForAll _ b -> stripForAlls b
-                x -> x
+              stripped = stripQuantifiers ty
             in
-              case stripForAlls ty, expr of
+              case stripped, expr of
                 Func paramTypes ret, ExprAbs (Ann a) argId bodyExpr ->
                   if Array.length paramTypes > 1 then
                     let nextTy = Func (Array.drop 1 paramTypes) ret
-                    in ExprAbs (Ann (a { type = Just ty })) argId (injectType nextTy bodyExpr)
+                    in ExprAbs (Ann (a { type = Just stripped })) argId (injectType nextTy bodyExpr)
                   else if Array.length paramTypes == 1 then
-                    ExprAbs (Ann (a { type = Just ty })) argId (injectType ret bodyExpr)
+                    ExprAbs (Ann (a { type = Just stripped })) argId (injectType ret bodyExpr)
                   else
-                    ExprAbs (Ann (a { type = Just ty })) argId bodyExpr
+                    ExprAbs (Ann (a { type = Just stripped })) argId bodyExpr
                 _, ExprAbs (Ann a) argId bodyExpr ->
-                  ExprAbs (Ann (a { type = Just ty })) argId bodyExpr
+                  ExprAbs (Ann (a { type = Just stripped })) argId bodyExpr
                 _, _ -> expr
 
           processBinds = foldl (\acc bind -> 
@@ -1097,10 +1130,10 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                        fixedExpr = injectType genericType bExpr
                        specs = Array.mapMaybe (\substType ->
                            let
-                             instType = stripQuantifiers (substituteExprType substType genericType)
+                             instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
                              specKey = mangleType (defaultToAny instType)
                              mangledId = Ident (unwrap id <> "__" <> hashString specKey)
-                             specExpr = rewriteExpr Map.empty Map.empty Map.empty (\t -> substituteExprType substType (stripQuantifiers t)) fixedExpr
+                             specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                              newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
                            in
                              Just { specKey, mangledId, newBind }
@@ -1122,10 +1155,10 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                            fixedExpr = injectType genericType bExpr
                            s = Array.mapMaybe (\substType ->
                                let
-                                 instType = stripQuantifiers (substituteExprType substType genericType)
+                                 instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
                                  specKey = mangleType (defaultToAny instType)
                                  mangledId = Ident (unwrap id <> "__" <> hashString specKey)
-                                 specExpr = rewriteExpr Map.empty Map.empty Map.empty (\t -> substituteExprType substType (stripQuantifiers t)) fixedExpr
+                                 specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                                  newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
                                in
                                  Just { specKey, mangledId, newBind }
@@ -1189,7 +1222,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                       substType = unifySpine genericType args substFromTypeArgs
                     in
                         let
-                          instType = stripQuantifiers (substituteExprType substType genericType)
+                          instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
                           specKey = mangleType (defaultToAny instType)
                         in
                           case Map.lookup specKey insts of
@@ -1623,15 +1656,11 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
               Just cached -> Tuple cached.expr cached.bodyReads
               Nothing ->
                 let
-                  stripForAlls = case _ of
-                    ForAll _ b -> stripForAlls b
-                    x -> x
                   bodySubst = bodySubstitution info expr
-                  astSubstFn t = substituteExprType bodySubst (stripForAlls t)
                   exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs expr
                   resolvedExpr = resolveGlobals definerMod Set.empty exprWithDicts
                 in trackBodyReads globalAstMap \lookupBody ->
-                    rewriteExprUsing lookupBody Map.empty Map.empty astSubstFn resolvedExpr
+                    rewriteExprUsing lookupBody Map.empty Map.empty bodySubst (stripRootQuantifiers resolvedExpr)
             dependencies = case previous of
               Just cached -> case cached.dependencies of
                 Tuple sizes _ -> mapWithIndex (\name _ -> specializationCount specializationMap name) sizes
