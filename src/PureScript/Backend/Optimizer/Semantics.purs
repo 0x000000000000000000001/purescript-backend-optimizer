@@ -1579,22 +1579,13 @@ evalExternFromImplWithProfile _ (Env e) qual (Tuple _ (ExternExpr _ _)) spine
   | Just { head: ExternTypeApp _ } <- Array.uncons spine
   , Just InlineNever <- e.lookupDirective (EvalExtern qual) e.directives >>= Map.lookup InlineRef =
       Just $ neutralSpine (NeutStop qual) spine
-evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
-  | Just { head: ExternTypeApp (ADT "Prim.Type" _ _), tail } <- Array.uncons spine
-  , countLeadingTypeApps spine > countForAllVars expr =
-      evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr)) tail
-evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternExpr group expr)) spine
-  | Just { head: ExternTypeApp ty, tail } <- Array.uncons spine
-  , Just instantiated <- e.instantiateNeutral ty expr =
-      evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group instantiated)) tail
 -- An identity (including newtype constructors like ReaderT/StateT/ExceptT/Identity)
--- only returns its caller's value. Reduce it even on multi-argument spines
--- (`ReaderT f r` -> `f r`, `StateT f s` -> `f s`) without evaluating the
--- annotated body, so no uninstantiated callee type enters the caller.
+-- only returns its caller's value. Reduce it before running type substitution
+-- on leading TypeApps so no wasted TypeSubstitution traversal runs.
 evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr _ expr)) spine
-  | Array.all isNotTypeApp spine
-  , isIdentityImplementation expr
-  , Just { head: ExternApp args, tail } <- Array.uncons spine
+  | isIdentityImplementation expr
+  , Just { head: ExternApp args, tail } <- Array.uncons (Array.dropWhile (not <<< isNotTypeApp) spine)
+  , Array.all isNotTypeApp tail
   , Just { head: arg, tail: restArgs } <- Array.uncons args =
       case e.lookupDirective (EvalExtern qual) e.directives >>= Map.lookup InlineRef of
         Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
@@ -1603,10 +1594,7 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr _ expr)) s
           let applied = if Array.null restArgs then arg else evalApp env arg restArgs
           in Just (evalSpine env applied tail)
 -- A class accessor is an outer lambda projecting one dictionary field.
--- Beta-reducing it on a known instance dictionary resolves the method to the
--- instance member (`add semiringInt` becomes `intAdd`) instead of leaving a
--- runtime dictionary dispatch, and sidesteps the generic-annotation rule below
--- because the projection itself is not inlined.
+-- Resolve it before running TypeSubstitution on leading TypeApps.
 evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr)) spine
   | Just member <- classAccessorField expr
   , [ ExternApp args ] <- Array.dropWhile (not <<< isNotTypeApp) spine
@@ -1617,6 +1605,15 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr
             (eval (envForGroup env (EvalExtern qual) InlineRef group) (NeutralExpr (Accessor dictionaryExpr (GetProp member))))
             rest
       in if memberResolved resolved then Just resolved else Nothing
+evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
+  | Just { head: ExternTypeApp (ADT "Prim.Type" _ _), tail } <- Array.uncons spine
+  , countLeadingTypeApps spine > countForAllVars expr =
+      evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr)) tail
+evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternExpr group expr)) spine
+  | Just { head: ExternTypeApp ty, tail } <- Array.uncons spine
+  , shouldInstantiateForSpine profile env qual analysis expr tail
+  , Just instantiated <- e.instantiateNeutral ty expr =
+      evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group instantiated)) tail
 -- A directive-authorized value application of a `ForAll`-quantified external
 -- (e.g. compiler-synthesized dictionary applications like `bindStateT monad`
 -- or `genericEq genericDict eqDict`, which carry no `TypeApp` nodes in CoreFn)
@@ -1874,6 +1871,37 @@ allowHeuristicInlining Dev (Env env) (Qualified owner _) =
   case owner of
     Just moduleName -> moduleName == env.currentModule
     Nothing -> true
+
+-- | Avoid running expensive `TypeSubstitution` across a polymorphic callee body
+-- | for leading `TypeApp`s unless the remaining value spine can actually reduce
+-- | or inline the binding.
+shouldInstantiateForSpine :: OptimizationProfile -> Env -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Array ExternSpine -> Boolean
+shouldInstantiateForSpine profile env@(Env e) qual analysis expr tail =
+  let
+    valSpine = Array.dropWhile (not <<< isNotTypeApp) tail
+  in
+    if Array.any (not <<< isNotTypeApp) valSpine then false
+    else case e.lookupDirective (EvalExtern qual) e.directives of
+      Just dirs
+        | Map.size dirs == 1 && Map.lookup (InlineProp "$gopurs$devOpaque") dirs == Just InlineNever ->
+            heuristicCanReduce valSpine
+        | otherwise ->
+            true
+      Nothing ->
+        heuristicCanReduce valSpine
+  where
+  unwrapLit (NeutralExpr (Typed _ inner)) = unwrapLit inner
+  unwrapLit other = other
+
+  heuristicCanReduce = case _ of
+    [] ->
+      case unwrapLit expr of
+        NeutralExpr (Lit lit) -> shouldInlineExternLiteral lit
+        _ -> allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr
+    [ ExternApp args ] ->
+      allowHeuristicInlining profile env qual && shouldInlineExternApp qual analysis expr args
+    _ ->
+      false
 
 isIdentityImplementation :: NeutralExpr -> Boolean
 isIdentityImplementation expr = case stripTyped expr of
