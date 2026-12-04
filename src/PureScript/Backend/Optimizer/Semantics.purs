@@ -494,8 +494,8 @@ instance Eval BackendExpr where
                   (flip eval body <<< bindLocal env <<< One <<< NeutData qual ct ty tag)
                   fields
                   []
-          RewriteDistBranchesLet _ _ branches def body ->
-            rewriteBranches (flip eval body <<< bindLocal env <<< One)
+          RewriteDistBranchesLet ident _ branches def body ->
+            rewriteBranches (\val -> makeLet ident val (flip eval body <<< bindLocal env <<< One))
               $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
           RewriteDistBranchesOp branches def op ->
             rewriteBranches dist $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
