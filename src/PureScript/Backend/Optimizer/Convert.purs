@@ -342,7 +342,12 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
     mbType = case backendExpr of
       ExprSyntax _ (Typed ty _) -> Just ty
       _ -> Nothing
-  let Tuple mbSteps optimizedExpr = optimize enableTracing (getCtx env) evalEnv qualifiedIdent env.rewriteLimit backendExpr
+  let
+    Tuple mbSteps optimizedExpr = case env.optimizationProfile of
+      Dev | not enableTracing && isTrivialNormalDev backendExpr ->
+        Tuple [] backendExpr
+      _ ->
+        optimize enableTracing (getCtx env) evalEnv qualifiedIdent env.rewriteLimit backendExpr
   let
     optimizedExprWithTy = case bindingAnn.type <|> mbType of
       Just ty | ExprSyntax _ (Typed existing _) <- optimizedExpr, existing == ty -> optimizedExpr
@@ -379,6 +384,29 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
       }
   , value: Tuple ident (Tuple (unwrap (fst impl)).deps expr')
   }
+
+-- | Already-normal bindings that `optimize` (`eval` + `quote`) leaves unchanged
+-- | under the Dev profile: ADT constructor definitions, scalar literals, pure
+-- | identity lambdas, and simple single-field class method accessors.
+isTrivialNormalDev :: BackendExpr -> Boolean
+isTrivialNormalDev = case _ of
+  ExprSyntax _ (Typed _ inner) -> isTrivialNormalDev inner
+  ExprSyntax _ (CtorDef _ _ _ _) -> true
+  ExprSyntax _ (Lit lit) -> case lit of
+    LitInt _ -> true
+    LitNumber _ -> true
+    LitString _ -> true
+    LitChar _ -> true
+    LitBoolean _ -> true
+    _ -> false
+  ExprSyntax _ (Abs _ body) -> isTrivialAbsBody body
+  _ -> false
+  where
+  isTrivialAbsBody = case _ of
+    ExprSyntax _ (Typed _ inner) -> isTrivialAbsBody inner
+    ExprSyntax _ (Local _ _) -> true
+    ExprSyntax _ (Accessor (ExprSyntax _ (Local _ _)) (GetProp _)) -> true
+    _ -> false
 
 -- | Largest method body (in analysis units) that a dictionary may force
 -- | inline. Members above the budget stay runtime calls, which keeps linear
