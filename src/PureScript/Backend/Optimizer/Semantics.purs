@@ -77,7 +77,7 @@ import Data.String as String
 import Data.Tuple (Tuple(..), fst, snd)
 import Partial.Unsafe (unsafeCrashWith)
 import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis(..), Capture(..), Complexity(..), ResultTerm(..), Usage(..), analysisOf, bound, bump, complex, updated, withRewrite)
-import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType(..), Ident(..), Literal(..), ModuleName, Prop(..), ProperName, Qualified(..), compareIdents, compareQualifiedIdent, eqIdents, eqQualifiedIdent, findProp, propKey, propValue)
+import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType(..), Ident(..), Literal(..), ModuleName(..), Prop(..), ProperName, Qualified(..), compareIdents, compareQualifiedIdent, eqIdents, eqQualifiedIdent, findProp, propKey, propValue)
 import PureScript.Backend.Optimizer.FfiSupport (compareIntImpl)
 import PureScript.Backend.Optimizer.NativeMaps (evalRefCompare, lookupEvalRefImpl)
 import PureScript.Backend.Optimizer.Syntax (class HasSyntax, BackendAccessor(..), BackendEffect(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorNum(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, UncurriedEffectApp, UncurriedEffectAbs, Accessor, Update, CtorSaturated, CtorDef, LetRec, Let, EffectBind, EffectPure, EffectDefer, Branch, PrimOp, PrimEffect, PrimUndefined, Fail, Typed), Level(..), Pair(..), syntaxOf)
@@ -2404,6 +2404,49 @@ shouldDistributeBranchPrimOp2R analysis1 branches def lhs op2 =
 shouldUncurryAbs :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
 shouldUncurryAbs _ _ _ _ = Nothing
 
+unsafePerformEffectQual :: Qualified Ident
+unsafePerformEffectQual =
+  Qualified (Just (ModuleName "Effect.Unsafe")) (Ident "unsafePerformEffect")
+
+hasEagerUnsafeEffect :: BackendExpr -> Boolean
+hasEagerUnsafeEffect = go
+  where
+  go = case _ of
+    ExprSyntax _ syn -> goSyntax syn
+    ExprRewrite _ rw -> case rw of
+      RewriteInline _ _ binding body -> go binding || go body
+      RewriteUncurry _ _ _ _ body -> go body
+      RewriteStop _ -> false
+      RewriteUnpackOp _ _ _ body -> go body
+      RewriteDistBranchesLet _ _ branches def body ->
+        Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def || go body
+      RewriteDistBranchesOp branches def _ ->
+        Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def
+
+  goSyntax = case _ of
+    Var qual -> eqQualifiedIdent qual unsafePerformEffectQual
+    App hd tl -> go hd || Foldable.any go tl
+    UncurriedApp hd tl -> go hd || Foldable.any go tl
+    Let _ _ binding body -> go binding || go body
+    LetRec _ bs body -> Foldable.any (go <<< snd) bs || go body
+    Branch branches def ->
+      Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def
+    Typed _ inner -> go inner
+    Syn.TypeApp inner _ -> go inner
+    UncurriedEffectApp hd tl -> go hd || Foldable.any go tl
+    Accessor inner _ -> go inner
+    Update inner props -> go inner || Foldable.any (\(Prop _ v) -> go v) props
+    CtorSaturated _ _ _ _ fields -> Foldable.any (go <<< snd) fields
+    PrimOp op -> Foldable.any go op
+    Lit lit -> Foldable.any go lit
+    Abs _ _ -> false
+    UncurriedAbs _ _ -> false
+    UncurriedEffectAbs _ _ -> false
+    EffectBind _ _ _ _ -> false
+    EffectPure _ -> false
+    EffectDefer _ -> false
+    _ -> false
+
 -- | Décide s'il est bénéfique d'inliner complètement le contenu d'un bloc 'let' à ses points d'utilisation.
 shouldInlineLet :: Level -> BackendExpr -> BackendExpr -> Boolean
 shouldInlineLet level a b = do
@@ -2411,7 +2454,7 @@ shouldInlineLet level a b = do
   let BackendAnalysis s2 = analysisOf b
   case Map.lookup level s2.usages of
     Nothing ->
-      true
+      not (Set.member unsafePerformEffectQual s1.deps && hasEagerUnsafeEffect a)
     Just (Usage { captured, total, call }) ->
       (s1.complexity == Trivial)
         || (captured == CaptureNone && total == 1)
