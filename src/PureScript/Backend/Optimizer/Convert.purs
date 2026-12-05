@@ -723,6 +723,21 @@ toExternImpl env group isDict expr = case unwrapTyped expr of
 topEnv :: Env -> Env
 topEnv (Env env) = Env env { locals = Map.empty, localsSize = 0 }
 
+unwrapNonCallbackSemTyped :: BackendSemantics -> BackendSemantics
+unwrapNonCallbackSemTyped sem = case unwrapSemTyped sem of
+  Semantics.SemLam _ _ -> sem
+  Semantics.SemMkFn _ -> sem
+  Semantics.SemMkEffectFn _ -> sem
+  unwrapped -> unwrapped
+
+unwrapNonCallbackExternSpine :: ExternSpine -> ExternSpine
+unwrapNonCallbackExternSpine = case _ of
+  ExternApp sems -> ExternApp (unwrapNonCallbackSemTyped <$> sems)
+  ExternTypeApp ty -> ExternTypeApp ty
+  ExternUncurriedApp sems -> ExternUncurriedApp (unwrapNonCallbackSemTyped <$> sems)
+  ExternAccessor acc -> ExternAccessor acc
+  ExternPrimOp op -> ExternPrimOp op
+
 unwrapExternSpine :: ExternSpine -> ExternSpine
 unwrapExternSpine = case _ of
   ExternApp sems -> ExternApp (unwrapSemTyped <$> sems)
@@ -758,11 +773,11 @@ makeExternEvalSpine group conv env qual spine = do
           if isCrossModuleDevOpaque conv env qual then Nothing
           else do
             impl <- lookupImplementation conv qual
-            -- The semantic foreign recognizers inspect unwrapped values, but
-            -- PureScript inlining must preserve the caller's argument types.
-            -- In particular, callback annotations establish their parameters'
-            -- native types after the callback is substituted into a callee.
-            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl spine
+            -- The semantic foreign recognizers inspect unwrapped values, while
+            -- PureScript inlining preserves caller annotations on callbacks so
+            -- callback parameter types survive substitution without wrapping
+            -- ordinary data arguments in spurious Typed coercions.
+            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl (unwrapNonCallbackExternSpine <$> spine)
         _ ->
           result
     res
