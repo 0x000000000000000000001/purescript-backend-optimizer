@@ -758,7 +758,11 @@ makeExternEvalSpine group conv env qual spine = do
           if isCrossModuleDevOpaque conv env qual then Nothing
           else do
             impl <- lookupImplementation conv qual
-            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl spine'
+            -- The semantic foreign recognizers inspect unwrapped values, but
+            -- PureScript inlining must preserve the caller's argument types.
+            -- In particular, callback annotations establish their parameters'
+            -- native types after the callback is substituted into a callee.
+            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl spine
         _ ->
           result
     res

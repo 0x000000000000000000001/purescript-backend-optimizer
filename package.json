@@ -7,6 +7,7 @@
     "test": "spago test -p backend-es",
     "test:typeapp": "node test/typeapp.mjs",
     "test:class-scope": "node test/class-member-scope.mjs",
+    "test:callback-types": "node test/callback-types.mjs",
     "test:newtype-erasure": "node test/newtype-erasure.mjs",
     "test:branch-dist": "node test/branch-distribution.mjs",
     "format": "purs-tidy format-in-place src backend-es/src backend-es/test/*.purs",
