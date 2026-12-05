@@ -131,15 +131,56 @@ isStatic = case _ of
 -- | This projection is for persisted final payloads, not source expressions.
 normalizeInstantiation :: Instantiation -> Instantiation
 normalizeInstantiation info = info
-  { dictArgs = map normalizeArgument info.dictArgs
+  { instType = erasePhantomRows info.instType
+  , subst = erasePhantomRowsInSubst info.subst
+  , dictArgs = map normalizeArgument info.dictArgs
   , normalArgs = map normalizeArgument info.normalArgs
   }
   where
   normalizeArgument arg
-    | isStatic arg = arg
+    | isStatic arg = stripStaticPhantomRows arg
     | otherwise = ExprVar
-        (Ann { span: emptySpan, meta: Nothing, sourceUsage: Nothing, type: inferExprType arg })
+        (Ann { span: emptySpan, meta: Nothing, sourceUsage: Nothing, type: map erasePhantomRows (inferExprType arg) })
         (Qualified Nothing (Ident "__dynamic_argument"))
+
+  stripStaticPhantomRows = case _ of
+    ExprVar ann q -> ExprVar (mapAnn erasePhantomRows ann) q
+    ExprApp ann f a -> ExprApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows f) (stripStaticPhantomRows a)
+    ExprAccessor ann e p -> ExprAccessor (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) p
+    other -> other
+
+-- | Non-Record Rows (e.g. inside Variant, VariantF, Run, HalogenM, Proxy) are
+-- | phantom for memory layout and codegen. Preserve every Record's Row (and
+-- | nested Row tails inside it) intact while collapsing phantom Rows to empty.
+erasePhantomRows :: ExprType -> ExprType
+erasePhantomRows = go false
+  where
+  go inRecord = case _ of
+    Record row -> Record (go true row)
+    row@(Row props tail)
+      | inRecord -> Row (map (\(Tuple k v) -> Tuple k (go false v)) props) (map (go true) tail)
+      | hasTypeVariables row -> Row [] (Just Any)
+      | otherwise -> Row [] Nothing
+    Array t -> Array (go false t)
+    Func args ret -> Func (map (go false) args) (go false ret)
+    TypeApp c args -> TypeApp (go false c) (map (go false) args)
+    ForAll vars body -> ForAll vars (go false body)
+    ConstrainedType constraints body ->
+      ConstrainedType
+        (map (\(Tuple c a) -> Tuple c (map (go false) a)) constraints)
+        (go false body)
+    ADT fn names args -> ADT fn names (map (go false) args)
+    t -> t
+
+-- | Keep top-level Row substitutions intact because a row-kinded type variable
+-- | can be substituted into `Record (TypeVar "r")`, while erasing nested
+-- | phantom Rows inside its field types and all non-Row substitutions.
+erasePhantomRowsInSubst :: Map String ExprType -> Map String ExprType
+erasePhantomRowsInSubst = map goTop
+  where
+  goTop = case _ of
+    Row props tail -> Row (map (\(Tuple k v) -> Tuple k (erasePhantomRows v)) props) (map goTop tail)
+    other -> erasePhantomRows other
 
 defaultToAny :: ExprType -> ExprType
 defaultToAny = case _ of
@@ -175,23 +216,36 @@ mangleType (TypeVar name) = "Var_" <> name
 
 
 mangleTypeDefault :: ExprType -> String
-mangleTypeDefault Int = "Int"
-mangleTypeDefault Number = "Number"
-mangleTypeDefault String = "String"
-mangleTypeDefault Char = "Char"
-mangleTypeDefault Boolean = "Boolean"
-mangleTypeDefault Unit = "Unit"
-mangleTypeDefault Any = "Any"
-mangleTypeDefault (TypeVar _) = "Any"
-mangleTypeDefault (TypeLevelString s) = "TypeLevelString_" <> s
-mangleTypeDefault (Array t) = "Array_" <> mangleTypeDefault t
-mangleTypeDefault (Func args ret) = "Func_" <> String.joinWith "_" (map mangleTypeDefault args) <> "_" <> mangleTypeDefault ret
-mangleTypeDefault (Record row) = "Record_" <> mangleTypeDefault row
-mangleTypeDefault (Row props tail) = "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> mangleTypeDefault v) props) <> "_" <> maybe "Empty" mangleTypeDefault tail
-mangleTypeDefault (TypeApp c args) = "TypeApp_" <> mangleTypeDefault c <> "_" <> String.joinWith "_" (map mangleTypeDefault args)
-mangleTypeDefault (ForAll vars body) = "ForAll_" <> String.joinWith "_" vars <> "_" <> mangleTypeDefault body
-mangleTypeDefault (ConstrainedType constraints body) = "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map mangleTypeDefault a)) constraints) <> "_" <> mangleTypeDefault body
-mangleTypeDefault (ADT _ names args) = "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map mangleTypeDefault args))
+mangleTypeDefault = go false
+  where
+  go inRecord = case _ of
+    Int -> "Int"
+    Number -> "Number"
+    String -> "String"
+    Char -> "Char"
+    Boolean -> "Boolean"
+    Unit -> "Unit"
+    Any -> "Any"
+    TypeVar _ -> "Any"
+    TypeLevelString s -> "TypeLevelString_" <> s
+    Array t -> "Array_" <> go false t
+    Func args ret -> "Func_" <> String.joinWith "_" (map (go false) args) <> "_" <> go false ret
+    Record row -> "Record_" <> go true row
+    Row props tail
+      | inRecord -> "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> go false v) props) <> "_" <> maybe "Empty" (go true) tail
+      | otherwise -> "Row_Phantom"
+    TypeApp c args -> "TypeApp_" <> go false c <> "_" <> String.joinWith "_" (map (go false) args)
+    ForAll vars body -> "ForAll_" <> String.joinWith "_" vars <> "_" <> go false body
+    ConstrainedType constraints body -> "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map (go false) a)) constraints) <> "_" <> go false body
+    ADT _ names args -> "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map (go false) args))
+
+-- | Bound map/cache specialization key length to avoid multi-hundred-KB strings
+-- | in InstantiationMap, GW2 serialization, and incremental proof indices.
+-- | Suffix salts perturb the reverse-order DJB2 hash from step 0 (96-bit key).
+compactSpecKey :: String -> String
+compactSpecKey raw
+  | String.length raw <= 192 = raw
+  | otherwise = "#k_" <> hashString raw <> "_" <> hashString (raw <> "#2") <> "_" <> hashString (raw <> "#3")
 
 definerModuleOf :: String -> String
 definerModuleOf qualName = case String.lastIndexOf (Pattern ".") qualName of
@@ -215,9 +269,10 @@ mangleExpr = case _ of
 
 specializationKey :: ExprType -> Array (Expr Ann) -> Array (Expr Ann) -> String
 specializationKey instType dictArgs normalArgs =
-  mangleTypeDefault instType
-    <> "_dict_" <> mangleArgs dictArgs
-    <> "_args_" <> mangleArgs normalArgs
+  compactSpecKey $
+    mangleTypeDefault instType
+      <> "_dict_" <> mangleArgs dictArgs
+      <> "_args_" <> mangleArgs normalArgs
   where
   -- The static values, their positions, and the supplied arity all determine
   -- the specialized body. Dynamic arguments retain their own placeholders.
@@ -365,8 +420,8 @@ collectExpr globalAstMap modName acc expr = case expr of
       case trueGenericType of
         Just t ->
           let
-            instTy = if hasTypeVariables t then defaultToAny t else t
-            key = mangleType instTy
+            instTy = erasePhantomRows (if hasTypeVariables t then defaultToAny t else t)
+            key = compactSpecKey (mangleTypeDefault instTy)
           in
             insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton key { instType: instTy, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) acc
         Nothing -> acc
@@ -420,10 +475,12 @@ collectExpr globalAstMap modName acc expr = case expr of
                  if hasTypeVariables instType then acc2
                  else
                    let
+                     cleanInstType = erasePhantomRows instType
+                     cleanSubst = erasePhantomRowsInSubst subst
                      { dictArgs, normalArgs } = partitionArgs genericType args
-                     specKey = specializationKey instType dictArgs normalArgs
+                     specKey = specializationKey cleanInstType dictArgs normalArgs
                    in
-                     insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType, dictArgs, normalArgs, callers: Set.singleton modName, subst }) acc2
+                     insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType: cleanInstType, dictArgs, normalArgs, callers: Set.singleton modName, subst: cleanSubst }) acc2
         _ -> acc2
 
   ExprLit _ lit -> foldl (collectExpr globalAstMap modName) acc lit
@@ -1050,8 +1107,9 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                transformedExpr
              else
                 let
+                  cleanInstType = erasePhantomRows instType
                   { dictArgs, normalArgs } = partitionArgs genericType args'
-                  specKey = specializationKey instType dictArgs normalArgs
+                  specKey = specializationKey cleanInstType dictArgs normalArgs
                 in if hasSpecialization specKey then
                     let
                        filteredArgs = Array.filter (\d -> not (isStatic d)) dictArgs <> normalArgs
@@ -1131,7 +1189,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                        specs = Array.mapMaybe (\substType ->
                            let
                              instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                             specKey = mangleType (defaultToAny instType)
+                             specKey = compactSpecKey (mangleTypeDefault instType)
                              mangledId = Ident (unwrap id <> "__" <> hashString specKey)
                              specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                              newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
@@ -1156,7 +1214,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                            s = Array.mapMaybe (\substType ->
                                let
                                  instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                                 specKey = mangleType (defaultToAny instType)
+                                 specKey = compactSpecKey (mangleTypeDefault instType)
                                  mangledId = Ident (unwrap id <> "__" <> hashString specKey)
                                  specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                                  newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
@@ -1223,7 +1281,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                     in
                         let
                           instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                          specKey = mangleType (defaultToAny instType)
+                          specKey = compactSpecKey (mangleTypeDefault instType)
                         in
                           case Map.lookup specKey insts of
                             Just mangledId ->
