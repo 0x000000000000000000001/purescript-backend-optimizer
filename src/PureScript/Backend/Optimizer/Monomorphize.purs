@@ -903,7 +903,7 @@ monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
                             substFn t = stripStaticConstraints info.dictArgs (substituteExprType info.subst (stripForAlls t))
                             bodySubst = bodySubstitution info expr
 
-                            exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs expr
+                            exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs (stripRootQuantifiers expr)
                             resolvedExpr = resolveGlobals definerMod Set.empty exprWithDicts
 
                             -- The call-site type may already omit dictionaries;
@@ -1657,7 +1657,7 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
               Nothing ->
                 let
                   bodySubst = bodySubstitution info expr
-                  exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs expr
+                  exprWithDicts = applyStaticArgs info.dictArgs info.normalArgs (stripRootQuantifiers expr)
                   resolvedExpr = resolveGlobals definerMod Set.empty exprWithDicts
                 in trackBodyReads globalAstMap \lookupBody ->
                     rewriteExprUsing lookupBody Map.empty Map.empty bodySubst (stripRootQuantifiers resolvedExpr)
