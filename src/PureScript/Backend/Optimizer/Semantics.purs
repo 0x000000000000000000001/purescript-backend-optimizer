@@ -2027,7 +2027,13 @@ quote = go
     -- Block constructors
     SemLet ident binding k -> do
       let Tuple level ctx' = nextLevel ctx
-      build ctx $ Let ident level (quote (purely ctx) binding) $ quote ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
+      let body = quote ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
+      let BackendAnalysis s2 = analysisOf body
+      case Map.lookup level s2.usages of
+        Nothing | isDeadEliminableSem binding ->
+          body
+        _ ->
+          build ctx $ Let ident level (quote (purely ctx) binding) body
     SemLetRec bindings k -> do
       let Tuple level ctx' = nextLevel ctx
       -- We are not currently propagating references
@@ -2821,6 +2827,16 @@ unwrapSemTyped :: BackendSemantics -> BackendSemantics
 unwrapSemTyped = case _ of
   SemTyped _ a -> unwrapSemTyped a
   a -> a
+
+isDeadEliminableSem :: BackendSemantics -> Boolean
+isDeadEliminableSem = unwrapSemTyped >>> case _ of
+  SemLam _ _ -> true
+  SemMkFn _ -> true
+  SemMkEffectFn _ -> true
+  SemEffectBind _ _ _ -> true
+  SemEffectPure _ -> true
+  SemEffectDefer _ -> true
+  _ -> false
 
 unwrapBackendExpr :: BackendExpr -> BackendExpr
 unwrapBackendExpr expr@(ExprSyntax _ syn) = case syn of
