@@ -138,16 +138,41 @@ normalizeInstantiation info = info
   }
   where
   normalizeArgument arg
-    | isStatic arg = stripStaticPhantomRows arg
+    | isStatic arg = if exprHasPhantomRows arg then stripStaticPhantomRows arg else arg
     | otherwise = ExprVar
         (Ann { span: emptySpan, meta: Nothing, sourceUsage: Nothing, type: map erasePhantomRows (inferExprType arg) })
         (Qualified Nothing (Ident "__dynamic_argument"))
+
+  exprHasPhantomRows = case _ of
+    ExprVar ann _ -> annHasPhantom ann
+    ExprApp ann f a -> annHasPhantom ann || exprHasPhantomRows f || exprHasPhantomRows a
+    ExprAccessor ann e _ -> annHasPhantom ann || exprHasPhantomRows e
+    _ -> false
+
+  annHasPhantom (Ann a) = maybe false hasPhantomRows a.type
 
   stripStaticPhantomRows = case _ of
     ExprVar ann q -> ExprVar (mapAnn erasePhantomRows ann) q
     ExprApp ann f a -> ExprApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows f) (stripStaticPhantomRows a)
     ExprAccessor ann e p -> ExprAccessor (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) p
     other -> other
+
+hasPhantomRows :: ExprType -> Boolean
+hasPhantomRows = go false
+  where
+  go inRecord = case _ of
+    Record row -> go true row
+    Row props tail
+      | inRecord -> Array.any (\(Tuple _ v) -> go false v) props || maybe false (go true) tail
+      | otherwise -> true
+    Array t -> go false t
+    Func args ret -> Array.any (go false) args || go false ret
+    TypeApp c args -> go false c || Array.any (go false) args
+    ForAll _ body -> go false body
+    ConstrainedType constraints body ->
+      Array.any (\(Tuple _ a) -> Array.any (go false) a) constraints || go false body
+    ADT _ _ args -> Array.any (go false) args
+    _ -> false
 
 -- | Non-Record Rows (e.g. inside Variant, VariantF, Run, HalogenM, Proxy) are
 -- | phantom for memory layout and codegen. Preserve every Record's Row (and
@@ -246,6 +271,15 @@ compactSpecKey :: String -> String
 compactSpecKey raw
   | String.length raw <= 192 = raw
   | otherwise = "#k_" <> hashString raw <> "_" <> hashString (raw <> "#2") <> "_" <> hashString (raw <> "#3")
+
+-- | Recover the canonical 32-bit specialization suffix from either a raw or
+-- | compacted key so compacted map keys preserve identical Go symbol hashes.
+specKeySuffix :: String -> String
+specKeySuffix key = case String.stripPrefix (Pattern "#k_") key of
+  Just rest -> case String.indexOf (Pattern "_") rest of
+    Just idx -> String.take idx rest
+    Nothing -> hashString key
+  Nothing -> hashString key
 
 definerModuleOf :: String -> String
 definerModuleOf qualName = case String.lastIndexOf (Pattern ".") qualName of
@@ -977,7 +1011,7 @@ monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
                               _ | Array.length info.dictArgs == 0 && Array.length info.normalArgs == 0 -> specializedExpr
                               _ -> etaExpand ann finalTy specializedExpr
 
-                            newName = Ident (name <> "__" <> hashString specKey)
+                            newName = Ident (name <> "__" <> specKeySuffix specKey)
                             -- Dynamic dictionaries still have runtime parameters.
                             -- Keep their constraints after removing only static ones.
                             newBinding = Rec [ Binding (mapAnn substFn ann) newName etaExpandedExpr ]
@@ -1113,7 +1147,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                 in if hasSpecialization specKey then
                     let
                        filteredArgs = Array.filter (\d -> not (isStatic d)) dictArgs <> normalArgs
-                       specializedName = Ident (name <> "__" <> hashString specKey)
+                       specializedName = Ident (name <> "__" <> specKeySuffix specKey)
                        stripForAlls2 = case _ of
                          ForAll _ b -> stripForAlls2 b
                          x -> x
@@ -1190,7 +1224,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                            let
                              instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
                              specKey = compactSpecKey (mangleTypeDefault instType)
-                             mangledId = Ident (unwrap id <> "__" <> hashString specKey)
+                             mangledId = Ident (unwrap id <> "__" <> specKeySuffix specKey)
                              specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                              newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
                            in
@@ -1215,7 +1249,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                                let
                                  instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
                                  specKey = compactSpecKey (mangleTypeDefault instType)
-                                 mangledId = Ident (unwrap id <> "__" <> hashString specKey)
+                                 mangledId = Ident (unwrap id <> "__" <> specKeySuffix specKey)
                                  specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                                  newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
                                in
