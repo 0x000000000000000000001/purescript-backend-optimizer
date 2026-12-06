@@ -742,10 +742,230 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         return false;
     }
 
+    function _cfn_tt_dfs(array $ttJson, int $id, int $total, array &$res, array &$visiting): bool {
+        if ($id < 0 || $id >= $total) {
+            return false;
+        }
+        if ($res[$id] !== null) {
+            return true;
+        }
+        if ($visiting[$id]) {
+            return false;
+        }
+        $visiting[$id] = true;
+        $j = $ttJson[$id];
+        if (\is_string($j)) {
+            $st = _cfn_tt_static_expr($j);
+            if ($st === null) {
+                $visiting[$id] = false;
+                return false;
+            }
+            $res[$id] = $st;
+            $visiting[$id] = false;
+            return true;
+        }
+        if (!($j instanceof \stdClass) || !isset($j->type) || !\is_string($j->type)) {
+            $visiting[$id] = false;
+            return false;
+        }
+        switch ($j->type) {
+            case 'Int':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Int::$instance;
+                break;
+            case 'Number':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Number::$instance;
+                break;
+            case 'String':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_String::$instance;
+                break;
+            case 'Char':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Char::$instance;
+                break;
+            case 'Boolean':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Boolean::$instance;
+                break;
+            case 'Unit':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Unit::$instance;
+                break;
+            case 'Any':
+                $res[$id] = \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Any::$instance;
+                break;
+            case 'TypeVar':
+                if (!isset($j->name) || !\is_string($j->name)) { $visiting[$id] = false; return false; }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_TypeVar($j->name);
+                break;
+            case 'TypeLevelString':
+                if (!isset($j->value) || !\is_string($j->value)) { $visiting[$id] = false; return false; }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_TypeLevelString($j->value);
+                break;
+            case 'Adt':
+                if (!isset($j->fqn, $j->args) || !\is_array($j->fqn) || !\array_is_list($j->fqn) || !\is_array($j->args) || !\array_is_list($j->args)) {
+                    $visiting[$id] = false; return false;
+                }
+                $fqn = $j->fqn;
+                foreach ($fqn as $s) {
+                    if (!\is_string($s)) { $visiting[$id] = false; return false; }
+                }
+                $vals = [];
+                foreach ($j->args as $aid) {
+                    if (!\is_int($aid) || $aid < 0 || $aid >= $total) { $visiting[$id] = false; return false; }
+                    if ($res[$aid] === null && !_cfn_tt_dfs($ttJson, $aid, $total, $res, $visiting)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $vals[] = $res[$aid];
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ADT(\implode('.', $fqn), $fqn, $vals);
+                break;
+            case 'TypeApp':
+                if (!isset($j->constructor, $j->args) || !\is_int($j->constructor) || !\is_array($j->args) || !\array_is_list($j->args)) {
+                    $visiting[$id] = false; return false;
+                }
+                $cId = $j->constructor;
+                if ($cId < 0 || $cId >= $total || ($res[$cId] === null && !_cfn_tt_dfs($ttJson, $cId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $vals = [];
+                foreach ($j->args as $aid) {
+                    if (!\is_int($aid) || $aid < 0 || $aid >= $total) { $visiting[$id] = false; return false; }
+                    if ($res[$aid] === null && !_cfn_tt_dfs($ttJson, $aid, $total, $res, $visiting)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $vals[] = $res[$aid];
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_TypeApp($res[$cId], $vals);
+                break;
+            case 'Func':
+                if (!isset($j->args, $j->ret) || !\is_array($j->args) || !\array_is_list($j->args) || !\is_int($j->ret)) {
+                    $visiting[$id] = false; return false;
+                }
+                $vals = [];
+                foreach ($j->args as $aid) {
+                    if (!\is_int($aid) || $aid < 0 || $aid >= $total) { $visiting[$id] = false; return false; }
+                    if ($res[$aid] === null && !_cfn_tt_dfs($ttJson, $aid, $total, $res, $visiting)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $vals[] = $res[$aid];
+                }
+                $retId = $j->ret;
+                if ($retId < 0 || $retId >= $total || ($res[$retId] === null && !_cfn_tt_dfs($ttJson, $retId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Func($vals, $res[$retId]);
+                break;
+            case 'Array':
+                if (!isset($j->element) || !\is_int($j->element)) { $visiting[$id] = false; return false; }
+                $elId = $j->element;
+                if ($elId < 0 || $elId >= $total || ($res[$elId] === null && !_cfn_tt_dfs($ttJson, $elId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Array($res[$elId]);
+                break;
+            case 'Record':
+                if (!isset($j->row) || !\is_int($j->row)) { $visiting[$id] = false; return false; }
+                $rId = $j->row;
+                if ($rId < 0 || $rId >= $total || ($res[$rId] === null && !_cfn_tt_dfs($ttJson, $rId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Record($res[$rId]);
+                break;
+            case 'Row':
+                if (!isset($j->fields) || !\is_array($j->fields) || !\array_is_list($j->fields)) {
+                    $visiting[$id] = false; return false;
+                }
+                $tuples = [];
+                foreach ($j->fields as $fj) {
+                    if (!($fj instanceof \stdClass) || !isset($fj->label, $fj->type) || !\is_string($fj->label) || !\is_int($fj->type)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $tid = $fj->type;
+                    if ($tid < 0 || $tid >= $total || ($res[$tid] === null && !_cfn_tt_dfs($ttJson, $tid, $total, $res, $visiting))) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $tuples[] = new \Data\Tuple\Data_Tuple_Tuple($fj->label, $res[$tid]);
+                }
+                if (!isset($j->tail)) {
+                    if (\property_exists($j, 'tail') && !_cfn_is_null($j->tail)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $tail = \Data\Maybe\Data_Maybe_Nothing::$instance;
+                } elseif (\is_int($j->tail)) {
+                    $tailId = $j->tail;
+                    if ($tailId < 0 || $tailId >= $total || ($res[$tailId] === null && !_cfn_tt_dfs($ttJson, $tailId, $total, $res, $visiting))) {
+                        $visiting[$id] = false; return false;
+                    }
+                    $tail = new \Data\Maybe\Data_Maybe_Just($res[$tailId]);
+                } else {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Row($tuples, $tail);
+                break;
+            case 'ForAll':
+                if (!isset($j->vars, $j->body) || !\is_array($j->vars) || !\array_is_list($j->vars) || !\is_int($j->body)) {
+                    $visiting[$id] = false; return false;
+                }
+                foreach ($j->vars as $s) {
+                    if (!\is_string($s)) { $visiting[$id] = false; return false; }
+                }
+                $bId = $j->body;
+                if ($bId < 0 || $bId >= $total || ($res[$bId] === null && !_cfn_tt_dfs($ttJson, $bId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ForAll($j->vars, $res[$bId]);
+                break;
+            case 'ConstrainedType':
+                if (!isset($j->constraints, $j->body) || !\is_array($j->constraints) || !\array_is_list($j->constraints) || !\is_int($j->body)) {
+                    $visiting[$id] = false; return false;
+                }
+                $consts = [];
+                foreach ($j->constraints as $cj) {
+                    if (!($cj instanceof \stdClass) || !isset($cj->fqn, $cj->args) || !\is_array($cj->fqn) || !\array_is_list($cj->fqn) || !\is_array($cj->args) || !\array_is_list($cj->args)) {
+                        $visiting[$id] = false; return false;
+                    }
+                    foreach ($cj->fqn as $s) {
+                        if (!\is_string($s)) { $visiting[$id] = false; return false; }
+                    }
+                    $vals = [];
+                    foreach ($cj->args as $aid) {
+                        if (!\is_int($aid) || $aid < 0 || $aid >= $total) { $visiting[$id] = false; return false; }
+                        if ($res[$aid] === null && !_cfn_tt_dfs($ttJson, $aid, $total, $res, $visiting)) {
+                            $visiting[$id] = false; return false;
+                        }
+                        $vals[] = $res[$aid];
+                    }
+                    $consts[] = new \Data\Tuple\Data_Tuple_Tuple($cj->fqn, $vals);
+                }
+                $bId = $j->body;
+                if ($bId < 0 || $bId >= $total || ($res[$bId] === null && !_cfn_tt_dfs($ttJson, $bId, $total, $res, $visiting))) {
+                    $visiting[$id] = false; return false;
+                }
+                $res[$id] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ConstrainedType($consts, $res[$bId]);
+                break;
+            default:
+                $visiting[$id] = false;
+                return false;
+        }
+        $visiting[$id] = false;
+        return true;
+    }
+
     function _cfn_decode_type_table(array $ttJson, &$err): ?array {
         $total = \count($ttJson);
         if ($total === 0) {
             return [];
+        }
+        // Fast O(N) memoized DFS on packed vectors for acyclic valid type tables;
+        // falls back to the exact fixed-point cycle/error solver on any cycle or error.
+        $res = \array_fill(0, $total, null);
+        $visiting = \array_fill(0, $total, false);
+        $fastOk = true;
+        for ($i = 0; $i < $total; $i++) {
+            if ($res[$i] === null && !_cfn_tt_dfs($ttJson, $i, $total, $res, $visiting)) {
+                $fastOk = false;
+                break;
+            }
+        }
+        if ($fastOk) {
+            return $res;
         }
         $refs = [];
         $pending = [];
@@ -874,16 +1094,133 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         return null;
     }
 
-    function _cfn_decode_ann(?string $moduleName, array $tt, $v, &$err): ?\stdClass {
+    final class _CfnCtx {
+        public array $tt;
+        public array $ttJust;
+        public array $plainAnn;
+        public int $ttCount;
+        public ?string $modName;
+        public object $emptySpan;
+        public object $nothing;
+        public object $plainAnnNone;
+        public object $justTrue;
+        public object $justFalse;
+        public array $justInts;
+        public array $modJust;
+        public array $metaJust;
+
+        public function __construct(?string $modName, array $tt) {
+            static $shared = null;
+            if ($shared === null) {
+                $nothing = \Data\Maybe\Data_Maybe_Nothing::$instance;
+                $emptySpan = $GLOBALS['PureScript_Backend_Optimizer_CoreFn_emptySpan'];
+                $justInts = [];
+                for ($i = 0; $i <= 16; $i++) {
+                    $justInts[$i] = new \Data\Maybe\Data_Maybe_Just($i);
+                }
+                $shared = [
+                    $emptySpan,
+                    $nothing,
+                    (object) [
+                        'span' => $emptySpan,
+                        'meta' => $nothing,
+                        'type' => $nothing,
+                        'sourceUsage' => $nothing,
+                    ],
+                    new \Data\Maybe\Data_Maybe_Just(true),
+                    new \Data\Maybe\Data_Maybe_Just(false),
+                    $justInts,
+                    [
+                        'IsNewtype' => new \Data\Maybe\Data_Maybe_Just(\PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_IsNewtype::$instance),
+                        'IsTypeClassConstructor' => new \Data\Maybe\Data_Maybe_Just(\PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_IsTypeClassConstructor::$instance),
+                        'IsForeign' => new \Data\Maybe\Data_Maybe_Just(\PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_IsForeign::$instance),
+                        'IsWhere' => new \Data\Maybe\Data_Maybe_Just(\PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_IsWhere::$instance),
+                        'IsSyntheticApp' => new \Data\Maybe\Data_Maybe_Just(\PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_IsSyntheticApp::$instance),
+                    ],
+                ];
+            }
+            $n = \count($tt);
+            $this->tt = $tt;
+            $this->ttCount = $n;
+            $this->ttJust = $n > 0 ? \array_fill(0, $n, null) : [];
+            $this->plainAnn = $n > 0 ? \array_fill(0, $n, null) : [];
+            $this->modName = $modName;
+            $this->emptySpan = $shared[0];
+            $this->nothing = $shared[1];
+            $this->plainAnnNone = $shared[2];
+            $this->justTrue = $shared[3];
+            $this->justFalse = $shared[4];
+            $this->justInts = $shared[5];
+            $this->metaJust = $shared[6];
+            $this->modJust = [];
+        }
+    }
+
+    function _cfn_decode_ann(_CfnCtx $ctx, $v, &$err): ?\stdClass {
         if (!($v instanceof \stdClass)) {
             $v = _cfn_obj($v, $err);
             if ($err !== null) return null;
         }
-        $nothing = \Data\Maybe\Data_Maybe_Nothing::$instance;
+        $nothing = $ctx->nothing;
+        if (!isset($v->meta) && !isset($v->bindingUsage) && !isset($v->variableUse)) {
+            if (!isset($v->type)) {
+                return $ctx->plainAnnNone;
+            }
+            $tv = $v->type;
+            if (\is_int($tv)) {
+                if ($tv >= 0 && $tv < $ctx->ttCount) {
+                    $ann = $ctx->plainAnn[$tv];
+                    if ($ann !== null) {
+                        return $ann;
+                    }
+                    $tj = $ctx->ttJust[$tv];
+                    if ($tj === null) {
+                        $tj = new \Data\Maybe\Data_Maybe_Just($ctx->tt[$tv]);
+                        $ctx->ttJust[$tv] = $tj;
+                    }
+                    return $ctx->plainAnn[$tv] = (object) [
+                        'span' => $ctx->emptySpan,
+                        'meta' => $nothing,
+                        'type' => $tj,
+                        'sourceUsage' => $nothing,
+                    ];
+                }
+                return $ctx->plainAnnNone;
+            }
+            if (_cfn_is_null($tv)) {
+                return $ctx->plainAnnNone;
+            }
+            $e = null;
+            $tid = _cfn_int($tv, $e);
+            if ($e !== null) {
+                $err = _cfn_at_key('type', $e);
+                return null;
+            }
+            if ($tid >= 0 && $tid < $ctx->ttCount) {
+                $ann = $ctx->plainAnn[$tid];
+                if ($ann !== null) {
+                    return $ann;
+                }
+                $tj = $ctx->ttJust[$tid];
+                if ($tj === null) {
+                    $tj = new \Data\Maybe\Data_Maybe_Just($ctx->tt[$tid]);
+                    $ctx->ttJust[$tid] = $tj;
+                }
+                return $ctx->plainAnn[$tid] = (object) [
+                    'span' => $ctx->emptySpan,
+                    'meta' => $nothing,
+                    'type' => $tj,
+                    'sourceUsage' => $nothing,
+                ];
+            }
+            return $ctx->plainAnnNone;
+        }
         $meta = $nothing;
         if (isset($v->meta)) {
             $mv = $v->meta;
-            if (!_cfn_is_null($mv)) {
+            if ($mv instanceof \stdClass && isset($mv->metaType) && \is_string($mv->metaType) && isset($ctx->metaJust[$mv->metaType])) {
+                $meta = $ctx->metaJust[$mv->metaType];
+            } elseif (!_cfn_is_null($mv)) {
                 $e = null;
                 $m = _cfn_decode_meta($mv, $e);
                 if ($e !== null) {
@@ -897,8 +1234,13 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         if (isset($v->type)) {
             $tv = $v->type;
             if (\is_int($tv)) {
-                if (isset($tt[$tv])) {
-                    $type_ = new \Data\Maybe\Data_Maybe_Just($tt[$tv]);
+                if ($tv >= 0 && $tv < $ctx->ttCount) {
+                    $tj = $ctx->ttJust[$tv];
+                    if ($tj === null) {
+                        $tj = new \Data\Maybe\Data_Maybe_Just($ctx->tt[$tv]);
+                        $ctx->ttJust[$tv] = $tj;
+                    }
+                    $type_ = $tj;
                 }
             } elseif (!_cfn_is_null($tv)) {
                 $e = null;
@@ -907,41 +1249,59 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                     $err = _cfn_at_key('type', $e);
                     return null;
                 }
-                if (isset($tt[$tid])) {
-                    $type_ = new \Data\Maybe\Data_Maybe_Just($tt[$tid]);
+                if ($tid >= 0 && $tid < $ctx->ttCount) {
+                    $tj = $ctx->ttJust[$tid];
+                    if ($tj === null) {
+                        $tj = new \Data\Maybe\Data_Maybe_Just($ctx->tt[$tid]);
+                        $ctx->ttJust[$tid] = $tj;
+                    }
+                    $type_ = $tj;
                 }
             }
         }
         $sourceUsage = $nothing;
-        if ($moduleName !== null) {
+        $moduleName = $ctx->modName;
+        if ($moduleName !== null && (isset($v->bindingUsage) || isset($v->variableUse))) {
             $bu = $nothing;
             if (isset($v->bindingUsage) && !_cfn_is_null($v->bindingUsage)) {
-                $bo = _cfn_obj($v->bindingUsage, $e);
-                if ($e !== null) {
-                    $err = _cfn_at_key('bindingUsage', $e);
-                    return null;
+                $bo = $v->bindingUsage;
+                if (!($bo instanceof \stdClass)) {
+                    $e = null;
+                    $bo = _cfn_obj($bo, $e);
+                    if ($e !== null) {
+                        $err = _cfn_at_key('bindingUsage', $e);
+                        return null;
+                    }
                 }
-                $bidv = _cfn_get($bo, 'bindingId', $e);
-                if ($e !== null) {
-                    $err = _cfn_at_key('bindingUsage', $e);
-                    return null;
-                }
-                $e2 = null;
-                $binding = _cfn_decode_binding_id($moduleName, $bidv, $e2);
-                if ($e2 !== null) {
-                    $err = _cfn_at_key('bindingUsage', _cfn_at_key('bindingId', $e2));
-                    return null;
+                if (isset($bo->bindingId) && \is_int($bo->bindingId) && $bo->bindingId >= 0 && $bo->bindingId <= 2147483647) {
+                    $binding = (object) ['moduleName' => $moduleName, 'bindingId' => $bo->bindingId];
+                } else {
+                    $e = null;
+                    $bidv = _cfn_get($bo, 'bindingId', $e);
+                    if ($e !== null) {
+                        $err = _cfn_at_key('bindingUsage', $e);
+                        return null;
+                    }
+                    $e2 = null;
+                    $binding = _cfn_decode_binding_id($moduleName, $bidv, $e2);
+                    if ($e2 !== null) {
+                        $err = _cfn_at_key('bindingUsage', _cfn_at_key('bindingId', $e2));
+                        return null;
+                    }
                 }
                 $maxUses = $nothing;
                 if (isset($bo->maxUses) && !_cfn_is_null($bo->maxUses)) {
                     $muv = $bo->maxUses;
                     if (\is_int($muv) && $muv >= 0) {
-                        if ($muv <= 2147483647) {
+                        if ($muv <= 16) {
+                            $maxUses = $ctx->justInts[$muv];
+                        } elseif ($muv <= 2147483647) {
                             $maxUses = new \Data\Maybe\Data_Maybe_Just($muv);
                         }
                     } elseif (\is_float($muv) && \is_finite($muv) && \floor($muv) === $muv && $muv >= 0.0) {
                         if ($muv <= 2147483647.0) {
-                            $maxUses = new \Data\Maybe\Data_Maybe_Just((int) $muv);
+                            $mi = (int) $muv;
+                            $maxUses = $mi <= 16 ? $ctx->justInts[$mi] : new \Data\Maybe\Data_Maybe_Just($mi);
                         }
                     } else {
                         $err = _cfn_at_key('bindingUsage', _cfn_at_key('maxUses', \is_int($muv) || \is_float($muv) ? _cfn_type_mismatch('nonnegative integral maxUses') : _cfn_type_mismatch('Number')));
@@ -954,33 +1314,41 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                         $err = _cfn_at_key('bindingUsage', _cfn_at_key('hasEscapingUseContext', _cfn_type_mismatch('Boolean')));
                         return null;
                     }
-                    $esc = new \Data\Maybe\Data_Maybe_Just($bo->hasEscapingUseContext);
+                    $esc = $bo->hasEscapingUseContext ? $ctx->justTrue : $ctx->justFalse;
                 }
                 $bu = new \Data\Maybe\Data_Maybe_Just((object) ['binding' => $binding, 'maxUses' => $maxUses, 'hasEscapingUseContext' => $esc]);
             }
             $vu = $nothing;
             if (isset($v->variableUse) && !_cfn_is_null($v->variableUse)) {
-                $e = null;
-                $vo = _cfn_obj($v->variableUse, $e);
-                if ($e !== null) {
-                    $err = _cfn_at_key('variableUse', $e);
-                    return null;
+                $vo = $v->variableUse;
+                if (!($vo instanceof \stdClass)) {
+                    $e = null;
+                    $vo = _cfn_obj($vo, $e);
+                    if ($e !== null) {
+                        $err = _cfn_at_key('variableUse', $e);
+                        return null;
+                    }
                 }
-                $bidv = _cfn_get($vo, 'bindingId', $e);
-                if ($e !== null) {
-                    $err = _cfn_at_key('variableUse', $e);
-                    return null;
-                }
-                $e2 = null;
-                $binding = _cfn_decode_binding_id($moduleName, $bidv, $e2);
-                if ($e2 !== null) {
-                    $err = _cfn_at_key('variableUse', _cfn_at_key('bindingId', $e2));
-                    return null;
+                if (isset($vo->bindingId) && \is_int($vo->bindingId) && $vo->bindingId >= 0 && $vo->bindingId <= 2147483647) {
+                    $binding = (object) ['moduleName' => $moduleName, 'bindingId' => $vo->bindingId];
+                } else {
+                    $e = null;
+                    $bidv = _cfn_get($vo, 'bindingId', $e);
+                    if ($e !== null) {
+                        $err = _cfn_at_key('variableUse', $e);
+                        return null;
+                    }
+                    $e2 = null;
+                    $binding = _cfn_decode_binding_id($moduleName, $bidv, $e2);
+                    if ($e2 !== null) {
+                        $err = _cfn_at_key('variableUse', _cfn_at_key('bindingId', $e2));
+                        return null;
+                    }
                 }
                 $llu = $nothing;
                 if (isset($vo->lastLocalUse) && !_cfn_is_null($vo->lastLocalUse)) {
                     if ($vo->lastLocalUse === true) {
-                        $llu = new \Data\Maybe\Data_Maybe_Just(true);
+                        $llu = $ctx->justTrue;
                     } elseif (\is_bool($vo->lastLocalUse)) {
                         $err = _cfn_at_key('variableUse', _cfn_at_key('lastLocalUse', _cfn_type_mismatch('lastLocalUse true or null')));
                         return null;
@@ -996,32 +1364,61 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
             }
         }
         return (object) [
-            'span' => $GLOBALS['PureScript_Backend_Optimizer_CoreFn_emptySpan'],
+            'span' => $ctx->emptySpan,
             'meta' => $meta,
             'type' => $type_,
             'sourceUsage' => $sourceUsage,
         ];
     }
 
-    function _cfn_decode_qualified($v, &$err) {
-        $o = _cfn_obj($v, $err);
-        if ($err !== null) return null;
-        $mn = \Data\Maybe\Data_Maybe_Nothing::$instance;
-        if (isset($o->moduleName) && !_cfn_is_null($o->moduleName)) {
-            $e = null;
-            $s = _cfn_mod_name($o->moduleName, $e);
-            if ($e !== null) {
-                $err = _cfn_at_key('moduleName', $e);
-                return null;
-            }
-            $mn = new \Data\Maybe\Data_Maybe_Just($s);
+    function _cfn_decode_qualified(_CfnCtx $ctx, $v, &$err) {
+        if ($v instanceof \stdClass) {
+            $o = $v;
+        } else {
+            $o = _cfn_obj($v, $err);
+            if ($err !== null) return null;
         }
-        $id = _cfn_get_str($o, 'identifier', $err);
-        if ($err !== null) return null;
+        $mn = $ctx->nothing;
+        if (isset($o->moduleName)) {
+            $mv = $o->moduleName;
+            if (\is_array($mv) && \array_is_list($mv)) {
+                $n = \count($mv);
+                $mnStr = null;
+                if ($n === 2 && \is_string($mv[0]) && \is_string($mv[1])) {
+                    $mnStr = $mv[0] . '.' . $mv[1];
+                } elseif ($n === 3 && \is_string($mv[0]) && \is_string($mv[1]) && \is_string($mv[2])) {
+                    $mnStr = $mv[0] . '.' . $mv[1] . '.' . $mv[2];
+                } elseif ($n === 1 && \is_string($mv[0])) {
+                    $mnStr = $mv[0];
+                } else {
+                    $e = null;
+                    $mnStr = _cfn_mod_name($mv, $e);
+                    if ($e !== null) {
+                        $err = _cfn_at_key('moduleName', $e);
+                        return null;
+                    }
+                }
+                $mn = $ctx->modJust[$mnStr] ?? ($ctx->modJust[$mnStr] = new \Data\Maybe\Data_Maybe_Just($mnStr));
+            } elseif (!_cfn_is_null($mv)) {
+                $e = null;
+                $s = _cfn_mod_name($mv, $e);
+                if ($e !== null) {
+                    $err = _cfn_at_key('moduleName', $e);
+                    return null;
+                }
+                $mn = $ctx->modJust[$s] ?? ($ctx->modJust[$s] = new \Data\Maybe\Data_Maybe_Just($s));
+            }
+        }
+        if (isset($o->identifier) && \is_string($o->identifier)) {
+            $id = $o->identifier;
+        } else {
+            $id = _cfn_get_str($o, 'identifier', $err);
+            if ($err !== null) return null;
+        }
         return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Qualified($mn, $id);
     }
 
-    function _cfn_decode_record_props(?string $modName, array $tt, bool $isExpr, $v, &$err): ?array {
+    function _cfn_decode_record_props(_CfnCtx $ctx, bool $isExpr, $v, &$err): ?array {
         $arr = _cfn_arr($v, $err);
         if ($err !== null) return null;
         $out = [];
@@ -1038,7 +1435,7 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                 $err = _cfn_at_index($i, $e);
                 return null;
             }
-            $val = $isExpr ? _cfn_decode_expr($modName, $tt, $pair[1], $e) : _cfn_decode_binder($modName, $tt, $pair[1], $e);
+            $val = $isExpr ? _cfn_decode_expr($ctx, $pair[1], $e) : _cfn_decode_binder($ctx, $pair[1], $e);
             if ($e !== null) {
                 $err = _cfn_at_index($i, $e);
                 return null;
@@ -1048,29 +1445,29 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         return $out;
     }
 
-    function _cfn_decode_literal(?string $modName, array $tt, bool $isExpr, $v, &$err) {
-        $o = _cfn_obj($v, $err);
+    function _cfn_decode_literal(_CfnCtx $ctx, bool $isExpr, $v, &$err) {
+        $o = $v instanceof \stdClass ? $v : _cfn_obj($v, $err);
         if ($err !== null) return null;
-        $typ = _cfn_get_str($o, 'literalType', $err);
+        $typ = (isset($o->literalType) && \is_string($o->literalType)) ? $o->literalType : _cfn_get_str($o, 'literalType', $err);
         if ($err !== null) return null;
         switch ($typ) {
             case 'IntLiteral':
-                $n = _cfn_get_int($o, 'value', $err);
+                $n = (isset($o->value) && \is_int($o->value) && $o->value >= -2147483648 && $o->value <= 2147483647) ? $o->value : _cfn_get_int($o, 'value', $err);
                 if ($err !== null) return null;
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitInt($n);
             case 'NumberLiteral':
-                $val = _cfn_get($o, 'value', $err);
+                $val = isset($o->value) ? $o->value : _cfn_get($o, 'value', $err);
                 if ($err !== null) return null;
                 if (\is_float($val)) $num = $val;
                 elseif (\is_int($val)) $num = (float) $val;
                 else { $err = _cfn_at_key('value', _cfn_type_mismatch('Number')); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitNumber($num);
             case 'StringLiteral':
-                $s = _cfn_get_str_lit($o, 'value', $err);
+                $s = (isset($o->value) && \is_string($o->value)) ? $o->value : _cfn_get_str_lit($o, 'value', $err);
                 if ($err !== null) return null;
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitString($s);
             case 'CharLiteral':
-                $s = _cfn_get_str($o, 'value', $err);
+                $s = (isset($o->value) && \is_string($o->value)) ? $o->value : _cfn_get_str($o, 'value', $err);
                 if ($err !== null) return null;
                 $len = \strlen($s);
                 if ($len === 1) {
@@ -1085,12 +1482,12 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                 $err = _cfn_type_mismatch('Char');
                 return null;
             case 'BooleanLiteral':
-                $val = _cfn_get($o, 'value', $err);
+                $val = isset($o->value) ? $o->value : _cfn_get($o, 'value', $err);
                 if ($err !== null) return null;
                 if (!\is_bool($val)) { $err = _cfn_at_key('value', _cfn_type_mismatch('Boolean')); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitBoolean($val);
             case 'ArrayLiteral':
-                $val = _cfn_get($o, 'value', $err);
+                $val = isset($o->value) ? $o->value : _cfn_get($o, 'value', $err);
                 if ($err !== null) return null;
                 $e = null;
                 $arr = _cfn_arr($val, $e);
@@ -1098,16 +1495,16 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                 $out = [];
                 $n = \count($arr);
                 for ($i = 0; $i < $n; $i++) {
-                    $el = $isExpr ? _cfn_decode_expr($modName, $tt, $arr[$i], $e) : _cfn_decode_binder($modName, $tt, $arr[$i], $e);
+                    $el = $isExpr ? _cfn_decode_expr($ctx, $arr[$i], $e) : _cfn_decode_binder($ctx, $arr[$i], $e);
                     if ($e !== null) { $err = _cfn_at_key('value', _cfn_at_index($i, $e)); return null; }
                     $out[] = $el;
                 }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitArray($out);
             case 'ObjectLiteral':
-                $val = _cfn_get($o, 'value', $err);
+                $val = isset($o->value) ? $o->value : _cfn_get($o, 'value', $err);
                 if ($err !== null) return null;
                 $e = null;
-                $props = _cfn_decode_record_props($modName, $tt, $isExpr, $val, $e);
+                $props = _cfn_decode_record_props($ctx, $isExpr, $val, $e);
                 if ($e !== null) { $err = _cfn_at_key('value', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_LitRecord($props);
             default:
@@ -1116,33 +1513,40 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         }
     }
 
-    function _cfn_decode_binder(?string $modName, array $tt, $v, &$err) {
-        $o = _cfn_obj($v, $err);
-        if ($err !== null) return null;
-        $av = _cfn_get($o, 'annotation', $err);
+    function _cfn_decode_binder(_CfnCtx $ctx, $v, &$err) {
+        $o = $v instanceof \stdClass ? $v : _cfn_obj($v, $err);
         if ($err !== null) return null;
         $e = null;
-        $ann = _cfn_decode_ann($modName, $tt, $av, $e);
-        if ($e !== null) { $err = _cfn_at_key('annotation', $e); return null; }
-        $typ = _cfn_get_str($o, 'binderType', $err);
+        $av = $o->annotation ?? null;
+        if ($av instanceof \stdClass && !isset($av->meta) && !isset($av->bindingUsage) && !isset($av->variableUse) && isset($av->type) && \is_int($av->type) && isset($ctx->plainAnn[$av->type])) {
+            $ann = $ctx->plainAnn[$av->type];
+        } else {
+            if ($av === null && !\property_exists($o, 'annotation')) {
+                $err = _cfn_at_key('annotation', _cfn_missing());
+                return null;
+            }
+            $ann = _cfn_decode_ann($ctx, $av, $e);
+            if ($e !== null) { $err = _cfn_at_key('annotation', $e); return null; }
+        }
+        $typ = (isset($o->binderType) && \is_string($o->binderType)) ? $o->binderType : _cfn_get_str($o, 'binderType', $err);
         if ($err !== null) return null;
         switch ($typ) {
             case 'NullBinder':
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_BinderNull($ann);
             case 'VarBinder':
-                $id = _cfn_get_str($o, 'identifier', $err);
+                $id = (isset($o->identifier) && \is_string($o->identifier)) ? $o->identifier : _cfn_get_str($o, 'identifier', $err);
                 if ($err !== null) return null;
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_BinderVar($ann, $id);
             case 'LiteralBinder':
-                $lv = _cfn_get($o, 'literal', $err);
+                $lv = isset($o->literal) ? $o->literal : _cfn_get($o, 'literal', $err);
                 if ($err !== null) return null;
-                $lit = _cfn_decode_literal($modName, $tt, false, $lv, $e);
+                $lit = _cfn_decode_literal($ctx, false, $lv, $e);
                 if ($e !== null) { $err = _cfn_at_key('literal', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_BinderLit($ann, $lit);
             case 'ConstructorBinder':
-                $tv = _cfn_get($o, 'typeName', $err);
+                $tv = isset($o->typeName) ? $o->typeName : _cfn_get($o, 'typeName', $err);
                 if ($err !== null) return null;
-                $tyn = _cfn_decode_qualified($tv, $e);
+                $tyn = _cfn_decode_qualified($ctx, $tv, $e);
                 if ($e !== null) { $err = _cfn_at_key('typeName', $e); return null; }
                 $cv = isset($o->name) ? $o->name : (isset($o->constructorName) ? $o->constructorName : null);
                 if ($cv === null && !\property_exists($o, 'name') && !\property_exists($o, 'constructorName')) {
@@ -1150,35 +1554,35 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                     return null;
                 }
                 $ckey = (\property_exists($o, 'name')) ? 'name' : 'constructorName';
-                $ctn = _cfn_decode_qualified($cv, $e);
+                $ctn = _cfn_decode_qualified($ctx, $cv, $e);
                 if ($e !== null) {
                     if ($ckey === 'name' && \property_exists($o, 'constructorName')) {
                         $e = null;
-                        $ctn = _cfn_decode_qualified($o->constructorName, $e);
+                        $ctn = _cfn_decode_qualified($ctx, $o->constructorName, $e);
                         if ($e !== null) { $err = _cfn_at_key('constructorName', $e); return null; }
                     } else {
                         $err = _cfn_at_key($ckey, $e);
                         return null;
                     }
                 }
-                $bv = _cfn_get($o, 'binders', $err);
+                $bv = isset($o->binders) ? $o->binders : _cfn_get($o, 'binders', $err);
                 if ($err !== null) return null;
                 $barr = _cfn_arr($bv, $e);
                 if ($e !== null) { $err = _cfn_at_key('binders', $e); return null; }
                 $binders = [];
                 $n = \count($barr);
                 for ($i = 0; $i < $n; $i++) {
-                    $b = _cfn_decode_binder($modName, $tt, $barr[$i], $e);
+                    $b = _cfn_decode_binder($ctx, $barr[$i], $e);
                     if ($e !== null) { $err = _cfn_at_key('binders', _cfn_at_index($i, $e)); return null; }
                     $binders[] = $b;
                 }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_BinderConstructor($ann, $tyn, $ctn, $binders);
             case 'NamedBinder':
-                $id = _cfn_get_str($o, 'identifier', $err);
+                $id = (isset($o->identifier) && \is_string($o->identifier)) ? $o->identifier : _cfn_get_str($o, 'identifier', $err);
                 if ($err !== null) return null;
-                $bv = _cfn_get($o, 'binder', $err);
+                $bv = isset($o->binder) ? $o->binder : _cfn_get($o, 'binder', $err);
                 if ($err !== null) return null;
-                $b = _cfn_decode_binder($modName, $tt, $bv, $e);
+                $b = _cfn_decode_binder($ctx, $bv, $e);
                 if ($e !== null) { $err = _cfn_at_key('binder', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_BinderNamed($ann, $id, $b);
             default:
@@ -1187,33 +1591,33 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         }
     }
 
-    function _cfn_decode_binding(?string $modName, array $tt, \stdClass $o, &$err) {
-        $av = _cfn_get($o, 'annotation', $err);
+    function _cfn_decode_binding(_CfnCtx $ctx, \stdClass $o, &$err) {
+        $av = isset($o->annotation) ? $o->annotation : _cfn_get($o, 'annotation', $err);
         if ($err !== null) return null;
         $e = null;
-        $ann = _cfn_decode_ann($modName, $tt, $av, $e);
+        $ann = _cfn_decode_ann($ctx, $av, $e);
         if ($e !== null) { $err = _cfn_at_key('annotation', $e); return null; }
-        $id = _cfn_get_str($o, 'identifier', $err);
+        $id = (isset($o->identifier) && \is_string($o->identifier)) ? $o->identifier : _cfn_get_str($o, 'identifier', $err);
         if ($err !== null) return null;
-        $ev = _cfn_get($o, 'expression', $err);
+        $ev = isset($o->expression) ? $o->expression : _cfn_get($o, 'expression', $err);
         if ($err !== null) return null;
-        $expr = _cfn_decode_expr($modName, $tt, $ev, $e);
+        $expr = _cfn_decode_expr($ctx, $ev, $e);
         if ($e !== null) { $err = _cfn_at_key('expression', $e); return null; }
         return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Binding($ann, $id, $expr);
     }
 
-    function _cfn_decode_bind(?string $modName, array $tt, $v, &$err) {
-        $o = _cfn_obj($v, $err);
+    function _cfn_decode_bind(_CfnCtx $ctx, $v, &$err) {
+        $o = $v instanceof \stdClass ? $v : _cfn_obj($v, $err);
         if ($err !== null) return null;
-        $typ = _cfn_get_str($o, 'bindType', $err);
+        $typ = (isset($o->bindType) && \is_string($o->bindType)) ? $o->bindType : _cfn_get_str($o, 'bindType', $err);
         if ($err !== null) return null;
         if ($typ === 'NonRec') {
-            $b = _cfn_decode_binding($modName, $tt, $o, $err);
+            $b = _cfn_decode_binding($ctx, $o, $err);
             if ($err !== null) return null;
             return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_NonRec($b);
         }
         if ($typ === 'Rec') {
-            $bv = _cfn_get($o, 'binds', $err);
+            $bv = isset($o->binds) ? $o->binds : _cfn_get($o, 'binds', $err);
             if ($err !== null) return null;
             $e = null;
             $arr = _cfn_arr($bv, $e);
@@ -1221,9 +1625,9 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
             $out = [];
             $n = \count($arr);
             for ($i = 0; $i < $n; $i++) {
-                $bo = _cfn_obj($arr[$i], $e);
+                $bo = $arr[$i] instanceof \stdClass ? $arr[$i] : _cfn_obj($arr[$i], $e);
                 if ($e !== null) { $err = _cfn_at_key('binds', _cfn_at_index($i, $e)); return null; }
-                $b = _cfn_decode_binding($modName, $tt, $bo, $e);
+                $b = _cfn_decode_binding($ctx, $bo, $e);
                 if ($e !== null) { $err = _cfn_at_key('binds', _cfn_at_index($i, $e)); return null; }
                 $out[] = $b;
             }
@@ -1233,18 +1637,23 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         return null;
     }
 
-    function _cfn_decode_expr(?string $modName, array $tt, $v, &$err) {
+    function _cfn_decode_expr(_CfnCtx $ctx, $v, &$err) {
         if (!($v instanceof \stdClass)) {
             $v = _cfn_obj($v, $err);
             if ($err !== null) return null;
         }
         $e = null;
-        if (!isset($v->annotation) && !\property_exists($v, 'annotation')) {
-            $err = _cfn_at_key('annotation', _cfn_missing());
-            return null;
+        $av = $v->annotation ?? null;
+        if ($av instanceof \stdClass && !isset($av->meta) && !isset($av->bindingUsage) && !isset($av->variableUse) && isset($av->type) && \is_int($av->type) && isset($ctx->plainAnn[$av->type])) {
+            $ann = $ctx->plainAnn[$av->type];
+        } else {
+            if ($av === null && !\property_exists($v, 'annotation')) {
+                $err = _cfn_at_key('annotation', _cfn_missing());
+                return null;
+            }
+            $ann = _cfn_decode_ann($ctx, $av, $e);
+            if ($e !== null) { $err = _cfn_at_key('annotation', $e); return null; }
         }
-        $ann = _cfn_decode_ann($modName, $tt, $v->annotation, $e);
-        if ($e !== null) { $err = _cfn_at_key('annotation', $e); return null; }
         if (isset($v->type) && \is_string($v->type)) {
             $typ = $v->type;
         } else {
@@ -1253,77 +1662,77 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         }
         switch ($typ) {
             case 'Var':
-                $vv = _cfn_get($v, 'value', $err);
+                $vv = isset($v->value) ? $v->value : _cfn_get($v, 'value', $err);
                 if ($err !== null) return null;
-                $q = _cfn_decode_qualified($vv, $e);
+                $q = _cfn_decode_qualified($ctx, $vv, $e);
                 if ($e !== null) { $err = _cfn_at_key('value', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprVar($ann, $q);
             case 'App':
-                $fnv = _cfn_get($v, 'abstraction', $err);
+                $fnv = isset($v->abstraction) ? $v->abstraction : _cfn_get($v, 'abstraction', $err);
                 if ($err !== null) return null;
-                $fn = _cfn_decode_expr($modName, $tt, $fnv, $e);
+                $fn = _cfn_decode_expr($ctx, $fnv, $e);
                 if ($e !== null) { $err = _cfn_at_key('abstraction', $e); return null; }
-                $argv = _cfn_get($v, 'argument', $err);
+                $argv = isset($v->argument) ? $v->argument : _cfn_get($v, 'argument', $err);
                 if ($err !== null) return null;
-                $arg = _cfn_decode_expr($modName, $tt, $argv, $e);
+                $arg = _cfn_decode_expr($ctx, $argv, $e);
                 if ($e !== null) { $err = _cfn_at_key('argument', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprApp($ann, $fn, $arg);
             case 'TypeApp':
-                $ev = _cfn_get($v, 'expression', $err);
+                $ev = isset($v->expression) ? $v->expression : _cfn_get($v, 'expression', $err);
                 if ($err !== null) return null;
-                $ex = _cfn_decode_expr($modName, $tt, $ev, $e);
+                $ex = _cfn_decode_expr($ctx, $ev, $e);
                 if ($e !== null) { $err = _cfn_at_key('expression', $e); return null; }
-                $tid = _cfn_get_int($v, 'typeArgument', $err);
+                $tid = (isset($v->typeArgument) && \is_int($v->typeArgument)) ? $v->typeArgument : _cfn_get_int($v, 'typeArgument', $err);
                 if ($err !== null) return null;
-                if (!isset($tt[$tid])) {
+                if ($tid < 0 || $tid >= $ctx->ttCount) {
                     $err = _cfn_type_mismatch('ExprTypeApp');
                     return null;
                 }
-                return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprTypeApp($ann, $ex, $tt[$tid]);
+                return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprTypeApp($ann, $ex, $ctx->tt[$tid]);
             case 'Abs':
-                $argName = _cfn_get_str($v, 'argument', $err);
+                $argName = (isset($v->argument) && \is_string($v->argument)) ? $v->argument : _cfn_get_str($v, 'argument', $err);
                 if ($err !== null) return null;
-                $bv = _cfn_get($v, 'body', $err);
+                $bv = isset($v->body) ? $v->body : _cfn_get($v, 'body', $err);
                 if ($err !== null) return null;
-                $body = _cfn_decode_expr($modName, $tt, $bv, $e);
+                $body = _cfn_decode_expr($ctx, $bv, $e);
                 if ($e !== null) { $err = _cfn_at_key('body', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprAbs($ann, $argName, $body);
             case 'Literal':
-                $vv = _cfn_get($v, 'value', $err);
+                $vv = isset($v->value) ? $v->value : _cfn_get($v, 'value', $err);
                 if ($err !== null) return null;
-                $lit = _cfn_decode_literal($modName, $tt, true, $vv, $e);
+                $lit = _cfn_decode_literal($ctx, true, $vv, $e);
                 if ($e !== null) { $err = _cfn_at_key('value', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprLit($ann, $lit);
             case 'Accessor':
-                $ev = _cfn_get($v, 'expression', $err);
+                $ev = isset($v->expression) ? $v->expression : _cfn_get($v, 'expression', $err);
                 if ($err !== null) return null;
-                $ex = _cfn_decode_expr($modName, $tt, $ev, $e);
+                $ex = _cfn_decode_expr($ctx, $ev, $e);
                 if ($e !== null) { $err = _cfn_at_key('expression', $e); return null; }
-                $fn = _cfn_get_str_lit($v, 'fieldName', $err);
+                $fn = (isset($v->fieldName) && \is_string($v->fieldName)) ? $v->fieldName : _cfn_get_str_lit($v, 'fieldName', $err);
                 if ($err !== null) return null;
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprAccessor($ann, $ex, $fn);
             case 'Case':
-                $csv = _cfn_get($v, 'caseExpressions', $err);
+                $csv = isset($v->caseExpressions) ? $v->caseExpressions : _cfn_get($v, 'caseExpressions', $err);
                 if ($err !== null) return null;
                 $csArr = _cfn_arr($csv, $e);
                 if ($e !== null) { $err = _cfn_at_key('caseExpressions', $e); return null; }
                 $cs = [];
                 $cn = \count($csArr);
                 for ($i = 0; $i < $cn; $i++) {
-                    $ce = _cfn_decode_expr($modName, $tt, $csArr[$i], $e);
+                    $ce = _cfn_decode_expr($ctx, $csArr[$i], $e);
                     if ($e !== null) { $err = _cfn_at_key('caseExpressions', _cfn_at_index($i, $e)); return null; }
                     $cs[] = $ce;
                 }
-                $casv = _cfn_get($v, 'caseAlternatives', $err);
+                $casv = isset($v->caseAlternatives) ? $v->caseAlternatives : _cfn_get($v, 'caseAlternatives', $err);
                 if ($err !== null) return null;
                 $casArr = _cfn_arr($casv, $e);
                 if ($e !== null) { $err = _cfn_at_key('caseAlternatives', $e); return null; }
                 $cas = [];
                 $an = \count($casArr);
                 for ($i = 0; $i < $an; $i++) {
-                    $ao = _cfn_obj($casArr[$i], $e);
+                    $ao = $casArr[$i] instanceof \stdClass ? $casArr[$i] : _cfn_obj($casArr[$i], $e);
                     if ($e !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, $e)); return null; }
-                    $bv = _cfn_get($ao, 'binders', $e);
+                    $bv = isset($ao->binders) ? $ao->binders : _cfn_get($ao, 'binders', $e);
                     if ($e !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, $e)); return null; }
                     $e2 = null;
                     $bArr = _cfn_arr($bv, $e2);
@@ -1331,31 +1740,31 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                     $binders = [];
                     $bn = \count($bArr);
                     for ($j = 0; $j < $bn; $j++) {
-                        $b = _cfn_decode_binder($modName, $tt, $bArr[$j], $e2);
+                        $b = _cfn_decode_binder($ctx, $bArr[$j], $e2);
                         if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('binders', _cfn_at_index($j, $e2)))); return null; }
                         $binders[] = $b;
                     }
-                    $gv = _cfn_get($ao, 'isGuarded', $e);
+                    $gv = isset($ao->isGuarded) ? $ao->isGuarded : _cfn_get($ao, 'isGuarded', $e);
                     if ($e !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, $e)); return null; }
                     if (!\is_bool($gv)) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('isGuarded', _cfn_type_mismatch('Boolean')))); return null; }
                     if ($gv) {
-                        $esv = _cfn_get($ao, 'expressions', $e);
+                        $esv = isset($ao->expressions) ? $ao->expressions : _cfn_get($ao, 'expressions', $e);
                         if ($e !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, $e)); return null; }
                         $gArr = _cfn_arr($esv, $e2);
                         if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', $e2))); return null; }
                         $guards = [];
                         $gn = \count($gArr);
                         for ($j = 0; $j < $gn; $j++) {
-                            $go = _cfn_obj($gArr[$j], $e2);
+                            $go = $gArr[$j] instanceof \stdClass ? $gArr[$j] : _cfn_obj($gArr[$j], $e2);
                             if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', _cfn_at_index($j, $e2)))); return null; }
-                            $ggv = _cfn_get($go, 'guard', $e2);
+                            $ggv = isset($go->guard) ? $go->guard : _cfn_get($go, 'guard', $e2);
                             if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', _cfn_at_index($j, $e2)))); return null; }
                             $e3 = null;
-                            $gExpr = _cfn_decode_expr($modName, $tt, $ggv, $e3);
+                            $gExpr = _cfn_decode_expr($ctx, $ggv, $e3);
                             if ($e3 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', _cfn_at_index($j, _cfn_at_key('guard', $e3))))); return null; }
-                            $gev = _cfn_get($go, 'expression', $e2);
+                            $gev = isset($go->expression) ? $go->expression : _cfn_get($go, 'expression', $e2);
                             if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', _cfn_at_index($j, $e2)))); return null; }
-                            $bExpr = _cfn_decode_expr($modName, $tt, $gev, $e3);
+                            $bExpr = _cfn_decode_expr($ctx, $gev, $e3);
                             if ($e3 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expressions', _cfn_at_index($j, _cfn_at_key('expression', $e3))))); return null; }
                             $guards[] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Guard($gExpr, $bExpr);
                         }
@@ -1364,9 +1773,9 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                             new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_Guarded($guards)
                         );
                     } else {
-                        $eev = _cfn_get($ao, 'expression', $e);
+                        $eev = isset($ao->expression) ? $ao->expression : _cfn_get($ao, 'expression', $e);
                         if ($e !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, $e)); return null; }
-                        $resExpr = _cfn_decode_expr($modName, $tt, $eev, $e2);
+                        $resExpr = _cfn_decode_expr($ctx, $eev, $e2);
                         if ($e2 !== null) { $err = _cfn_at_key('caseAlternatives', _cfn_at_index($i, _cfn_at_key('expression', $e2))); return null; }
                         $cas[] = new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_CaseAlternative(
                             $binders,
@@ -1376,34 +1785,34 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
                 }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprCase($ann, $cs, $cas);
             case 'Let':
-                $bsv = _cfn_get($v, 'binds', $err);
+                $bsv = isset($v->binds) ? $v->binds : _cfn_get($v, 'binds', $err);
                 if ($err !== null) return null;
                 $bsArr = _cfn_arr($bsv, $e);
                 if ($e !== null) { $err = _cfn_at_key('binds', $e); return null; }
                 $bs = [];
                 $bn = \count($bsArr);
                 for ($i = 0; $i < $bn; $i++) {
-                    $b = _cfn_decode_bind($modName, $tt, $bsArr[$i], $e);
+                    $b = _cfn_decode_bind($ctx, $bsArr[$i], $e);
                     if ($e !== null) { $err = _cfn_at_key('binds', _cfn_at_index($i, $e)); return null; }
                     $bs[] = $b;
                 }
-                $ev = _cfn_get($v, 'expression', $err);
+                $ev = isset($v->expression) ? $v->expression : _cfn_get($v, 'expression', $err);
                 if ($err !== null) return null;
-                $ex = _cfn_decode_expr($modName, $tt, $ev, $e);
+                $ex = _cfn_decode_expr($ctx, $ev, $e);
                 if ($e !== null) { $err = _cfn_at_key('expression', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprLet($ann, $bs, $ex);
             case 'ObjectUpdate':
-                $ev = _cfn_get($v, 'expression', $err);
+                $ev = isset($v->expression) ? $v->expression : _cfn_get($v, 'expression', $err);
                 if ($err !== null) return null;
-                $ex = _cfn_decode_expr($modName, $tt, $ev, $e);
+                $ex = _cfn_decode_expr($ctx, $ev, $e);
                 if ($e !== null) { $err = _cfn_at_key('expression', $e); return null; }
-                $uv = _cfn_get($v, 'updates', $err);
+                $uv = isset($v->updates) ? $v->updates : _cfn_get($v, 'updates', $err);
                 if ($err !== null) return null;
-                $us = _cfn_decode_record_props($modName, $tt, true, $uv, $e);
+                $us = _cfn_decode_record_props($ctx, true, $uv, $e);
                 if ($e !== null) { $err = _cfn_at_key('updates', $e); return null; }
                 return new \PureScript\Backend\Optimizer\CoreFn\PureScript_Backend_Optimizer_CoreFn_ExprUpdate($ann, $ex, $us);
             case 'Constructor':
-                $tyn = _cfn_get_str($v, 'typeName', $err);
+                $tyn = (isset($v->typeName) && \is_string($v->typeName)) ? $v->typeName : _cfn_get_str($v, 'typeName', $err);
                 if ($err !== null) return null;
                 $con = null;
                 if (isset($v->name) && \is_string($v->name)) {
@@ -1453,6 +1862,8 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
             if ($e !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('typeTable', $e));
         }
 
+        $ctx = new _CfnCtx($modName, $tt);
+
         $path = _cfn_get_str($o, 'modulePath', $err);
         if ($err !== null) return new \Data\Either\Data_Either_Left($err);
 
@@ -1472,7 +1883,7 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
             $iav = _cfn_get($io, 'annotation', $e);
             if ($e !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('imports', _cfn_at_index($i, $e)));
             $e2 = null;
-            $iann = _cfn_decode_ann($modName, $tt, $iav, $e2);
+            $iann = _cfn_decode_ann($ctx, $iav, $e2);
             if ($e2 !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('imports', _cfn_at_index($i, _cfn_at_key('annotation', $e2))));
             $imv = _cfn_get($io, 'moduleName', $e);
             if ($e !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('imports', _cfn_at_index($i, $e)));
@@ -1608,7 +2019,7 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
         $decls = [];
         $dn = \count($dArr);
         for ($i = 0; $i < $dn; $i++) {
-            $b = _cfn_decode_bind($modName, $tt, $dArr[$i], $e);
+            $b = _cfn_decode_bind($ctx, $dArr[$i], $e);
             if ($e !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('decls', _cfn_at_index($i, $e)));
             $decls[] = $b;
         }
@@ -1622,18 +2033,20 @@ if (!\function_exists(__NAMESPACE__ . '\\_cfn_decode_module')) {
             $foreignAnns = _cfn_obj($o->foreignAnnotations, $e);
             if ($e !== null) return new \Data\Either\Data_Either_Left(_cfn_at_key('foreignAnnotations', $e));
         }
-        $nothing = \Data\Maybe\Data_Maybe_Nothing::$instance;
+        $nothing = $ctx->nothing;
+        $ctx->modName = null;
         $foreignList = [];
         foreach ($foreignArr as $fid) {
             $ek = ($fid !== '' && ($fid[0] === "\0" || $fid[0] === "\x01")) ? "\x01" . $fid : $fid;
             if ($foreignAnns !== null && (isset($foreignAnns->$ek) || \property_exists($foreignAnns, $ek))) {
-                $fann = _cfn_decode_ann(null, $tt, $foreignAnns->$ek, $e);
+                $fann = _cfn_decode_ann($ctx, $foreignAnns->$ek, $e);
                 if ($e !== null) return new \Data\Either\Data_Either_Left($e);
                 $foreignList[] = new \Data\Tuple\Data_Tuple_Tuple($fid, $fann->type);
             } else {
                 $foreignList[] = new \Data\Tuple\Data_Tuple_Tuple($fid, $nothing);
             }
         }
+        $ctx->modName = $modName;
         $foreignMap = empty($foreignList)
             ? \Data\Map\Internal\Data_Map_Internal_Leaf::$instance
             : ($GLOBALS['Data_Map_Internal_fromFoldable'])($GLOBALS['Data_Ord_ordString'], $GLOBALS['Data_Foldable_foldableArray'], $foreignList);
@@ -1714,7 +2127,8 @@ $decodeArrayImpl = function ($fallback, $decoder, $arr) {
 
 $decodeAnnWithUsageImpl = function ($fallback, $moduleName, $typeTable, $path, $json) {
     $err = null;
-    $ann = _cfn_decode_ann($moduleName, $typeTable, $json, $err);
+    $ctx = new _CfnCtx($moduleName, $typeTable);
+    $ann = _cfn_decode_ann($ctx, $json, $err);
     if ($err !== null) {
         return new \Data\Either\Data_Either_Left($err);
     }
