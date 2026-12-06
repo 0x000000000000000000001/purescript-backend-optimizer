@@ -310,3 +310,29 @@ test("local specialization preserves each application and TypeApp result annotat
     "the specialized local prefix still awaits its second argument");
   assert.match(M.collectSpine(specializedCall).f_var.value1.value1, /^choose__/);
 });
+
+test("isStatic, mangleExpr and applyStaticArgs treat ExprTypeApp over globals as static", () => {
+  const typeApp = (expr, ty) => new C.ExprTypeApp(ann, expr, ty);
+  const staticGlobal = apply(typeApp(global("add"), C.Int.value), global("semiringInt"));
+  const dynamicLocal = apply(typeApp(local("add"), C.Int.value), global("semiringInt"));
+  assert.equal(M.isStatic(typeApp(global("add"), C.Int.value)), true);
+  assert.equal(M.isStatic(staticGlobal), true);
+  assert.equal(M.isStatic(typeApp(local("x"), C.Int.value)), false);
+  assert.equal(M.isStatic(dynamicLocal), false);
+  assert.equal(
+    M.mangleExpr(staticGlobal),
+    M.mangleExpr(apply(global("add"), global("semiringInt"))),
+    "erased TypeApp must not collapse static argument mangling to Unk",
+  );
+  // Specializing a higher-order function applied to `add @Int semiringInt` substitutes the static callback
+  // (keeping an unused placeholder parameter for normal args, and dropping the parameter for dict args).
+  const body = lambda("f", lambda("x", apply(local("f"), local("x"))));
+  const specNormal = M.applyStaticArgs([])([staticGlobal, local("x")])(body);
+  assert.ok(specNormal instanceof C.ExprAbs && specNormal.value1 === "f_unused");
+  assert.ok(specNormal.value2 instanceof C.ExprAbs && specNormal.value2.value1 === "x");
+  assert.ok(specNormal.value2.value2 instanceof C.ExprApp && specNormal.value2.value2.value1 instanceof C.ExprApp);
+
+  const specDict = M.applyStaticArgs([staticGlobal])([local("x")])(body);
+  assert.ok(specDict instanceof C.ExprAbs && specDict.value1 === "x");
+  assert.ok(specDict.value2 instanceof C.ExprApp && specDict.value2.value1 instanceof C.ExprApp);
+});

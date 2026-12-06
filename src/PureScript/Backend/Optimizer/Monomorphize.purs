@@ -32,6 +32,8 @@ module PureScript.Backend.Optimizer.Monomorphize
   , SpecializationReads
   , applyStaticArgs
   , normalizeInstantiation
+  , isStatic
+  , mangleExpr
   ) where
 
 import Prelude
@@ -117,6 +119,7 @@ isStatic = case _ of
   ExprVar _ (Qualified Nothing _) -> false
   ExprApp _ f arg -> isStatic f && isStatic arg
   ExprAccessor _ e _ -> isStatic e
+  ExprTypeApp _ e _ -> isStatic e
   -- We deliberately do NOT consider data values (literals, constructors) as static.
   -- Specializing on data values breaks recursive functions where the accumulator 
   -- changes (e.g. `foldl`), because PBO blindly substitutes the initial static value 
@@ -147,6 +150,7 @@ normalizeInstantiation info = info
     ExprVar ann _ -> annHasPhantom ann
     ExprApp ann f a -> annHasPhantom ann || exprHasPhantomRows f || exprHasPhantomRows a
     ExprAccessor ann e _ -> annHasPhantom ann || exprHasPhantomRows e
+    ExprTypeApp ann e t -> annHasPhantom ann || hasPhantomRows t || exprHasPhantomRows e
     _ -> false
 
   annHasPhantom (Ann a) = maybe false hasPhantomRows a.type
@@ -155,6 +159,7 @@ normalizeInstantiation info = info
     ExprVar ann q -> ExprVar (mapAnn erasePhantomRows ann) q
     ExprApp ann f a -> ExprApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows f) (stripStaticPhantomRows a)
     ExprAccessor ann e p -> ExprAccessor (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) p
+    ExprTypeApp ann e t -> ExprTypeApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) (erasePhantomRows t)
     other -> other
 
 hasPhantomRows :: ExprType -> Boolean
@@ -298,6 +303,7 @@ mangleExpr = case _ of
   ExprLit _ _ -> "LitUnk"
   ExprApp _ f arg -> "App_" <> mangleExpr f <> "_" <> mangleExpr arg
   ExprAccessor _ e prop -> "Acc_" <> prop <> "_" <> mangleExpr e
+  ExprTypeApp _ e _ -> mangleExpr e
   ExprConstructor _ _ (Ident c) _ -> "Ctor_" <> c
   _ -> "Unk"
 
