@@ -2030,9 +2030,12 @@ quote = go
       let body = quote ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
       let BackendAnalysis s2 = analysisOf body
       case Map.lookup level s2.usages of
-        Nothing | isDeadEliminableSem binding ->
+        Nothing | isDeadEliminableSem binding && (not s2.rewrite || not (mentionsLevel level body)) ->
           -- Keep the De Bruijn level slot contiguous via a 1-node placeholder so
           -- RewriteInline drops the dead binding cleanly without quoting `binding`.
+          -- Guard with `mentionsLevel` when `s2.rewrite` is set so an unexecuted
+          -- RewriteInline inside `body` (e.g. if `size > 2000` aborts optimize)
+          -- can never reference a replaced `PrimUndefined` binding.
           build ctx $ Let ident level (build ctx PrimUndefined) body
         _ ->
           build ctx $ Let ident level (quote (purely ctx) binding) body
@@ -2839,6 +2842,48 @@ isDeadEliminableSem = unwrapSemTyped >>> case _ of
   SemEffectPure _ -> true
   SemEffectDefer _ -> true
   _ -> false
+
+-- | Conservative syntactic check for references to `target`, including inside
+-- | pending `ExprRewrite` bindings whose usages are omitted from `s.usages`.
+mentionsLevel :: Level -> BackendExpr -> Boolean
+mentionsLevel target = go
+  where
+  go = case _ of
+    ExprSyntax (BackendAnalysis s) syn
+      | not s.rewrite -> Map.member target s.usages
+      | otherwise -> case syn of
+          Local _ lvl -> lvl == target
+          Let _ lvl a b -> go a || (lvl /= target && go b)
+          LetRec lvl bs b -> lvl /= target && (Foldable.any (go <<< snd) bs || go b)
+          Abs args b -> not (Foldable.any (eq target <<< snd) args) && go b
+          UncurriedAbs args b -> not (Foldable.any (eq target <<< snd) args) && go b
+          UncurriedEffectAbs args b -> not (Foldable.any (eq target <<< snd) args) && go b
+          EffectBind _ lvl a b -> go a || (lvl /= target && go b)
+          _ -> Foldable.any go syn
+    ExprRewrite _ rw -> case rw of
+      RewriteInline _ lvl a b -> go a || (lvl /= target && go b)
+      RewriteUncurry _ lvl args a b ->
+        (not (Foldable.any (eq target <<< snd) args) && go a) || (lvl /= target && go b)
+      RewriteStop _ -> false
+      RewriteUnpackOp _ lvl op b -> goUnpack op || (lvl /= target && go b)
+      RewriteDistBranchesLet _ lvl branches def b ->
+        Foldable.any (\(Pair c br) -> go c || go br) branches || go def || (lvl /= target && go b)
+      RewriteDistBranchesOp branches def op ->
+        Foldable.any (\(Pair c br) -> go c || go br) branches || go def || goDist op
+
+  goUnpack = case _ of
+    UnpackRecord props -> Foldable.any (\(Prop _ v) -> go v) props
+    UnpackUpdate a props -> go a || Foldable.any (\(Prop _ v) -> go v) props
+    UnpackArray arr -> Foldable.any go arr
+    UnpackData _ _ _ _ fields -> Foldable.any (go <<< snd) fields
+
+  goDist = case _ of
+    DistApp spine -> Foldable.any go spine
+    DistUncurriedApp spine -> Foldable.any go spine
+    DistAccessor _ -> false
+    DistPrimOp1 _ -> false
+    DistPrimOp2L _ rhs -> go rhs
+    DistPrimOp2R lhs _ -> go lhs
 
 unwrapBackendExpr :: BackendExpr -> BackendExpr
 unwrapBackendExpr expr@(ExprSyntax _ syn) = case syn of
