@@ -18,27 +18,78 @@ mod purust_text {
     use super::*;
     use std::rc::Rc;
     use purust_core::{mk_array, mk_bool, mk_int, Value};
+    use Purs_Data_Maybe::Maybe;
+    use Purs_PureScript_Backend_Optimizer_CoreFn::{
+        Bind, Binder, Binding, CaseAlternative, CaseGuard, ConstructorType, Expr, ExprType,
+        Guard, Import, Literal, Meta, Prop, Qualified,
+    };
 
     pub(super) type TC<'a> = Purs_Data_Argonaut_Core::PurustJsonCursor<'a>;
 
+    struct DecodeCtx<'a> {
+        module_name: &'a str,
+        table_tys: &'a [Rc<ExprType>],
+        table_vals: &'a [Value],
+        empty_span: Value,
+        nothing: Value,
+        maybe_nothing_rc: Rc<Maybe>,
+        meta_newtype: Value,
+        meta_tc_ctor: Value,
+        meta_foreign: Value,
+        meta_where: Value,
+        meta_synth_app: Value,
+        bool_true_just: Value,
+        bool_false_just: Value,
+        empty_array: Value,
+    }
+
+    impl<'a> DecodeCtx<'a> {
+        fn new(module_name: &'a str, table_tys: &'a [Rc<ExprType>], table_vals: &'a [Value]) -> Self {
+            let maybe_nothing_rc = Rc::new(Maybe::Nothing);
+            let nothing = Value::ClassShared(maybe_nothing_rc.clone());
+            let just = |v: Value| Value::ClassShared(Rc::new(Maybe::Just(v)));
+            let meta = |m: Meta| just(Value::ClassShared(Rc::new(m)));
+            Self {
+                module_name,
+                table_tys,
+                table_vals,
+                empty_span: Purs_PureScript_Backend_Optimizer_CoreFn::PureScript_Backend_Optimizer_CoreFn_emptySpan(),
+                nothing,
+                maybe_nothing_rc,
+                meta_newtype: meta(Meta::IsNewtype),
+                meta_tc_ctor: meta(Meta::IsTypeClassConstructor),
+                meta_foreign: meta(Meta::IsForeign),
+                meta_where: meta(Meta::IsWhere),
+                meta_synth_app: meta(Meta::IsSyntheticApp),
+                bool_true_just: just(mk_bool(true)),
+                bool_false_just: just(mk_bool(false)),
+                empty_array: mk_array(Vec::new()),
+            }
+        }
+
+        #[inline]
+        fn just(&self, value: Value) -> Value {
+            Value::ClassShared(Rc::new(Maybe::Just(value)))
+        }
+    }
+
+    #[inline]
     fn as_object(input: TC) -> Option<TC> { (input.kind() == b'{').then_some(input) }
+    #[inline]
     fn as_null(input: TC) -> bool { input.kind() == b'n' }
 
-    // fields(["key"]) is the dynamic form of the same lookup the generated
-    // cursor decoders use; a duplicate key resolves to its last spelling, and
-    // the ordinary parser's Object::insert_shared keeps the last value too.
+    #[inline]
     fn get_field<'a>(input: TC<'a>, key: &str) -> Option<TC<'a>> {
         let [value] = input.fields([key])?;
         value
     }
 
+    #[inline]
     fn as_text(input: TC) -> Option<String> {
-        match input.scalar("String")? {
-            Value::String(value) => Some(value),
-            _ => None,
-        }
+        input.as_str_cow().map(|s| s.into_owned())
     }
 
+    #[inline]
     fn as_number(input: TC) -> Option<f64> {
         match input.scalar("Number")? {
             Value::Number(value) => Some(value),
@@ -46,38 +97,64 @@ mod purust_text {
         }
     }
 
-    // Exactly Data.Int.fromNumber: finite, integral and within the Int range.
-    // The +2147483648 -> bottom rule belongs to decodeInt and stays there.
+    #[inline]
     fn as_integer(input: TC) -> Option<i64> {
-        let number = as_number(input)?;
-        (number.is_finite() && number.fract() == 0.0
-            && (-2147483648.0..=2147483647.0).contains(&number)).then_some(number as i64)
+        input.as_i64()
     }
 
-    fn as_index(input: TC) -> Option<usize> { usize::try_from(as_integer(input)?).ok() }
+    #[inline]
+    fn as_index(input: TC) -> Option<usize> { usize::try_from(input.as_i64()?).ok() }
 
+    #[inline]
     fn as_bool(input: TC) -> Option<bool> {
-        match input.scalar("Boolean")? {
-            Value::Bool(value) => Some(value),
+        match input.kind() {
+            b't' => Some(true),
+            b'f' => Some(false),
             _ => None,
         }
     }
 
+    #[inline]
     fn field_text(input: TC, key: &str) -> Option<String> { as_text(get_field(input, key)?) }
 
-    fn text_array(input: TC) -> Option<Vec<String>> { input.array()?.map(as_text).collect() }
+    fn text_array(input: TC) -> Option<Vec<String>> {
+        let items = input.array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(as_text(item)?);
+        }
+        Some(out)
+    }
 
     fn mk_strings(values: Vec<String>) -> Value {
         mk_array(values.into_iter().map(Value::String).collect())
     }
 
-    fn strings_value(input: TC) -> Option<Value> { Some(mk_strings(text_array(input)?)) }
+    fn strings_value(input: TC) -> Option<Value> {
+        let items = input.array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(Value::String(as_text(item)?));
+        }
+        Some(mk_array(out))
+    }
 
-    fn index_array(input: TC) -> Option<Vec<usize>> { input.array()?.map(as_index).collect() }
+    fn index_array(input: TC) -> Option<Vec<usize>> {
+        let items = input.array()?;
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(as_index(item)?);
+        }
+        Some(out)
+    }
 
     fn array_of<'a>(input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Value> {
         let items = input.array()?;
-        let mut decoded = Vec::with_capacity(items.len());
+        let len = items.len();
+        if len == 0 {
+            return Some(mk_array(Vec::new()));
+        }
+        let mut decoded = Vec::with_capacity(len);
         for item in items {
             decoded.push(decode(item)?);
         }
@@ -95,7 +172,16 @@ mod purust_text {
         }
     }
 
-    fn module_name(input: TC) -> Option<String> { Some(text_array(input)?.join(".")) }
+    fn module_name(input: TC) -> Option<String> {
+        let items = input.array()?;
+        let mut out = String::new();
+        for (i, item) in items.enumerate() {
+            if i > 0 { out.push('.'); }
+            let part = item.as_str_cow()?;
+            out.push_str(part.as_ref());
+        }
+        Some(out)
+    }
 
     mod purust_text_table {
         use super::*;
@@ -113,257 +199,328 @@ mod purust_text {
             Constrained(Vec<(Value, Vec<usize>)>, usize),
         }
 
-        fn scalar(tag: &str) -> Option<Ty> {
-            Some(match tag {
-                "Int" => Ty::Int, "Number" => Ty::Number, "String" => Ty::String,
-                "Char" => Ty::Char, "Boolean" => Ty::Boolean, "Unit" => Ty::Unit,
-                "Any" => Ty::Any, _ => return None,
-            })
+        struct ScalarTypes {
+            ty_int: Rc<Ty>,
+            ty_number: Rc<Ty>,
+            ty_string: Rc<Ty>,
+            ty_char: Rc<Ty>,
+            ty_boolean: Rc<Ty>,
+            ty_unit: Rc<Ty>,
+            ty_any: Rc<Ty>,
+            nothing_rc: Rc<Maybe>,
         }
 
-        fn decode_ref(input: TC) -> Option<Ref> {
+        impl ScalarTypes {
+            fn new() -> Self {
+                Self {
+                    ty_int: Rc::new(Ty::Int),
+                    ty_number: Rc::new(Ty::Number),
+                    ty_string: Rc::new(Ty::String),
+                    ty_char: Rc::new(Ty::Char),
+                    ty_boolean: Rc::new(Ty::Boolean),
+                    ty_unit: Rc::new(Ty::Unit),
+                    ty_any: Rc::new(Ty::Any),
+                    nothing_rc: Rc::new(Maybe::Nothing),
+                }
+            }
+            #[inline]
+            fn lookup(&self, tag: &str) -> Option<Rc<Ty>> {
+                Some(match tag {
+                    "Int" => self.ty_int.clone(),
+                    "Number" => self.ty_number.clone(),
+                    "String" => self.ty_string.clone(),
+                    "Char" => self.ty_char.clone(),
+                    "Boolean" => self.ty_boolean.clone(),
+                    "Unit" => self.ty_unit.clone(),
+                    "Any" => self.ty_any.clone(),
+                    _ => return None,
+                })
+            }
+        }
+
+        fn decode_ref(scalars: &ScalarTypes, input: TC) -> Option<Ref> {
             if input.kind() == b'"' {
-                return scalar(&as_text(input)?).map(|ty| Ref::Ready(Rc::new(ty)));
+                let s = input.as_str_cow()?;
+                return scalars.lookup(s.as_ref()).map(Ref::Ready);
             }
             if input.kind() != b'{' { return None; }
-            let tag = match get_field(input, "type") {
-                Some(value) => match as_text(value) {
-                    Some(tag) => tag,
-                    None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(field_text(input, "TypeVar")?)))),
-                },
-                None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(field_text(input, "TypeVar")?)))),
+            let mut f_type = None;
+            let mut f_type_var = None;
+            let mut f_fqn = None;
+            let mut f_args = None;
+            let mut f_constructor = None;
+            let mut f_ret = None;
+            let mut f_element = None;
+            let mut f_row = None;
+            let mut f_name = None;
+            let mut f_value = None;
+            let mut f_fields = None;
+            let mut f_tail = None;
+            let mut f_vars = None;
+            let mut f_body = None;
+            let mut f_constraints = None;
+            input.for_each_field(|k, v| match k {
+                "type" => if f_type.is_none() { f_type = Some(v); },
+                "TypeVar" => if f_type_var.is_none() { f_type_var = Some(v); },
+                "fqn" => if f_fqn.is_none() { f_fqn = Some(v); },
+                "args" => if f_args.is_none() { f_args = Some(v); },
+                "constructor" => if f_constructor.is_none() { f_constructor = Some(v); },
+                "ret" => if f_ret.is_none() { f_ret = Some(v); },
+                "element" => if f_element.is_none() { f_element = Some(v); },
+                "row" => if f_row.is_none() { f_row = Some(v); },
+                "name" => if f_name.is_none() { f_name = Some(v); },
+                "value" => if f_value.is_none() { f_value = Some(v); },
+                "fields" => if f_fields.is_none() { f_fields = Some(v); },
+                "tail" => if f_tail.is_none() { f_tail = Some(v); },
+                "vars" => if f_vars.is_none() { f_vars = Some(v); },
+                "body" => if f_body.is_none() { f_body = Some(v); },
+                "constraints" => if f_constraints.is_none() { f_constraints = Some(v); },
+                _ => {}
+            })?;
+            let tag_cow = match f_type.and_then(|v| v.as_str_cow()) {
+                Some(t) => t,
+                None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_type_var?)?)))),
             };
-            if let Some(ty) = scalar(&tag) { return Some(Ref::Ready(Rc::new(ty))); }
-            Some(match tag.as_str() {
+            let tag = tag_cow.as_ref();
+            if let Some(ty) = scalars.lookup(tag) { return Some(Ref::Ready(ty)); }
+            Some(match tag {
                 "Adt" => {
-                    let names = text_array(get_field(input, "fqn")?)?;
+                    let names = text_array(f_fqn?)?;
                     let name = names.join(".");
                     let fqn = mk_strings(names);
-                    Ref::Adt(name, fqn, index_array(get_field(input, "args")?)?)
+                    Ref::Adt(name, fqn, index_array(f_args?)?)
                 }
-                "TypeApp" => Ref::App(
-                    as_index(get_field(input, "constructor")?)?,
-                    index_array(get_field(input, "args")?)?,
-                ),
-                "Func" => Ref::Func(
-                    index_array(get_field(input, "args")?)?,
-                    as_index(get_field(input, "ret")?)?,
-                ),
-                "Array" => Ref::Array(as_index(get_field(input, "element")?)?),
-                "Record" => Ref::Record(as_index(get_field(input, "row")?)?),
-                "TypeVar" => Ref::Ready(Rc::new(Ty::TypeVar(field_text(input, "name")?))),
-                "TypeLevelString" => {
-                    Ref::Ready(Rc::new(Ty::TypeLevelString(field_text(input, "value")?)))
-                }
+                "TypeApp" => Ref::App(as_index(f_constructor?)?, index_array(f_args?)?),
+                "Func" => Ref::Func(index_array(f_args?)?, as_index(f_ret?)?),
+                "Array" => Ref::Array(as_index(f_element?)?),
+                "Record" => Ref::Record(as_index(f_row?)?),
+                "TypeVar" => Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_name?)?))),
+                "TypeLevelString" => Ref::Ready(Rc::new(Ty::TypeLevelString(as_text(f_value?)?))),
                 "Row" => {
-                    let mut fields = Vec::new();
-                    for item in get_field(input, "fields")?.array()? {
-                        fields.push((field_text(item, "label")?, as_index(get_field(item, "type")?)?));
+                    let items = f_fields?.array()?;
+                    let mut fields = Vec::with_capacity(items.len());
+                    for item in items {
+                        let [lbl, ty_f] = item.fields(["label", "type"])?;
+                        fields.push((as_text(lbl?)?, as_index(ty_f?)?));
                     }
-                    let tail = match get_field(input, "tail") {
+                    let tail = match f_tail {
                         None => None,
                         Some(value) if as_null(value) => None,
                         Some(value) => Some(as_index(value)?),
                     };
                     Ref::Row(fields, tail)
                 }
-                "ForAll" => Ref::ForAll(
-                    strings_value(get_field(input, "vars")?)?,
-                    as_index(get_field(input, "body")?)?,
-                ),
+                "ForAll" => Ref::ForAll(strings_value(f_vars?)?, as_index(f_body?)?),
                 "ConstrainedType" => {
-                    let mut constraints = Vec::new();
-                    for item in get_field(input, "constraints")?.array()? {
-                        constraints.push((
-                            strings_value(get_field(item, "fqn")?)?,
-                            index_array(get_field(item, "args")?)?,
-                        ));
+                    let items = f_constraints?.array()?;
+                    let mut constraints = Vec::with_capacity(items.len());
+                    for item in items {
+                        let [fqn_f, args_f] = item.fields(["fqn", "args"])?;
+                        constraints.push((strings_value(fqn_f?)?, index_array(args_f?)?));
                     }
-                    Ref::Constrained(constraints, as_index(get_field(input, "body")?)?)
+                    Ref::Constrained(constraints, as_index(f_body?)?)
                 }
                 _ => return None,
             })
         }
 
-        fn boxed(ty: Rc<Ty>) -> Value { Value::Class(Rc::new(ty)) }
+        #[inline]
+        fn boxed(ty: Rc<Ty>) -> Value { Value::ClassShared(ty) }
+        #[inline]
         fn tuple(first: Value, second: Value) -> Value {
-            Value::Class(Rc::new(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second))))
+            Value::ClassShared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second)))
         }
+        #[inline]
         fn get(rows: &[Option<Rc<Ty>>], index: usize) -> Option<Rc<Ty>> { rows.get(index)?.clone() }
         fn args(rows: &[Option<Rc<Ty>>], indices: &[usize]) -> Option<Value> {
-            Some(mk_array(indices.iter().map(|i| get(rows, *i).map(boxed)).collect::<Option<Vec<_>>>()?))
+            let mut out = Vec::with_capacity(indices.len());
+            for &i in indices {
+                out.push(boxed(get(rows, i)?));
+            }
+            Some(mk_array(out))
         }
 
-        fn resolve(reference: &Ref, rows: &[Option<Rc<Ty>>]) -> Option<Rc<Ty>> {
+        fn resolve(scalars: &ScalarTypes, reference: &Ref, rows: &[Option<Rc<Ty>>]) -> Option<Rc<Ty>> {
             Some(Rc::new(match reference {
                 Ref::Ready(ty) => return Some(ty.clone()),
-                Ref::Adt(name, fqn, indices) => {
-                    let args = args(rows, indices)?;
-                    Ty::ADT(name.clone(), fqn.clone(), args)
-                }
+                Ref::Adt(name, fqn, indices) => Ty::ADT(name.clone(), fqn.clone(), args(rows, indices)?),
                 Ref::App(constructor, indices) => Ty::TypeApp(get(rows, *constructor)?, args(rows, indices)?),
                 Ref::Func(indices, ret) => Ty::Func(args(rows, indices)?, get(rows, *ret)?),
                 Ref::Array(element) => Ty::Array(get(rows, *element)?),
                 Ref::Record(row) => Ty::Record(get(rows, *row)?),
                 Ref::Row(fields, tail) => {
-                    let fields = fields.iter().map(|(name, i)| Some(tuple(Value::String(name.clone()), boxed(get(rows, *i)?))))
-                        .collect::<Option<Vec<_>>>()?;
+                    let mut out = Vec::with_capacity(fields.len());
+                    for (name, i) in fields {
+                        out.push(tuple(Value::String(name.clone()), boxed(get(rows, *i)?)));
+                    }
                     let tail = match tail {
-                        None => Purs_Data_Maybe::Maybe::Nothing,
-                        Some(i) => Purs_Data_Maybe::Maybe::Just(boxed(get(rows, *i)?)),
+                        None => scalars.nothing_rc.clone(),
+                        Some(i) => Rc::new(Maybe::Just(boxed(get(rows, *i)?))),
                     };
-                    Ty::Row(mk_array(fields), Rc::new(tail))
+                    Ty::Row(mk_array(out), tail)
                 }
                 Ref::ForAll(vars, body) => Ty::ForAll(vars.clone(), get(rows, *body)?),
                 Ref::Constrained(constraints, body) => {
-                    let constraints = constraints.iter().map(|(fqn, indices)| Some(tuple(fqn.clone(), args(rows, indices)?)))
-                        .collect::<Option<Vec<_>>>()?;
-                    Ty::ConstrainedType(mk_array(constraints), get(rows, *body)?)
+                    let mut out = Vec::with_capacity(constraints.len());
+                    for (fqn, indices) in constraints {
+                        out.push(tuple(fqn.clone(), args(rows, indices)?));
+                    }
+                    Ty::ConstrainedType(mk_array(out), get(rows, *body)?)
                 }
             }))
         }
 
-        // Resolve ordinary, well-formed acyclic tables in ascending settlement
-        // order; cycles and missing references decline to the validated
-        // PureScript implementation. Returns the boxed table rows.
-        pub(super) fn decode(input: TC) -> Option<Value> {
-            let refs = input.array()?.map(decode_ref).collect::<Option<Vec<_>>>()?;
-            let mut rows = vec![None; refs.len()];
+        pub(super) fn decode(input: TC) -> Option<(Vec<Rc<Ty>>, Vec<Value>)> {
+            let scalars = ScalarTypes::new();
+            let items = input.array()?;
+            let mut refs = Vec::with_capacity(items.len());
+            for item in items {
+                refs.push(decode_ref(&scalars, item)?);
+            }
+            let mut rows: Vec<Option<Rc<Ty>>> = vec![None; refs.len()];
             let mut pending: Vec<usize> = (0..refs.len()).collect();
             while !pending.is_empty() {
                 let before = pending.len();
-                pending.retain(|i| match resolve(&refs[*i], &rows) {
-                    Some(ty) => { rows[*i] = Some(ty); false }
+                pending.retain(|&i| match resolve(&scalars, &refs[i], &rows) {
+                    Some(ty) => { rows[i] = Some(ty); false }
                     None => true,
                 });
                 if pending.len() == before { return None; }
             }
-            Some(mk_array(rows.into_iter().map(|ty| boxed(ty.unwrap())).collect()))
+            let mut tys = Vec::with_capacity(rows.len());
+            let mut vals = Vec::with_capacity(rows.len());
+            for r in rows {
+                let ty = r.unwrap();
+                vals.push(boxed(ty.clone()));
+                tys.push(ty);
+            }
+            Some((tys, vals))
         }
     }
 
     mod purust_text_ann {
         use super::*;
-        use Purs_Data_Maybe::Maybe;
-        use Purs_PureScript_Backend_Optimizer_CoreFn::{ConstructorType, Meta};
-
-        fn maybe(value: Option<Value>) -> Value {
-            let payload = match value {
-                Some(value) => Maybe::Just(value),
-                None => Maybe::Nothing,
-            };
-            Value::Class(Rc::new(Rc::new(payload)))
-        }
-
-        fn meta(meta: Meta) -> Value { Value::Class(Rc::new(Rc::new(meta))) }
 
         fn constructor_type(input: TC) -> Option<ConstructorType> {
-            match as_text(input)?.as_str() {
+            let s = input.as_str_cow()?;
+            match s.as_ref() {
                 "ProductType" => Some(ConstructorType::ProductType),
                 "SumType" => Some(ConstructorType::SumType),
                 _ => None,
             }
         }
 
-        // decodeArray decodeIdent: one decodeString per element, in order.
-        fn identifiers(input: TC) -> Option<Value> {
-            if input.kind() != b'[' { return None; }
-            Some(mk_array(text_array(input)?.into_iter().map(Value::String).collect()))
-        }
-
-        fn decode_meta(input: TC) -> Option<Value> {
-            let tag = get_field(input, "metaType")?;
-            if tag.string_eq("IsConstructor")? {
-                let constructor = constructor_type(get_field(input, "constructorType")?)?;
-                let identifiers = identifiers(get_field(input, "identifiers")?)?;
-                Some(meta(Meta::IsConstructor(constructor, identifiers)))
-            } else if tag.string_eq("IsNewtype")? {
-                Some(meta(Meta::IsNewtype))
-            } else if tag.string_eq("IsTypeClassConstructor")? {
-                Some(meta(Meta::IsTypeClassConstructor))
-            } else if tag.string_eq("IsForeign")? {
-                Some(meta(Meta::IsForeign))
-            } else if tag.string_eq("IsWhere")? {
-                Some(meta(Meta::IsWhere))
-            } else if tag.string_eq("IsSyntheticApp")? {
-                Some(meta(Meta::IsSyntheticApp))
-            } else {
-                None
+        fn decode_meta(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            let mut f_meta_type = None;
+            let mut f_ctor_type = None;
+            let mut f_idents = None;
+            input.for_each_field(|k, v| match k {
+                "metaType" => if f_meta_type.is_none() { f_meta_type = Some(v); },
+                "constructorType" => if f_ctor_type.is_none() { f_ctor_type = Some(v); },
+                "identifiers" => if f_idents.is_none() { f_idents = Some(v); },
+                _ => {}
+            })?;
+            let tag_cow = f_meta_type?.as_str_cow()?;
+            match tag_cow.as_ref() {
+                "IsConstructor" => {
+                    let constructor = constructor_type(f_ctor_type?)?;
+                    let idents_tc = f_idents?;
+                    if idents_tc.kind() != b'[' { return None; }
+                    let identifiers = strings_value(idents_tc)?;
+                    Some(ctx.just(Value::ClassShared(Rc::new(Meta::IsConstructor(constructor, identifiers)))))
+                }
+                "IsNewtype" => Some(ctx.meta_newtype.clone()),
+                "IsTypeClassConstructor" => Some(ctx.meta_tc_ctor.clone()),
+                "IsForeign" => Some(ctx.meta_foreign.clone()),
+                "IsWhere" => Some(ctx.meta_where.clone()),
+                "IsSyntheticApp" => Some(ctx.meta_synth_app.clone()),
+                _ => None,
             }
         }
 
-        // decodeInt + Array.index for Ann.type: +2147483648 is the Int bottom
-        // and therefore indexes Nothing, negatives and out-of-range indexes are
-        // Nothing too, and every other number that decodeInt rejects declines.
-        fn decode_type(table: &Value, input: TC) -> Option<Value> {
-            let number = as_number(input)?;
+        #[inline]
+        fn decode_type(ctx: &DecodeCtx, input: TC) -> Option<Value> {
             let index = if let Some(int) = as_integer(input) {
-                if int < 0 { return Some(maybe(None)); }
+                if int < 0 { return Some(ctx.nothing.clone()); }
                 int as usize
-            } else if number == 2147483648.0 {
-                return Some(maybe(None));
             } else {
+                let number = as_number(input)?;
+                if number == 2147483648.0 { return Some(ctx.nothing.clone()); }
                 return None;
             };
-            if !table.is_array() { return None; }
-            if index < table.array_len() {
-                Some(maybe(Some(table.array_get(index))))
+            if let Some(entry) = ctx.table_vals.get(index) {
+                Some(ctx.just(entry.clone()))
             } else {
-                Some(maybe(None))
+                Some(ctx.nothing.clone())
             }
         }
 
-        // decodeSourceBindingId: a nonnegative identifier produced by fromNumber.
-        fn decode_binding_id(module: &str, input: TC) -> Option<Value> {
+        #[inline]
+        fn decode_binding_id(ctx: &DecodeCtx, input: TC) -> Option<Value> {
             let binding_id = as_integer(input)?;
             if binding_id < 0 { return None; }
             Some(Value::Record_bindingId_moduleName(perceus_ptr::PerceusPtr::new(
                 purust_core::Record_bindingId_moduleName {
-                    moduleName: Some(Value::String(module.to_owned())),
+                    moduleName: Some(Value::String(ctx.module_name.to_owned())),
                     bindingId: Some(mk_int(binding_id)),
                 })))
         }
 
-        // decodeUsageBound: a finite nonnegative integer is Just when it fits in
-        // Int, Nothing when it is only known to be larger, and an error otherwise.
-        fn decode_max_uses(value: Option<TC>) -> Option<Value> {
+        fn decode_max_uses(ctx: &DecodeCtx, value: Option<TC>) -> Option<Value> {
             match value {
-                None => Some(maybe(None)),
-                Some(value) if as_null(value) => Some(maybe(None)),
+                None => Some(ctx.nothing.clone()),
+                Some(value) if as_null(value) => Some(ctx.nothing.clone()),
                 Some(value) => {
+                    if let Some(int) = as_integer(value) {
+                        if int < 0 { return None; }
+                        return Some(ctx.just(mk_int(int)));
+                    }
                     let number = as_number(value)?;
                     if !(number.is_finite() && number >= 0.0 && number.fract() == 0.0) {
                         return None;
                     }
-                    Some(maybe(as_integer(value).map(mk_int)))
+                    Some(ctx.nothing.clone())
                 }
             }
         }
 
-        fn decode_escaping_use_context(value: Option<TC>) -> Option<Value> {
+        #[inline]
+        fn decode_escaping_use_context(ctx: &DecodeCtx, value: Option<TC>) -> Option<Value> {
             match value {
-                None => Some(maybe(None)),
-                Some(value) if as_null(value) => Some(maybe(None)),
-                Some(value) => as_bool(value).map(|flag| maybe(Some(mk_bool(flag)))),
+                None => Some(ctx.nothing.clone()),
+                Some(value) if as_null(value) => Some(ctx.nothing.clone()),
+                Some(value) => match as_bool(value)? {
+                    true => Some(ctx.bool_true_just.clone()),
+                    false => Some(ctx.bool_false_just.clone()),
+                },
             }
         }
 
-        // decodeLastLocalUse: null is Nothing, true is Just true, false is an error.
-        fn decode_last_local_use(value: Option<TC>) -> Option<Value> {
+        #[inline]
+        fn decode_last_local_use(ctx: &DecodeCtx, value: Option<TC>) -> Option<Value> {
             match value {
-                None => Some(maybe(None)),
-                Some(value) if as_null(value) => Some(maybe(None)),
+                None => Some(ctx.nothing.clone()),
+                Some(value) if as_null(value) => Some(ctx.nothing.clone()),
                 Some(value) => match as_bool(value) {
-                    Some(true) => Some(maybe(Some(mk_bool(true)))),
+                    Some(true) => Some(ctx.bool_true_just.clone()),
                     _ => None,
                 },
             }
         }
 
-        fn decode_binding_usage(module: &str, input: TC) -> Option<Value> {
-            let binding = decode_binding_id(module, get_field(input, "bindingId")?)?;
-            let max_uses = decode_max_uses(get_field(input, "maxUses"))?;
-            let escaping = decode_escaping_use_context(get_field(input, "hasEscapingUseContext"))?;
+        fn decode_binding_usage(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            let mut f_bid = None;
+            let mut f_max = None;
+            let mut f_esc = None;
+            input.for_each_field(|k, v| match k {
+                "bindingId" => if f_bid.is_none() { f_bid = Some(v); },
+                "maxUses" => if f_max.is_none() { f_max = Some(v); },
+                "hasEscapingUseContext" => if f_esc.is_none() { f_esc = Some(v); },
+                _ => {}
+            })?;
+            let binding = decode_binding_id(ctx, f_bid?)?;
+            let max_uses = decode_max_uses(ctx, f_max)?;
+            let escaping = decode_escaping_use_context(ctx, f_esc)?;
             Some(Value::Record_binding_hasEscapingUseContext_maxUses(perceus_ptr::PerceusPtr::new(
                 purust_core::Record_binding_hasEscapingUseContext_maxUses {
                     binding: Some(binding),
@@ -372,9 +529,16 @@ mod purust_text {
                 })))
         }
 
-        fn decode_variable_use(module: &str, input: TC) -> Option<Value> {
-            let binding = decode_binding_id(module, get_field(input, "bindingId")?)?;
-            let last_local_use = decode_last_local_use(get_field(input, "lastLocalUse"))?;
+        fn decode_variable_use(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            let mut f_bid = None;
+            let mut f_llu = None;
+            input.for_each_field(|k, v| match k {
+                "bindingId" => if f_bid.is_none() { f_bid = Some(v); },
+                "lastLocalUse" => if f_llu.is_none() { f_llu = Some(v); },
+                _ => {}
+            })?;
+            let binding = decode_binding_id(ctx, f_bid?)?;
+            let last_local_use = decode_last_local_use(ctx, f_llu)?;
             Some(Value::Record_binding_lastLocalUse(perceus_ptr::PerceusPtr::new(
                 purust_core::Record_binding_lastLocalUse {
                     binding: Some(binding),
@@ -382,134 +546,138 @@ mod purust_text {
                 })))
         }
 
-        // getFieldOptional': an absent or null field is Maybe Nothing and is
-        // never decoded; anything else must decode or the whole fast path declines.
-        fn optional<'a>(value: Option<TC<'a>>, decode: impl Fn(TC<'a>) -> Option<Value>) -> Option<Option<Value>> {
-            match value {
-                None => Some(None),
-                Some(value) if as_null(value) => Some(None),
-                Some(value) => decode(value).map(Some),
-            }
-        }
-
-        fn decode_inner(with_usage: bool, module: &str, table: &Value, input: TC) -> Option<Value> {
-            if input.kind() != b'{' { return None; }
-            let meta = optional(get_field(input, "meta"), decode_meta)?;
-            let type_value = match get_field(input, "type") {
-                None => maybe(None),
-                Some(value) if as_null(value) => maybe(None),
-                Some(value) => decode_type(table, value)?,
+        fn decode_inner(with_usage: bool, ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            let mut f_meta = None;
+            let mut f_type = None;
+            let mut f_bu = None;
+            let mut f_vu = None;
+            input.for_each_field(|k, v| match k {
+                "meta" => if f_meta.is_none() { f_meta = Some(v); },
+                "type" => if f_type.is_none() { f_type = Some(v); },
+                "bindingUsage" => if with_usage && f_bu.is_none() { f_bu = Some(v); },
+                "variableUse" => if with_usage && f_vu.is_none() { f_vu = Some(v); },
+                _ => {}
+            })?;
+            let meta = match f_meta {
+                None => ctx.nothing.clone(),
+                Some(v) if as_null(v) => ctx.nothing.clone(),
+                Some(v) => decode_meta(ctx, v)?,
+            };
+            let type_value = match f_type {
+                None => ctx.nothing.clone(),
+                Some(v) if as_null(v) => ctx.nothing.clone(),
+                Some(v) => decode_type(ctx, v)?,
             };
             let source_usage = if with_usage {
-                let binding_usage = optional(get_field(input, "bindingUsage"), |value| decode_binding_usage(module, value))?;
-                let variable_use = optional(get_field(input, "variableUse"), |value| decode_variable_use(module, value))?;
-                match (binding_usage, variable_use) {
-                    (None, None) => maybe(None),
-                    (binding_usage, variable_use) => maybe(Some(Value::Record_bindingUsage_variableUse(
+                let bu = match f_bu {
+                    None => None,
+                    Some(v) if as_null(v) => None,
+                    Some(v) => Some(decode_binding_usage(ctx, v)?),
+                };
+                let vu = match f_vu {
+                    None => None,
+                    Some(v) if as_null(v) => None,
+                    Some(v) => Some(decode_variable_use(ctx, v)?),
+                };
+                match (bu, vu) {
+                    (None, None) => ctx.nothing.clone(),
+                    (bu, vu) => ctx.just(Value::Record_bindingUsage_variableUse(
                         perceus_ptr::PerceusPtr::new(purust_core::Record_bindingUsage_variableUse {
-                            bindingUsage: Some(maybe(binding_usage)),
-                            variableUse: Some(maybe(variable_use)),
-                        })))),
+                            bindingUsage: Some(match bu { Some(x) => ctx.just(x), None => ctx.nothing.clone() }),
+                            variableUse: Some(match vu { Some(x) => ctx.just(x), None => ctx.nothing.clone() }),
+                        }))),
                 }
             } else {
-                maybe(None)
+                ctx.nothing.clone()
             };
             Some(Value::Record_meta_sourceUsage_span_type_kw(perceus_ptr::PerceusPtr::new(
                 purust_core::Record_meta_sourceUsage_span_type_kw {
-                    span: Some(Purs_PureScript_Backend_Optimizer_CoreFn::PureScript_Backend_Optimizer_CoreFn_emptySpan()),
-                    meta: Some(maybe(meta)),
+                    span: Some(ctx.empty_span.clone()),
+                    meta: Some(meta),
                     type_kw: Some(type_value),
                     sourceUsage: Some(source_usage),
                 })))
         }
 
-        pub(super) fn decode(module: &str, table: &Value, input: TC) -> Option<Value> {
-            decode_inner(true, module, table, input)
+        #[inline]
+        pub(super) fn decode(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            decode_inner(true, ctx, input)
         }
 
-        // decodeAnn: same meta/type/span as decodeAnnWithUsage, but the
-        // bindingUsage and variableUse fields are never read. Foreign
-        // annotations use this path and the validated decoder ignores the same
-        // fields for them.
-        pub(super) fn decode_plain(table: &Value, input: TC) -> Option<Value> {
-            decode_inner(false, "", table, input)
+        pub(super) fn decode_plain(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            decode_inner(false, ctx, input)
         }
     }
 
     mod purust_text_module {
         use super::*;
-        use Purs_Data_Maybe::Maybe;
-        use Purs_PureScript_Backend_Optimizer_CoreFn::{
-            Bind, Binder, Binding, CaseAlternative, CaseGuard, Expr, ExprType,
-            Guard, Import, Literal, Prop, Qualified,
-        };
 
-        fn maybe_nothing() -> Value { Value::Class(Rc::new(Rc::new(Maybe::Nothing))) }
+        #[inline]
+        fn box_expr(node: Rc<Expr>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_binder(node: Rc<Binder>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_bind(node: Rc<Bind>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_binding(node: Rc<Binding>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_guard(node: Rc<Guard>) -> Value { Value::ClassShared(node) }
+        #[inline]
+        fn box_prop(node: Prop) -> Value { Value::ClassShared(Rc::new(node)) }
+        #[inline]
+        fn box_import(node: Import) -> Value { Value::ClassShared(Rc::new(node)) }
 
-        fn box_expr(node: Rc<Expr>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_binder(node: Rc<Binder>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_bind(node: Rc<Bind>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_binding(node: Rc<Binding>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_guard(node: Rc<Guard>) -> Value { Value::Class(Rc::new(node)) }
-        fn box_prop(node: Prop) -> Value { Value::Class(Rc::new(Rc::new(node))) }
-        fn box_import(node: Import) -> Value { Value::Class(Rc::new(Rc::new(node))) }
-
-        fn table_entry(table: &Value, id: i64) -> Option<Value> {
-            if id < 0 { return None; }
-            let index = id as usize;
-            if index >= table.array_len() { return None; }
-            Some(table.array_get(index))
-        }
-
-        fn ann(module: &str, table: &Value, input: TC) -> Option<Value> {
-            super::purust_text_ann::decode(module, table, get_field(input, "annotation")?)
-        }
-
-        fn qualified(input: TC) -> Option<Rc<Qualified>> {
-            if input.kind() != b'{' { return None; }
-            let module_name = match get_field(input, "moduleName") {
-                None => None,
-                Some(value) if as_null(value) => None,
-                Some(value) => Some(module_name(value)?),
+        fn qualified(ctx: &DecodeCtx, input: TC) -> Option<Rc<Qualified>> {
+            let mut f_mod = None;
+            let mut f_id = None;
+            input.for_each_field(|k, v| match k {
+                "moduleName" => if f_mod.is_none() { f_mod = Some(v); },
+                "identifier" => if f_id.is_none() { f_id = Some(v); },
+                _ => {}
+            })?;
+            let module_rc = match f_mod {
+                None => ctx.maybe_nothing_rc.clone(),
+                Some(value) if as_null(value) => ctx.maybe_nothing_rc.clone(),
+                Some(value) => Rc::new(Maybe::Just(Value::String(module_name(value)?))),
             };
-            let identifier = as_text(get_field(input, "identifier")?)?;
-            let module_name = match module_name {
-                Some(name) => Maybe::Just(Value::String(name)),
-                None => Maybe::Nothing,
-            };
-            Some(Rc::new(Qualified::Qualified(Rc::new(module_name), Value::String(identifier))))
+            let identifier = as_text(f_id?)?;
+            Some(Rc::new(Qualified::Qualified(module_rc, Value::String(identifier))))
         }
 
-        fn literal<'a>(input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Rc<Literal>> {
-            let obj = as_object(input)?;
-            let tag = get_field(obj, "literalType")?;
-            let node = if tag.string_eq("IntLiteral")? {
-                Literal::LitInt(as_integer(get_field(obj, "value")?)?)
-            } else if tag.string_eq("NumberLiteral")? {
-                Literal::LitNumber(as_number(get_field(obj, "value")?)?)
-            } else if tag.string_eq("StringLiteral")? {
-                Literal::LitString(as_text(get_field(obj, "value")?)?)
-            } else if tag.string_eq("CharLiteral")? {
-                let text = as_text(get_field(obj, "value")?)?;
-                let mut units = text.chars();
-                let character = units.next()?;
-                if units.next().is_some() { return None; }
-                Literal::LitChar(character)
-            } else if tag.string_eq("BooleanLiteral")? {
-                Literal::LitBoolean(as_bool(get_field(obj, "value")?)?)
-            } else if tag.string_eq("ArrayLiteral")? {
-                Literal::LitArray(array_of(get_field(obj, "value")?, decode)?)
-            } else if tag.string_eq("ObjectLiteral")? {
-                Literal::LitRecord(record(get_field(obj, "value")?, decode)?)
-            } else {
-                return None;
+        fn literal<'a>(ctx: &DecodeCtx, input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Rc<Literal>> {
+            let mut f_tag = None;
+            let mut f_val = None;
+            input.for_each_field(|k, v| match k {
+                "literalType" => if f_tag.is_none() { f_tag = Some(v); },
+                "value" => if f_val.is_none() { f_val = Some(v); },
+                _ => {}
+            })?;
+            let tag_cow = f_tag?.as_str_cow()?;
+            let val = f_val?;
+            let node = match tag_cow.as_ref() {
+                "IntLiteral" => Literal::LitInt(as_integer(val)?),
+                "NumberLiteral" => Literal::LitNumber(as_number(val)?),
+                "StringLiteral" => Literal::LitString(as_text(val)?),
+                "CharLiteral" => {
+                    let text = val.as_str_cow()?;
+                    let mut units = text.chars();
+                    let character = units.next()?;
+                    if units.next().is_some() { return None; }
+                    Literal::LitChar(character)
+                }
+                "BooleanLiteral" => Literal::LitBoolean(as_bool(val)?),
+                "ArrayLiteral" => Literal::LitArray(array_of(val, decode)?),
+                "ObjectLiteral" => Literal::LitRecord(record(ctx, val, decode)?),
+                _ => return None,
             };
             Some(Rc::new(node))
         }
 
-        fn record<'a>(input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Value> {
+        fn record<'a>(ctx: &DecodeCtx, input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Value> {
             let items = input.array()?;
+            if items.len() == 0 { return Some(ctx.empty_array.clone()); }
             let mut props = Vec::with_capacity(items.len());
             for item in items {
                 let mut pair = item.array()?;
@@ -521,179 +689,292 @@ mod purust_text {
             Some(mk_array(props))
         }
 
-        fn binder<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Rc<Binder>> {
-            let obj = as_object(input)?;
-            let annotation = ann(module, table, obj)?;
-            let tag = get_field(obj, "binderType")?;
-            let node = if tag.string_eq("NullBinder")? {
-                Binder::BinderNull(annotation)
-            } else if tag.string_eq("VarBinder")? {
-                Binder::BinderVar(annotation, field_text(obj, "identifier")?)
-            } else if tag.string_eq("LiteralBinder")? {
-                let literal = literal(get_field(obj, "literal")?, &|inner| boxed_binder(module, table, inner))?;
-                Binder::BinderLit(annotation, literal)
-            } else if tag.string_eq("ConstructorBinder")? {
-                let type_name = qualified(get_field(obj, "typeName")?)?;
-                let constructor = match get_field(obj, "name") {
-                    Some(name) => match qualified(name) {
-                        Some(constructor) => constructor,
-                        None => qualified(get_field(obj, "constructorName")?)?,
-                    },
-                    None => qualified(get_field(obj, "constructorName")?)?,
-                };
-                let binders = array_of(get_field(obj, "binders")?, &|inner| boxed_binder(module, table, inner))?;
-                Binder::BinderConstructor(annotation, type_name, constructor, binders)
-            } else if tag.string_eq("NamedBinder")? {
-                let identifier = field_text(obj, "identifier")?;
-                let binder = binder(module, table, get_field(obj, "binder")?)?;
-                Binder::BinderNamed(annotation, identifier, binder)
-            } else {
-                return None;
+        fn binder<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Rc<Binder>> {
+            let mut f_ann = None;
+            let mut f_tag = None;
+            let mut f_ident = None;
+            let mut f_lit = None;
+            let mut f_type_name = None;
+            let mut f_name = None;
+            let mut f_ctor_name = None;
+            let mut f_binders = None;
+            let mut f_binder = None;
+            input.for_each_field(|k, v| match k {
+                "annotation" => if f_ann.is_none() { f_ann = Some(v); },
+                "binderType" => if f_tag.is_none() { f_tag = Some(v); },
+                "identifier" => if f_ident.is_none() { f_ident = Some(v); },
+                "literal" => if f_lit.is_none() { f_lit = Some(v); },
+                "typeName" => if f_type_name.is_none() { f_type_name = Some(v); },
+                "name" => if f_name.is_none() { f_name = Some(v); },
+                "constructorName" => if f_ctor_name.is_none() { f_ctor_name = Some(v); },
+                "binders" => if f_binders.is_none() { f_binders = Some(v); },
+                "binder" => if f_binder.is_none() { f_binder = Some(v); },
+                _ => {}
+            })?;
+            let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
+            let tag_cow = f_tag?.as_str_cow()?;
+            let node = match tag_cow.as_ref() {
+                "NullBinder" => Binder::BinderNull(annotation),
+                "VarBinder" => Binder::BinderVar(annotation, as_text(f_ident?)?),
+                "LiteralBinder" => {
+                    let literal = literal(ctx, f_lit?, &|inner| boxed_binder(ctx, inner))?;
+                    Binder::BinderLit(annotation, literal)
+                }
+                "ConstructorBinder" => {
+                    let type_name = qualified(ctx, f_type_name?)?;
+                    let constructor = match f_name {
+                        Some(name) => match qualified(ctx, name) {
+                            Some(constructor) => constructor,
+                            None => qualified(ctx, f_ctor_name?)?,
+                        },
+                        None => qualified(ctx, f_ctor_name?)?,
+                    };
+                    let binders = array_of(f_binders?, &|inner| boxed_binder(ctx, inner))?;
+                    Binder::BinderConstructor(annotation, type_name, constructor, binders)
+                }
+                "NamedBinder" => {
+                    let identifier = as_text(f_ident?)?;
+                    let inner = binder(ctx, f_binder?)?;
+                    Binder::BinderNamed(annotation, identifier, inner)
+                }
+                _ => return None,
             };
             Some(Rc::new(node))
         }
 
-        fn boxed_binder(module: &str, table: &Value, input: TC) -> Option<Value> {
-            Some(box_binder(binder(module, table, input)?))
+        #[inline]
+        fn boxed_binder(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            Some(box_binder(binder(ctx, input)?))
         }
 
-        fn expr<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Rc<Expr>> {
-            let obj = as_object(input)?;
-            let annotation = ann(module, table, obj)?;
-            let tag = get_field(obj, "type")?;
-            let node = if tag.string_eq("Var")? {
-                Expr::ExprVar(annotation, qualified(get_field(obj, "value")?)?)
-            } else if tag.string_eq("Literal")? {
-                let literal = literal(get_field(obj, "value")?, &|inner| boxed_expr(module, table, inner))?;
-                Expr::ExprLit(annotation, literal)
-            } else if tag.string_eq("Constructor")? {
-                let type_name = field_text(obj, "typeName")?;
-                let constructor = match get_field(obj, "name") {
-                    Some(name) => match as_text(name) {
-                        Some(constructor) => constructor,
-                        None => field_text(obj, "constructorName")?,
-                    },
-                    None => field_text(obj, "constructorName")?,
-                };
-                let fields = match get_field(obj, "fields") {
-                    Some(fields) => match text_array(fields) {
-                        Some(fields) => mk_strings(fields),
-                        None => mk_strings(text_array(get_field(obj, "fieldNames")?)?),
-                    },
-                    None => mk_strings(text_array(get_field(obj, "fieldNames")?)?),
-                };
-                Expr::ExprConstructor(annotation, type_name, constructor, fields)
-            } else if tag.string_eq("Accessor")? {
-                let expression = expr(module, table, get_field(obj, "expression")?)?;
-                let field = as_text(get_field(obj, "fieldName")?)?;
-                Expr::ExprAccessor(annotation, expression, field)
-            } else if tag.string_eq("ObjectUpdate")? {
-                let expression = expr(module, table, get_field(obj, "expression")?)?;
-                let updates = record(get_field(obj, "updates")?, &|inner| boxed_expr(module, table, inner))?;
-                Expr::ExprUpdate(annotation, expression, updates)
-            } else if tag.string_eq("Abs")? {
-                let argument = field_text(obj, "argument")?;
-                let body = expr(module, table, get_field(obj, "body")?)?;
-                Expr::ExprAbs(annotation, argument, body)
-            } else if tag.string_eq("App")? {
-                let abstraction = expr(module, table, get_field(obj, "abstraction")?)?;
-                let argument = expr(module, table, get_field(obj, "argument")?)?;
-                Expr::ExprApp(annotation, abstraction, argument)
-            } else if tag.string_eq("TypeApp")? {
-                let expression = expr(module, table, get_field(obj, "expression")?)?;
-                let type_argument = as_integer(get_field(obj, "typeArgument")?)?;
-                let entry = table_entry(table, type_argument)?;
-                // Type-table entries are shared owners, erased unsized by the
-                // generator and nested by legacy Class boxes; the helper reads
-                // both forms.
-                let ty = entry.unwrap_class_shared::<ExprType>();
-                Expr::ExprTypeApp(annotation, expression, ty)
-            } else if tag.string_eq("Case")? {
-                let expressions = array_of(get_field(obj, "caseExpressions")?, &|inner| boxed_expr(module, table, inner))?;
-                let alternatives = array_of(get_field(obj, "caseAlternatives")?, &|inner| boxed_alternative(module, table, inner))?;
-                Expr::ExprCase(annotation, expressions, alternatives)
-            } else if tag.string_eq("Let")? {
-                let binds = array_of(get_field(obj, "binds")?, &|inner| boxed_bind(module, table, inner))?;
-                let body = expr(module, table, get_field(obj, "expression")?)?;
-                Expr::ExprLet(annotation, binds, body)
-            } else {
-                return None;
+        fn expr<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Rc<Expr>> {
+            let mut f_ann = None;
+            let mut f_type = None;
+            let mut f_value = None;
+            let mut f_abstraction = None;
+            let mut f_argument = None;
+            let mut f_expression = None;
+            let mut f_field_name = None;
+            let mut f_body = None;
+            let mut f_binds = None;
+            let mut f_case_exprs = None;
+            let mut f_case_alts = None;
+            let mut f_type_arg = None;
+            let mut f_type_name = None;
+            let mut f_name = None;
+            let mut f_ctor_name = None;
+            let mut f_fields = None;
+            let mut f_field_names = None;
+            let mut f_updates = None;
+            input.for_each_field(|k, v| match k {
+                "annotation" => if f_ann.is_none() { f_ann = Some(v); },
+                "type" => if f_type.is_none() { f_type = Some(v); },
+                "value" => if f_value.is_none() { f_value = Some(v); },
+                "abstraction" => if f_abstraction.is_none() { f_abstraction = Some(v); },
+                "argument" => if f_argument.is_none() { f_argument = Some(v); },
+                "expression" => if f_expression.is_none() { f_expression = Some(v); },
+                "fieldName" => if f_field_name.is_none() { f_field_name = Some(v); },
+                "body" => if f_body.is_none() { f_body = Some(v); },
+                "binds" => if f_binds.is_none() { f_binds = Some(v); },
+                "caseExpressions" => if f_case_exprs.is_none() { f_case_exprs = Some(v); },
+                "caseAlternatives" => if f_case_alts.is_none() { f_case_alts = Some(v); },
+                "typeArgument" => if f_type_arg.is_none() { f_type_arg = Some(v); },
+                "typeName" => if f_type_name.is_none() { f_type_name = Some(v); },
+                "name" => if f_name.is_none() { f_name = Some(v); },
+                "constructorName" => if f_ctor_name.is_none() { f_ctor_name = Some(v); },
+                "fields" => if f_fields.is_none() { f_fields = Some(v); },
+                "fieldNames" => if f_field_names.is_none() { f_field_names = Some(v); },
+                "updates" => if f_updates.is_none() { f_updates = Some(v); },
+                _ => {}
+            })?;
+            let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
+            let tag_cow = f_type?.as_str_cow()?;
+            let node = match tag_cow.as_ref() {
+                "Var" => Expr::ExprVar(annotation, qualified(ctx, f_value?)?),
+                "App" => {
+                    let abstraction = expr(ctx, f_abstraction?)?;
+                    let argument = expr(ctx, f_argument?)?;
+                    Expr::ExprApp(annotation, abstraction, argument)
+                }
+                "TypeApp" => {
+                    let expression = expr(ctx, f_expression?)?;
+                    let type_argument = as_integer(f_type_arg?)?;
+                    if type_argument < 0 { return None; }
+                    let ty = ctx.table_tys.get(type_argument as usize)?.clone();
+                    Expr::ExprTypeApp(annotation, expression, ty)
+                }
+                "Abs" => {
+                    let argument = as_text(f_argument?)?;
+                    let body = expr(ctx, f_body?)?;
+                    Expr::ExprAbs(annotation, argument, body)
+                }
+                "Literal" => {
+                    let literal = literal(ctx, f_value?, &|inner| boxed_expr(ctx, inner))?;
+                    Expr::ExprLit(annotation, literal)
+                }
+                "Accessor" => {
+                    let expression = expr(ctx, f_expression?)?;
+                    let field = as_text(f_field_name?)?;
+                    Expr::ExprAccessor(annotation, expression, field)
+                }
+                "Case" => {
+                    let expressions = array_of(f_case_exprs?, &|inner| boxed_expr(ctx, inner))?;
+                    let alternatives = array_of(f_case_alts?, &|inner| boxed_alternative(ctx, inner))?;
+                    Expr::ExprCase(annotation, expressions, alternatives)
+                }
+                "Let" => {
+                    let binds = array_of(f_binds?, &|inner| boxed_bind(ctx, inner))?;
+                    let body = expr(ctx, f_expression?)?;
+                    Expr::ExprLet(annotation, binds, body)
+                }
+                "Constructor" => {
+                    let type_name = as_text(f_type_name?)?;
+                    let constructor = match f_name {
+                        Some(name) => match as_text(name) {
+                            Some(constructor) => constructor,
+                            None => as_text(f_ctor_name?)?,
+                        },
+                        None => as_text(f_ctor_name?)?,
+                    };
+                    let fields = match f_fields {
+                        Some(fields) => match strings_value(fields) {
+                            Some(fields) => fields,
+                            None => strings_value(f_field_names?)?,
+                        },
+                        None => strings_value(f_field_names?)?,
+                    };
+                    Expr::ExprConstructor(annotation, type_name, constructor, fields)
+                }
+                "ObjectUpdate" => {
+                    let expression = expr(ctx, f_expression?)?;
+                    let updates = record(ctx, f_updates?, &|inner| boxed_expr(ctx, inner))?;
+                    Expr::ExprUpdate(annotation, expression, updates)
+                }
+                _ => return None,
             };
             Some(Rc::new(node))
         }
 
-        fn boxed_expr(module: &str, table: &Value, input: TC) -> Option<Value> {
-            Some(box_expr(expr(module, table, input)?))
+        #[inline]
+        fn boxed_expr(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            Some(box_expr(expr(ctx, input)?))
         }
 
-        fn alternative<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Rc<CaseAlternative>> {
-            let obj = as_object(input)?;
-            let binders = array_of(get_field(obj, "binders")?, &|inner| boxed_binder(module, table, inner))?;
-            let guarded = as_bool(get_field(obj, "isGuarded")?)?;
+        fn alternative<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Rc<CaseAlternative>> {
+            let mut f_binders = None;
+            let mut f_guarded = None;
+            let mut f_exprs = None;
+            let mut f_expr = None;
+            input.for_each_field(|k, v| match k {
+                "binders" => if f_binders.is_none() { f_binders = Some(v); },
+                "isGuarded" => if f_guarded.is_none() { f_guarded = Some(v); },
+                "expressions" => if f_exprs.is_none() { f_exprs = Some(v); },
+                "expression" => if f_expr.is_none() { f_expr = Some(v); },
+                _ => {}
+            })?;
+            let binders = array_of(f_binders?, &|inner| boxed_binder(ctx, inner))?;
+            let guarded = as_bool(f_guarded?)?;
             let result = if guarded {
-                let expressions = array_of(get_field(obj, "expressions")?, &|inner| boxed_guard(module, table, inner))?;
+                let expressions = array_of(f_exprs?, &|inner| boxed_guard(ctx, inner))?;
                 CaseGuard::Guarded(expressions)
             } else {
-                CaseGuard::Unconditional(expr(module, table, get_field(obj, "expression")?)?)
+                CaseGuard::Unconditional(expr(ctx, f_expr?)?)
             };
             Some(Rc::new(CaseAlternative::CaseAlternative(binders, Rc::new(result))))
         }
 
-        fn boxed_alternative(module: &str, table: &Value, input: TC) -> Option<Value> {
-            Some(box_alternative(alternative(module, table, input)?))
+        #[inline]
+        fn boxed_alternative(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            Some(box_alternative(alternative(ctx, input)?))
         }
 
-        fn guard<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Rc<Guard>> {
-            let obj = as_object(input)?;
-            let condition = expr(module, table, get_field(obj, "guard")?)?;
-            let result = expr(module, table, get_field(obj, "expression")?)?;
+        fn guard<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Rc<Guard>> {
+            let mut f_guard = None;
+            let mut f_expr = None;
+            input.for_each_field(|k, v| match k {
+                "guard" => if f_guard.is_none() { f_guard = Some(v); },
+                "expression" => if f_expr.is_none() { f_expr = Some(v); },
+                _ => {}
+            })?;
+            let condition = expr(ctx, f_guard?)?;
+            let result = expr(ctx, f_expr?)?;
             Some(Rc::new(Guard::Guard(condition, result)))
         }
 
-        fn boxed_guard(module: &str, table: &Value, input: TC) -> Option<Value> {
-            Some(box_guard(guard(module, table, input)?))
+        #[inline]
+        fn boxed_guard(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            Some(box_guard(guard(ctx, input)?))
         }
 
-        fn bind<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Rc<Bind>> {
-            let obj = as_object(input)?;
-            let tag = get_field(obj, "bindType")?;
-            let node = if tag.string_eq("NonRec")? {
-                Bind::NonRec(binding(module, table, obj)?)
-            } else if tag.string_eq("Rec")? {
-                let items = get_field(obj, "binds")?.array()?;
-                let mut binds = Vec::with_capacity(items.len());
-                for item in items {
-                    binds.push(box_binding(binding(module, table, as_object(item)?)?));
+        fn bind<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Rc<Bind>> {
+            let mut f_tag = None;
+            let mut f_binds = None;
+            let mut f_ann = None;
+            let mut f_ident = None;
+            let mut f_expr = None;
+            input.for_each_field(|k, v| match k {
+                "bindType" => if f_tag.is_none() { f_tag = Some(v); },
+                "binds" => if f_binds.is_none() { f_binds = Some(v); },
+                "annotation" => if f_ann.is_none() { f_ann = Some(v); },
+                "identifier" => if f_ident.is_none() { f_ident = Some(v); },
+                "expression" => if f_expr.is_none() { f_expr = Some(v); },
+                _ => {}
+            })?;
+            let tag_cow = f_tag?.as_str_cow()?;
+            let node = match tag_cow.as_ref() {
+                "NonRec" => {
+                    let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
+                    let identifier = as_text(f_ident?)?;
+                    let expression = expr(ctx, f_expr?)?;
+                    Bind::NonRec(Rc::new(Binding::Binding(annotation, identifier, expression)))
                 }
-                Bind::Rec(mk_array(binds))
-            } else {
-                return None;
+                "Rec" => {
+                    let items = f_binds?.array()?;
+                    let mut binds = Vec::with_capacity(items.len());
+                    for item in items {
+                        binds.push(box_binding(binding(ctx, item)?));
+                    }
+                    Bind::Rec(mk_array(binds))
+                }
+                _ => return None,
             };
             Some(Rc::new(node))
         }
 
-        fn boxed_bind(module: &str, table: &Value, input: TC) -> Option<Value> {
-            Some(box_bind(bind(module, table, input)?))
+        #[inline]
+        fn boxed_bind(ctx: &DecodeCtx, input: TC) -> Option<Value> {
+            Some(box_bind(bind(ctx, input)?))
         }
 
-        fn binding<'a>(module: &str, table: &Value, obj: TC<'a>) -> Option<Rc<Binding>> {
-            let annotation = ann(module, table, obj)?;
-            let identifier = field_text(obj, "identifier")?;
-            let expression = expr(module, table, get_field(obj, "expression")?)?;
+        fn binding<'a>(ctx: &DecodeCtx, obj: TC<'a>) -> Option<Rc<Binding>> {
+            let mut f_ann = None;
+            let mut f_ident = None;
+            let mut f_expr = None;
+            obj.for_each_field(|k, v| match k {
+                "annotation" => if f_ann.is_none() { f_ann = Some(v); },
+                "identifier" => if f_ident.is_none() { f_ident = Some(v); },
+                "expression" => if f_expr.is_none() { f_expr = Some(v); },
+                _ => {}
+            })?;
+            let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
+            let identifier = as_text(f_ident?)?;
+            let expression = expr(ctx, f_expr?)?;
             Some(Rc::new(Binding::Binding(annotation, identifier, expression)))
         }
 
-        fn import<'a>(module: &str, table: &Value, input: TC<'a>) -> Option<Value> {
-            let obj = as_object(input)?;
-            let annotation = ann(module, table, obj)?;
-            let name = module_name(get_field(obj, "moduleName")?)?;
+        fn import<'a>(ctx: &DecodeCtx, input: TC<'a>) -> Option<Value> {
+            let mut f_ann = None;
+            let mut f_mod = None;
+            input.for_each_field(|k, v| match k {
+                "annotation" => if f_ann.is_none() { f_ann = Some(v); },
+                "moduleName" => if f_mod.is_none() { f_mod = Some(v); },
+                _ => {}
+            })?;
+            let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
+            let name = module_name(f_mod?)?;
             Some(box_import(Import::Import(annotation, name)))
         }
 
-        // Cold structures (re-exports, comments, data and class declarations)
-        // keep their validated generated decoders. Materializing only these
-        // subtrees cannot change the success value: materialize rebuilds the
-        // same boxed representation the ordinary parser would have built.
         fn cold(value: Rc<Purs_Data_Either::Either>) -> Option<Value> {
             match value.as_ref() {
                 Purs_Data_Either::Either::Right(payload) => Some(payload.clone()),
@@ -721,9 +1002,6 @@ mod purust_text {
             cold(Purs_PureScript_Backend_Optimizer_CoreFn_Json::PureScript_Backend_Optimizer_CoreFn_Json_decodeClassDecl(table.clone(), json))
         }
 
-        // Cold coupling: two positions per module, and the Argonaut Tuple Int
-        // Int instance has subtle acceptance rules. Keep its generated decoder
-        // and decline so the fallback owns every span error.
         fn source_span(path: &str, input: TC) -> Option<Value> {
             let json = input.materialize()?;
             let decoded = Purs_PureScript_Backend_Optimizer_CoreFn_Json::PureScript_Backend_Optimizer_CoreFn_Json_decodeSourceSpan(path.to_owned(), json);
@@ -734,36 +1012,35 @@ mod purust_text {
         }
 
         fn module_prime(name: &str, root: TC) -> Option<Value> {
-            let table = match get_field(root, "typeTable") {
-                None => mk_array(Vec::new()),
-                Some(value) if as_null(value) => mk_array(Vec::new()),
+            let (table_tys, table_vals) = match get_field(root, "typeTable") {
+                None => (Vec::new(), Vec::new()),
+                Some(value) if as_null(value) => (Vec::new(), Vec::new()),
                 Some(value) => super::purust_text_table::decode(value)?,
             };
+            let ctx = DecodeCtx::new(name, &table_tys, &table_vals);
+            let table_val = mk_array(table_vals.clone());
             let path = field_text(root, "modulePath")?;
             let span = source_span(&path, get_field(root, "sourceSpan")?)?;
-            let imports = array_of(get_field(root, "imports")?, &|value| import(name, &table, value))?;
-            let exports = array_of(get_field(root, "exports")?, &|value| as_text(value).map(Value::String))?;
+            let imports = array_of(get_field(root, "imports")?, &|value| import(&ctx, value))?;
+            let exports = strings_value(get_field(root, "exports")?)?;
             let re_exports = re_exports(get_field(root, "reExports")?)?;
-            let data_decls = optional_array(get_field(root, "dataDecls"), &|value| data_decl(&table, value))?;
-            let class_decls = optional_array(get_field(root, "classDecls"), &|value| class_decl(&table, value))?;
-            let decls = array_of(get_field(root, "decls")?, &|value| boxed_bind(name, &table, value))?;
+            let data_decls = optional_array(get_field(root, "dataDecls"), &|value| data_decl(&table_val, value))?;
+            let class_decls = optional_array(get_field(root, "classDecls"), &|value| class_decl(&table_val, value))?;
+            let decls = array_of(get_field(root, "decls")?, &|value| boxed_bind(&ctx, value))?;
             let foreign_idents = text_array(get_field(root, "foreign")?)?;
             let foreign_annotations = match get_field(root, "foreignAnnotations") {
                 None => None,
                 Some(value) if as_null(value) => None,
-                // decodeModule' reads the field with decodeJObject before any
-                // per-ident lookup, so a non-object shape is an error even when
-                // the foreign list is empty. Decline to the validated decoder.
                 Some(value) => Some(as_object(value)?),
             };
             let mut foreign_list = Vec::with_capacity(foreign_idents.len());
             for ident in foreign_idents {
                 let type_value = match foreign_annotations.and_then(|annotations| get_field(annotations, &ident)) {
-                    Some(annotation) => super::purust_text_ann::decode_plain(&table, annotation)?.get_type_kw(),
-                    None => maybe_nothing(),
+                    Some(annotation) => super::purust_text_ann::decode_plain(&ctx, annotation)?.get_type_kw(),
+                    None => ctx.nothing.clone(),
                 };
-                foreign_list.push(Value::Class(Rc::new(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
-                    Value::String(ident), type_value)))));
+                foreign_list.push(Value::ClassShared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
+                    Value::String(ident), type_value))));
             }
             let foreign = Purs_Data_Map_Internal::Data_Map_Internal_fromFoldable(
                 Purs_Data_Ord::Data_Ord_ordString(),
@@ -783,7 +1060,7 @@ mod purust_text {
                         dataDecls: Some(data_decls),
                         classDecls: Some(class_decls),
                         decls: Some(decls),
-                        foreign: Some(Value::Class(Rc::new(foreign))),
+                        foreign: Some(Value::ClassShared(foreign)),
                         comments: Some(comments),
                         ..Default::default()
                     })))
@@ -796,10 +1073,6 @@ mod purust_text {
         }
     }
 
-    // Success path only: any native decline returns None and the caller calls
-    // the PureScript fallback, so syntax errors, decode errors and validation
-    // errors keep the exact parseModulePS value and precedence. Validation
-    // still runs exactly once on the native module and its Left is reused.
     pub(super) fn parse(
         text: &str,
         validate: &Func1<Value, Rc<Purs_Data_Either::Either>>,

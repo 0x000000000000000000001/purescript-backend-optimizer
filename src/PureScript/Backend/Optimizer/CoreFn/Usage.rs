@@ -19,47 +19,38 @@ enum PurustUsageError {
     Usage(&'static str),
 }
 
-// A SourceBindingId is the module-local identity inside its annotation. The
-// ledger retains every identity registered anywhere in the module, exactly
-// like the `Set SourceBindingId` threaded through `StateT`.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct PurustSourceBinding {
-    module_name: String,
-    binding_id: i64,
+// Borrowed source-binding identity: every registered binding must belong to
+// the current module, so the ledger only needs the binding_id (fast bitset for
+// typical IDs, HashSet fallback for large IDs).
+struct PurustUsageLocal<'a> {
+    ident: &'a str,
+    binding_id: Option<i64>,
 }
 
-// Scopes are a mutable stack with explicit truncation on exit: a frame keeps
-// its ident even when it carries no identity, so unannotated locals still hide
-// outer annotated variables.
-struct PurustUsageLocal {
-    ident: String,
-    binding: Option<PurustSourceBinding>,
+struct PurustUsageChecker<'a> {
+    module_name: &'a str,
+    seen_bits: Vec<u64>,
+    seen_large: HashSet<i64>,
+    scopes: Vec<PurustUsageLocal<'a>>,
 }
 
-struct PurustUsageChecker {
-    module_name: String,
-    seen: HashSet<PurustSourceBinding>,
-    scopes: Vec<PurustUsageLocal>,
-}
-
+#[inline]
 fn purust_usage_class<T: std::any::Any + 'static>(value: &Value) -> Option<&T> {
     match value.resolve() {
-        // Nested legacy Class boxes share an Rc payload; shared owners are
-        // erased unsized by the generator.
+        Value::ClassShared(payload) => payload.downcast_ref::<T>(),
         Value::Class(payload) => payload
             .downcast_ref::<Rc<T>>()
             .map(|node| &**node),
-        Value::ClassShared(payload) => payload.downcast_ref::<T>(),
         _ => None,
     }
 }
 
+#[inline]
 fn purust_usage_node<T: std::any::Any + 'static>(value: &Value) -> Result<&T, PurustUsageError> {
     purust_usage_class::<T>(value).ok_or(PurustUsageError::Malformed)
 }
 
-// `Maybe` values are boxed as `Value::Class(Rc<Maybe>)` by legacy/native
-// decoders and as `Value::ClassShared` (owner erased unsized) by the generator.
+#[inline]
 fn purust_usage_maybe(value: &Value) -> Option<Option<&Value>> {
     let maybe = purust_usage_class::<Maybe>(value)?;
     Some(match maybe {
@@ -68,15 +59,17 @@ fn purust_usage_maybe(value: &Value) -> Option<Option<&Value>> {
     })
 }
 
-fn purust_usage_array(value: &Value) -> Result<Rc<Vec<Value>>, PurustUsageError> {
+#[inline]
+fn purust_usage_array<'a>(value: &'a Value) -> Result<&'a [Value], PurustUsageError> {
     match value.resolve() {
-        Value::Array(items) => Ok(items.clone()),
+        Value::Array(items) => Ok(items.as_slice()),
         _ => Err(PurustUsageError::Malformed),
     }
 }
 
 // SourceBindingId is a newtype over a record and stays an erased record value.
-fn purust_usage_binding_id(value: &Value) -> Result<PurustSourceBinding, PurustUsageError> {
+#[inline]
+fn purust_usage_binding_id<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
     let Value::Record_bindingId_moduleName(record) = value.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
@@ -91,10 +84,11 @@ fn purust_usage_binding_id(value: &Value) -> Result<PurustSourceBinding, PurustU
     let Value::Int(binding_id) = binding_id.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
-    Ok(PurustSourceBinding { module_name: module_name.clone(), binding_id: *binding_id })
+    Ok((module_name.as_str(), *binding_id))
 }
 
-fn purust_usage_binding_usage_identity(value: &Value) -> Result<PurustSourceBinding, PurustUsageError> {
+#[inline]
+fn purust_usage_binding_usage_identity<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
     let Value::Record_binding_hasEscapingUseContext_maxUses(record) = value.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
@@ -104,7 +98,8 @@ fn purust_usage_binding_usage_identity(value: &Value) -> Result<PurustSourceBind
     purust_usage_binding_id(binding)
 }
 
-fn purust_usage_variable_use_identity(value: &Value) -> Result<PurustSourceBinding, PurustUsageError> {
+#[inline]
+fn purust_usage_variable_use_identity<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
     let Value::Record_binding_lastLocalUse(record) = value.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
@@ -115,14 +110,14 @@ fn purust_usage_variable_use_identity(value: &Value) -> Result<PurustSourceBindi
 }
 
 // The facts the traversal reads: only the presence of bindingUsage and
-// variableUse plus the referenced SourceBindingId matter. maxUses,
-// hasEscapingUseContext and lastLocalUse are intentionally ignored.
+// variableUse plus the referenced SourceBindingId matter.
 struct PurustUsageFacts<'a> {
     binding_usage: Option<&'a Value>,
     variable_use: Option<&'a Value>,
 }
 
-fn purust_usage_facts(ann: &Value) -> Result<PurustUsageFacts<'_>, PurustUsageError> {
+#[inline]
+fn purust_usage_facts<'a>(ann: &'a Value) -> Result<PurustUsageFacts<'a>, PurustUsageError> {
     let Value::Record_meta_sourceUsage_span_type_kw(record) = ann.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
@@ -156,18 +151,18 @@ fn purust_usage_facts(ann: &Value) -> Result<PurustUsageFacts<'_>, PurustUsageEr
     Ok(PurustUsageFacts { binding_usage, variable_use })
 }
 
-fn purust_usage_for_each_literal_value(
-    literal: &Literal,
-    mut visit: impl FnMut(&Value) -> Result<(), PurustUsageError>,
+fn purust_usage_for_each_literal_value<'a>(
+    literal: &'a Literal,
+    mut visit: impl FnMut(&'a Value) -> Result<(), PurustUsageError>,
 ) -> Result<(), PurustUsageError> {
     match literal {
         Literal::LitArray(values) => {
-            for value in purust_usage_array(values)?.iter() {
+            for value in purust_usage_array(values)? {
                 visit(value)?;
             }
         }
         Literal::LitRecord(entries) => {
-            for entry in purust_usage_array(entries)?.iter() {
+            for entry in purust_usage_array(entries)? {
                 let prop = purust_usage_node::<Prop>(entry)?;
                 match prop {
                     Prop::Prop(_, value) => visit(value)?,
@@ -179,12 +174,32 @@ fn purust_usage_for_each_literal_value(
     Ok(())
 }
 
-impl PurustUsageChecker {
-    fn lookup(&self, ident: &str) -> Option<&Option<PurustSourceBinding>> {
-        self.scopes.iter().rev().find(|local| local.ident == ident).map(|local| &local.binding)
+impl<'a> PurustUsageChecker<'a> {
+    #[inline]
+    fn mark_seen(&mut self, id: i64) -> bool {
+        if id >= 0 && id < 65536 {
+            let idx = (id as usize) >> 6;
+            let bit = 1u64 << (id & 63);
+            if idx >= self.seen_bits.len() {
+                self.seen_bits.resize(idx + 1, 0);
+            }
+            if (self.seen_bits[idx] & bit) != 0 {
+                return false;
+            }
+            self.seen_bits[idx] |= bit;
+            true
+        } else {
+            self.seen_large.insert(id)
+        }
     }
 
-    fn plain(&mut self, ann: &Value) -> Result<(), PurustUsageError> {
+    #[inline]
+    fn lookup(&self, ident: &str) -> Option<Option<i64>> {
+        self.scopes.iter().rev().find(|local| local.ident == ident).map(|local| local.binding_id)
+    }
+
+    #[inline]
+    fn plain(&mut self, ann: &'a Value) -> Result<(), PurustUsageError> {
         let facts = purust_usage_facts(ann)?;
         if facts.binding_usage.is_none() && facts.variable_use.is_none() {
             Ok(())
@@ -193,35 +208,35 @@ impl PurustUsageChecker {
         }
     }
 
-    fn register(&mut self, ann: &Value, ident: &str) -> Result<(), PurustUsageError> {
+    fn register(&mut self, ann: &'a Value, ident: &'a str) -> Result<(), PurustUsageError> {
         let facts = purust_usage_facts(ann)?;
         if facts.variable_use.is_some() {
             return Err(PurustUsageError::Usage("variableUse on a binding annotation"));
         }
-        let binding = match facts.binding_usage {
+        let binding_id = match facts.binding_usage {
             None => None,
             Some(value) => {
-                let identity = purust_usage_binding_usage_identity(value)?;
-                if identity.module_name != self.module_name {
+                let (mod_name, id) = purust_usage_binding_usage_identity(value)?;
+                if mod_name != self.module_name {
                     return Err(PurustUsageError::Usage("source binding from another module"));
                 }
-                if self.seen.contains(&identity) {
+                if !self.mark_seen(id) {
                     return Err(PurustUsageError::Usage("duplicate source bindingId"));
                 }
-                self.seen.insert(identity.clone());
-                Some(identity)
+                Some(id)
             }
         };
-        self.scopes.push(PurustUsageLocal { ident: ident.to_owned(), binding });
+        self.scopes.push(PurustUsageLocal { ident, binding_id });
         Ok(())
     }
 
-    fn expression_value(&mut self, value: &Value) -> Result<(), PurustUsageError> {
+    #[inline]
+    fn expression_value(&mut self, value: &'a Value) -> Result<(), PurustUsageError> {
         let node = purust_usage_node::<Expr>(value)?;
         self.expression(node)
     }
 
-    fn expression(&mut self, expr: &Expr) -> Result<(), PurustUsageError> {
+    fn expression(&mut self, expr: &'a Expr) -> Result<(), PurustUsageError> {
         match expr {
             Expr::ExprVar(ann, qualified) => {
                 let facts = purust_usage_facts(ann)?;
@@ -231,9 +246,7 @@ impl PurustUsageChecker {
                     ));
                 }
                 let Some(used) = facts.variable_use else { return Ok(()) };
-                let used = purust_usage_variable_use_identity(used)?;
-                // A qualified name is never a local, even when its module is
-                // the current module.
+                let (used_mod, used_id) = purust_usage_variable_use_identity(used)?;
                 let target = match qualified.as_ref() {
                     Qualified::Qualified(module, ident) => match module.as_ref() {
                         Maybe::Just(_) => None,
@@ -241,11 +254,11 @@ impl PurustUsageChecker {
                             let Value::String(ident) = ident.resolve() else {
                                 return Err(PurustUsageError::Malformed);
                             };
-                            self.lookup(ident).and_then(|binding| binding.as_ref())
+                            self.lookup(ident.as_str()).and_then(|binding| binding)
                         }
                     },
                 };
-                if target != Some(&used) {
+                if used_mod != self.module_name || target != Some(used_id) {
                     return Err(PurustUsageError::Usage(
                         "variableUse outside its lexical binding",
                     ));
@@ -266,7 +279,7 @@ impl PurustUsageChecker {
             Expr::ExprUpdate(ann, expression, fields) => {
                 self.plain(ann)?;
                 self.expression(expression)?;
-                for field in purust_usage_array(fields)?.iter() {
+                for field in purust_usage_array(fields)? {
                     let prop = purust_usage_node::<Prop>(field)?;
                     match prop {
                         Prop::Prop(_, value) => self.expression_value(value)?,
@@ -276,7 +289,7 @@ impl PurustUsageChecker {
             }
             Expr::ExprAbs(ann, ident, body) => {
                 let mark = self.scopes.len();
-                self.register(ann, ident)?;
+                self.register(ann, ident.as_str())?;
                 self.expression(body)?;
                 self.scopes.truncate(mark);
                 Ok(())
@@ -288,12 +301,10 @@ impl PurustUsageChecker {
             }
             Expr::ExprCase(ann, values, alternatives) => {
                 self.plain(ann)?;
-                for value in purust_usage_array(values)?.iter() {
+                for value in purust_usage_array(values)? {
                     self.expression_value(value)?;
                 }
-                // Every alternative starts from the same outer scope and can
-                // never leak a binder into its siblings.
-                for alternative in purust_usage_array(alternatives)?.iter() {
+                for alternative in purust_usage_array(alternatives)? {
                     let mark = self.scopes.len();
                     self.alternative(alternative)?;
                     self.scopes.truncate(mark);
@@ -315,31 +326,27 @@ impl PurustUsageChecker {
         }
     }
 
-    fn bindings(&mut self, group: &Value) -> Result<(), PurustUsageError> {
-        for item in purust_usage_array(group)?.iter() {
+    fn bindings(&mut self, group: &'a Value) -> Result<(), PurustUsageError> {
+        for item in purust_usage_array(group)? {
             let node = purust_usage_node::<Bind>(item)?;
             match node {
                 Bind::NonRec(binding) => {
                     let (ann, ident, expression) = match binding.as_ref() {
                         Binding::Binding(ann, ident, expression) => (ann, ident, expression),
                     };
-                    // NonRec: the expression runs before the binding is
-                    // registered, so it cannot refer to itself.
                     self.expression(expression)?;
-                    self.register(ann, ident)?;
+                    self.register(ann, ident.as_str())?;
                 }
                 Bind::Rec(recursive) => {
                     let items = purust_usage_array(recursive)?;
-                    // Rec: every annotation registers first, then every
-                    // expression sees the complete group.
-                    for binding in items.iter() {
+                    for binding in items {
                         let node = purust_usage_node::<Binding>(binding)?;
                         let (ann, ident) = match node {
                             Binding::Binding(ann, ident, _) => (ann, ident),
                         };
-                        self.register(ann, ident)?;
+                        self.register(ann, ident.as_str())?;
                     }
-                    for binding in items.iter() {
+                    for binding in items {
                         let node = purust_usage_node::<Binding>(binding)?;
                         let expression = match node {
                             Binding::Binding(_, _, expression) => expression,
@@ -352,18 +359,18 @@ impl PurustUsageChecker {
         Ok(())
     }
 
-    fn alternative(&mut self, alternative: &Value) -> Result<(), PurustUsageError> {
+    fn alternative(&mut self, alternative: &'a Value) -> Result<(), PurustUsageError> {
         let node = purust_usage_node::<CaseAlternative>(alternative)?;
         let (patterns, result) = match node {
             CaseAlternative::CaseAlternative(patterns, result) => (patterns, result),
         };
-        for pattern in purust_usage_array(patterns)?.iter() {
+        for pattern in purust_usage_array(patterns)? {
             self.binder_value(pattern)?;
         }
         match result.as_ref() {
             CaseGuard::Unconditional(expression) => self.expression(expression),
             CaseGuard::Guarded(guards) => {
-                for guard in purust_usage_array(guards)?.iter() {
+                for guard in purust_usage_array(guards)? {
                     let node = purust_usage_node::<Guard>(guard)?;
                     let (condition, expression) = match node {
                         Guard::Guard(condition, expression) => (condition, expression),
@@ -376,24 +383,23 @@ impl PurustUsageChecker {
         }
     }
 
-    fn binder_value(&mut self, value: &Value) -> Result<(), PurustUsageError> {
+    #[inline]
+    fn binder_value(&mut self, value: &'a Value) -> Result<(), PurustUsageError> {
         let node = purust_usage_node::<Binder>(value)?;
         self.binder(node)
     }
 
-    fn binder(&mut self, binder: &Binder) -> Result<(), PurustUsageError> {
+    fn binder(&mut self, binder: &'a Binder) -> Result<(), PurustUsageError> {
         match binder {
             Binder::BinderNull(ann) => self.plain(ann),
-            Binder::BinderVar(ann, ident) => self.register(ann, ident),
+            Binder::BinderVar(ann, ident) => self.register(ann, ident.as_str()),
             Binder::BinderNamed(ann, ident, inner) => {
-                // The named binder and everything registered inside it stay
-                // visible for the remaining patterns and the alternative body.
-                self.register(ann, ident)?;
+                self.register(ann, ident.as_str())?;
                 self.binder(inner)
             }
             Binder::BinderConstructor(ann, _, _, patterns) => {
                 self.plain(ann)?;
-                for pattern in purust_usage_array(patterns)?.iter() {
+                for pattern in purust_usage_array(patterns)? {
                     self.binder_value(pattern)?;
                 }
                 Ok(())
@@ -405,11 +411,11 @@ impl PurustUsageChecker {
         }
     }
 
-    fn top(&mut self, bind: &Bind) -> Result<(), PurustUsageError> {
+    fn top(&mut self, bind: &'a Bind) -> Result<(), PurustUsageError> {
         match bind {
             Bind::NonRec(binding) => self.top_binding(binding),
             Bind::Rec(group) => {
-                for binding in purust_usage_array(group)?.iter() {
+                for binding in purust_usage_array(group)? {
                     let node = purust_usage_node::<Binding>(binding)?;
                     self.top_binding(node)?;
                 }
@@ -418,20 +424,18 @@ impl PurustUsageChecker {
         }
     }
 
-    fn top_binding(&mut self, binding: &Binding) -> Result<(), PurustUsageError> {
+    fn top_binding(&mut self, binding: &'a Binding) -> Result<(), PurustUsageError> {
         let (ann, expression) = match binding {
             Binding::Binding(ann, _, expression) => (ann, expression),
         };
         self.plain(ann)?;
-        // Top-level declarations never register their own names and every
-        // expression starts from the empty module scope.
         let mark = self.scopes.len();
         self.expression(expression)?;
         self.scopes.truncate(mark);
         Ok(())
     }
 
-    fn module(&mut self, module: &Value) -> Result<(), PurustUsageError> {
+    fn module(&mut self, module: &'a Value) -> Result<(), PurustUsageError> {
         let Value::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span(record) =
             module.resolve()
         else {
@@ -445,15 +449,14 @@ impl PurustUsageChecker {
         let Value::String(name) = name.resolve() else {
             return Err(PurustUsageError::Malformed);
         };
-        self.module_name = name.clone();
-        // Imports cannot carry facts: only `plain` runs for each of them.
-        for import in purust_usage_array(imports)?.iter() {
+        self.module_name = name.as_str();
+        for import in purust_usage_array(imports)? {
             let node = purust_usage_node::<Import>(import)?;
             match node {
                 Import::Import(ann, _) => self.plain(ann)?,
             }
         }
-        for bind in purust_usage_array(decls)?.iter() {
+        for bind in purust_usage_array(decls)? {
             let node = purust_usage_node::<Bind>(bind)?;
             self.top(node)?;
         }
@@ -465,17 +468,21 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Usage_validateSourceUsageModuleImpl(
     fallback: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
     module: Value,
 ) -> std::rc::Rc<Purs_Data_Either::Either> {
-    let mut checker = PurustUsageChecker {
-        module_name: String::new(),
-        seen: HashSet::new(),
-        scopes: Vec::new(),
+    let result = {
+        let mut checker = PurustUsageChecker {
+            module_name: "",
+            seen_bits: Vec::with_capacity(64),
+            seen_large: HashSet::new(),
+            scopes: Vec::with_capacity(32),
+        };
+        checker.module(&module)
     };
-    match checker.module(&module) {
+    match result {
         Ok(()) => Rc::new(Either::Right(mk_unit(()))),
         Err(PurustUsageError::Usage(message)) => {
-            Rc::new(Either::Left(Value::Class(Rc::new(Rc::new(
+            Rc::new(Either::Left(Value::ClassShared(Rc::new(
                 JsonDecodeError::TypeMismatch(message.to_owned()),
-            )))))
+            ))))
         }
         Err(PurustUsageError::Malformed) => fallback(module),
     }
