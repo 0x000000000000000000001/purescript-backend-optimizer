@@ -728,6 +728,8 @@ unwrapNonCallbackSemTyped sem = case unwrapSemTyped sem of
   Semantics.SemLam _ _ -> sem
   Semantics.SemMkFn _ -> sem
   Semantics.SemMkEffectFn _ -> sem
+  Semantics.NeutLit (LitRecord _) -> sem
+  Semantics.NeutLit (LitArray _) -> sem
   unwrapped -> unwrapped
 
 unwrapNonCallbackExternSpine :: ExternSpine -> ExternSpine
