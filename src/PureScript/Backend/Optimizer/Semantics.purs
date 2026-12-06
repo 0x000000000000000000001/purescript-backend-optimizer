@@ -1478,11 +1478,52 @@ evalRef env@(Env e) ref spine last sem = case ref of
   EvalExtern qual
     | Just sem' <- e.evalExternSpine env qual spine' ->
         sem'
+  EvalLocal _ _
+    | Just (Tuple qual outerSpine) <- neutAppToExternRef (force sem)
+    , isTrivialExternSpine outerSpine ->
+        let
+          combinedSpine = snocSpine outerSpine last
+        in
+          case e.evalExternSpine env qual combinedSpine of
+            Just sem' -> sem'
+            Nothing ->
+              SemRef ref spine' $ defer \_ ->
+                neutralSpine (NeutVar qual) combinedSpine
   _ ->
     SemRef ref spine' $ defer \_ ->
       deref $ evalRefSpine env ref spine' sem last
   where
   spine' = snocSpine spine last
+
+isTrivialExternSpine :: Array ExternSpine -> Boolean
+isTrivialExternSpine = Array.all case _ of
+  ExternApp args -> Array.all isTrivialArg args
+  ExternTypeApp _ -> true
+  ExternAccessor _ -> true
+  _ -> false
+  where
+  isTrivialArg = case _ of
+    SemTyped _ a -> isTrivialArg a
+    SemTypeApp _ a -> isTrivialArg a
+    SemRef _ [] _ -> true
+    NeutVar _ -> true
+    NeutStop _ -> true
+    NeutLocal _ _ -> true
+    NeutLit (LitInt _) -> true
+    NeutLit (LitNumber _) -> true
+    NeutLit (LitString _) -> true
+    NeutLit (LitChar _) -> true
+    NeutLit (LitBoolean _) -> true
+    _ -> false
+
+neutAppToExternRef :: BackendSemantics -> Maybe (Tuple (Qualified Ident) (Array ExternSpine))
+neutAppToExternRef = case _ of
+  SemTyped _ inner -> neutAppToExternRef inner
+  SemTypeApp ty inner -> (\(Tuple q sp) -> Tuple q (snocSpine sp (ExternTypeApp ty))) <$> neutAppToExternRef inner
+  NeutVar qual -> Just (Tuple qual [])
+  NeutApp fn args -> (\(Tuple q sp) -> Tuple q (snocSpine sp (ExternApp args))) <$> neutAppToExternRef fn
+  NeutAccessor lhs acc -> (\(Tuple q sp) -> Tuple q (snocSpine sp (ExternAccessor acc))) <$> neutAppToExternRef lhs
+  _ -> Nothing
 
 -- | Évalue une référence globale appliquée à une épine d'arguments.
 evalRefSpine :: Env -> EvalRef -> Array ExternSpine -> Lazy BackendSemantics -> ExternSpine -> BackendSemantics
@@ -1812,7 +1853,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways ->
             Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
-          Just (InlineArity n) | Just { head: ExternApp args } <- Array.uncons tail, Array.length args >= n ->
+          Just (InlineArity n) | spineLeadingAppArity tail >= n ->
             Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
@@ -1825,13 +1866,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways ->
             Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) body) tail
-          Just (InlineArity n) | Just { head: ExternApp args } <- Array.uncons tail, Array.length args >= n ->
+          Just (InlineArity n) | spineLeadingAppArity tail >= n ->
             Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) body) tail
           _ -> Nothing
       _ -> Nothing
   _
-    | Just { head: ExternApp _, tail: tail1 } <- Array.uncons (Array.filter isNotTypeApp spine)
-    , Just { head: ExternAccessor (GetProp prop), tail: tail2 } <- Array.uncons tail1 ->
+    | Just { prop, tail: tail2 } <- matchAppliedProp (Array.filter isNotTypeApp spine) ->
         case impl of
           ExternExpr group fn -> do
             let ref = EvalExtern qual
@@ -1840,11 +1880,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
                 Just $ neutralSpine (NeutStop qual) spine
               Just InlineAlways ->
                 Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
-              Just (InlineArity n) | Just { head: ExternApp args2 } <- Array.uncons tail2, Array.length args2 >= n ->
+              Just (InlineArity n) | spineLeadingAppArity tail2 >= n ->
                 Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
               _ -> Nothing
           _ -> Nothing
-  _ | Just { head: ExternApp args } <- Array.uncons (Array.filter isNotTypeApp spine) ->
+  _ | nonTypeSpine <- Array.filter isNotTypeApp spine
+    , Just { head: ExternApp _ } <- Array.uncons nonTypeSpine ->
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
@@ -1853,12 +1894,30 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways ->
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
-          Just (InlineArity n) | Array.length args >= n ->
+          Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n ->
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           _ -> Nothing
       _ -> Nothing
   _ ->
     Nothing
+
+spineLeadingAppArity :: Array ExternSpine -> Int
+spineLeadingAppArity = go 0
+  where
+  go acc arr = case Array.uncons arr of
+    Just { head: ExternApp args, tail } -> go (acc + Array.length args) tail
+    Just { head: ExternTypeApp _, tail } -> go acc tail
+    _ -> acc
+
+matchAppliedProp :: Array ExternSpine -> Maybe { prop :: String, tail :: Array ExternSpine }
+matchAppliedProp arr = case Array.uncons arr of
+  Just { head: ExternApp _, tail } -> go tail
+  _ -> Nothing
+  where
+  go rest = case Array.uncons rest of
+    Just { head: ExternApp _, tail } -> go tail
+    Just { head: ExternAccessor (GetProp prop), tail } -> Just { prop, tail }
+    _ -> Nothing
 
 -- Dictionary member projections above deliberately keep their own heuristics:
 -- resolving a known dictionary is also needed by typed native backends. The

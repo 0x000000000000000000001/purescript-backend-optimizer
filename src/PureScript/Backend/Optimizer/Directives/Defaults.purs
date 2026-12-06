@@ -165,6 +165,8 @@ defaultDirectives =
   Control.Monad.State.Trans.evalStateT arity=2
   Control.Monad.State.Trans.execStateT arity=2
   Control.Monad.State.Trans.functorStateT (..).map arity=2
+  Control.Monad.State.Trans.applyStateT (..).Functor0 always
+  Control.Monad.State.Trans.applyStateT (..).apply arity=2
   Control.Monad.State.Trans.applicativeStateT arity=1
   Control.Monad.State.Trans.applicativeStateT (..).pure arity=1
   Control.Monad.State.Trans.bindStateT arity=1
@@ -180,6 +182,8 @@ defaultDirectives =
   Control.Monad.State.Trans.monadReaderStateT (..).local arity=2
   Control.Monad.Reader.Trans.runReaderT arity=1
   Control.Monad.Reader.Trans.functorReaderT (..).map arity=2
+  Control.Monad.Reader.Trans.applyReaderT (..).Functor0 always
+  Control.Monad.Reader.Trans.applyReaderT (..).apply arity=2
   Control.Monad.Reader.Trans.applicativeReaderT arity=1
   Control.Monad.Reader.Trans.applicativeReaderT (..).pure arity=1
   Control.Monad.Reader.Trans.bindReaderT arity=1
@@ -191,6 +195,8 @@ defaultDirectives =
   Control.Monad.Reader.Trans.monadEffectReader (..).liftEffect arity=1
   Control.Monad.Except.Trans.runExceptT arity=1
   Control.Monad.Except.Trans.functorExceptT (..).map arity=2
+  Control.Monad.Except.Trans.applyExceptT (..).Functor0 always
+  Control.Monad.Except.Trans.applyExceptT (..).apply arity=2
   Control.Monad.Except.Trans.applicativeExceptT arity=1
   Control.Monad.Except.Trans.applicativeExceptT (..).pure arity=1
   Control.Monad.Except.Trans.bindExceptT arity=1
@@ -204,6 +210,8 @@ defaultDirectives =
   Control.Monad.Writer.Trans.runWriterT arity=1
   Control.Monad.Writer.Trans.execWriterT arity=2
   Control.Monad.Writer.Trans.functorWriterT (..).map arity=2
+  Control.Monad.Writer.Trans.applyWriterT (..).Functor0 always
+  Control.Monad.Writer.Trans.applyWriterT (..).apply arity=2
   Control.Monad.Writer.Trans.applicativeWriterT arity=1
   Control.Monad.Writer.Trans.applicativeWriterT (..).pure arity=1
   Control.Monad.Writer.Trans.bindWriterT arity=1

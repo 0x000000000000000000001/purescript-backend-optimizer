@@ -500,11 +500,25 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           _ -> false
         refDirectives =
           if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
+        absArity = case _ of
+          NeutralExpr (Typed _ inner) -> absArity inner
+          NeutralExpr (Syn.TypeApp inner _) -> absArity inner
+          NeutralExpr (Let _ _ _ body) -> absArity body
+          NeutralExpr (Abs args body) -> NonEmptyArray.length args + absArity body
+          NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
+          _ -> 0
         memberDirectives = case impl of
-          ExternDict _ members -> members >>= \(Prop prop (Tuple analysis _)) ->
+          ExternDict group members -> members >>= \(Prop prop (Tuple analysis body)) ->
             if (unwrap analysis).size <= memberBudget then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
+              ]
+            else if isRelease
+              && (unwrap analysis).size <= 384
+              && Array.all (\q -> not (Set.member q (unwrap analysis).deps)) group
+              && absArity body >= 2 then
+              [ Tuple (InlineProp prop) (InlineArity 2)
+              , Tuple (InlineSpineProp prop) (InlineArity 2)
               ]
             else []
           _ | dictSize <= 512 ->
@@ -557,11 +571,25 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           _ -> false
         refDirectives =
           if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
+        absArity = case _ of
+          NeutralExpr (Typed _ inner) -> absArity inner
+          NeutralExpr (Syn.TypeApp inner _) -> absArity inner
+          NeutralExpr (Let _ _ _ body) -> absArity body
+          NeutralExpr (Abs args body) -> NonEmptyArray.length args + absArity body
+          NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
+          _ -> 0
         memberDirectives = case impl of
-          ExternDict _ members -> members >>= \(Prop prop (Tuple analysis _)) ->
+          ExternDict group members -> members >>= \(Prop prop (Tuple analysis body)) ->
             if (unwrap analysis).size <= memberBudget then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
+              ]
+            else if isRelease
+              && (unwrap analysis).size <= 384
+              && Array.all (\q -> not (Set.member q (unwrap analysis).deps)) group
+              && absArity body >= 2 then
+              [ Tuple (InlineProp prop) (InlineArity 2)
+              , Tuple (InlineSpineProp prop) (InlineArity 2)
               ]
             else []
           -- A dictionary whose optimized form is not a record literal has no
