@@ -1265,7 +1265,7 @@ evalPrimOp env = case _ of
       OpIntBitZeroFillShiftRight
         | NeutLit (LitInt a) <- deref x
         , NeutLit (LitInt b) <- deref y ->
-            liftInt (zshr a b)
+            liftInt (zshr a b .|. 0)
       OpIntNum OpSubtract
         | NeutLit (LitInt 0) <- deref x ->
             evalPrimOp env (Op1 OpIntNegate y)
