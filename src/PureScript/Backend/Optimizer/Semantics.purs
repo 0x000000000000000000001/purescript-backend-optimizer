@@ -2031,7 +2031,9 @@ quote = go
       let BackendAnalysis s2 = analysisOf body
       case Map.lookup level s2.usages of
         Nothing | isDeadEliminableSem binding ->
-          body
+          -- Keep the De Bruijn level slot contiguous via a 1-node placeholder so
+          -- RewriteInline drops the dead binding cleanly without quoting `binding`.
+          build ctx $ Let ident level (build ctx PrimUndefined) body
         _ ->
           build ctx $ Let ident level (quote (purely ctx) binding) body
     SemLetRec bindings k -> do
