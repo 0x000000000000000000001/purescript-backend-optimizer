@@ -1482,7 +1482,7 @@ evalRef env@(Env e) ref spine last sem = case ref of
         sem'
   EvalLocal _ _
     | Just (Tuple qual outerSpine) <- neutAppToExternRef (force sem)
-    , isTrivialExternSpine outerSpine ->
+    , isTrivialExternSpine (Array.take (Array.length outerSpine - Array.length spine) outerSpine) ->
         let
           combinedSpine = snocSpine outerSpine last
         in
