@@ -724,17 +724,19 @@ isAliasNeutral _ = false
 hasExplicitInlineForApp :: Boolean -> Int -> Maybe (Map InlineAccessor InlineDirective) -> Array BackendSemantics -> Array ExternSpine -> Boolean
 hasExplicitInlineForApp _ _ Nothing _ _ = false
 hasExplicitInlineForApp allowRef exprSize (Just dirs) args tail =
-  case Array.uncons tail of
-    Just { head: ExternAccessor (GetProp prop), tail: rest } ->
+  case matchLeadingAccessor tail of
+    Just { prop, rest } ->
       case Map.lookup (InlineSpineProp prop) dirs of
         Just InlineAlways -> true
-        Just (InlineArity n) -> case Array.uncons rest of
-          Just { head: ExternApp args2 } -> Array.length args2 >= n
-          _ -> false
+        Just (InlineArity n) -> spineLeadingAppArity rest >= n
         Just InlineNever -> false
         _ -> refAllowed
-    _ -> refAllowed
+    Nothing -> refAllowed
   where
+  matchLeadingAccessor arr = case Array.uncons arr of
+    Just { head: ExternApp _, tail: t } -> matchLeadingAccessor t
+    Just { head: ExternAccessor (GetProp prop), tail: rest } -> Just { prop, rest }
+    _ -> Nothing
   refAllowed = case Map.lookup InlineRef dirs of
     -- Synthesized dictionary directives attach `InlineAlways` up to size 512.
     -- Keep `ForAll` value-call instantiation for explicit `InlineArity`
@@ -1662,7 +1664,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternEx
 -- uninstantiated callee variables to `Any` so no unbound callee type variable
 -- can ever enter or be captured by the caller.
 evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
-  | Array.all isNotTypeApp spine
+  | Array.all isNotTypeApp (Array.takeWhile isNotAccessor spine)
   , Just { head: ExternApp args, tail } <- Array.uncons spine
   , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size (e.lookupDirective (EvalExtern qual) e.directives) args tail
   , Just instantiated <- instantiateForValueCall expr args =
@@ -1672,7 +1674,7 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
 -- later caller substitution could capture those still-unbound type names.
 evalExternFromImplWithProfile _ _ _ (Tuple _ (ExternExpr _ (NeutralExpr (Typed (ForAll _ _) _)))) _ = Nothing
 evalExternFromImplWithProfile _ _ _ (Tuple _ (ExternExpr _ _)) spine
-  | Array.any (not <<< isNotTypeApp) spine = Nothing
+  | Array.any (not <<< isNotTypeApp) (Array.takeWhile isNotAccessor spine) = Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
   [] ->
     case impl of
@@ -1918,6 +1920,11 @@ matchAppliedProp arr = case Array.uncons arr of
     Just { head: ExternApp _, tail } -> go tail
     Just { head: ExternAccessor (GetProp prop), tail } -> Just { prop, tail }
     _ -> Nothing
+
+isNotAccessor :: ExternSpine -> Boolean
+isNotAccessor = case _ of
+  ExternAccessor _ -> false
+  _ -> true
 
 -- Dictionary member projections above deliberately keep their own heuristics:
 -- resolving a known dictionary is also needed by typed native backends. The
