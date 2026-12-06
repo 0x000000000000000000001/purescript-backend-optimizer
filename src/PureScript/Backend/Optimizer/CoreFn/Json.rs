@@ -862,8 +862,10 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Json_isNonNegativeInteger(input: f64)
 }
 
 pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeArrayImpl(
-    fallback: Func2<Func1<Value, Value>, Value, Value>, decoder: Func1<Value, Value>, input: Value,
-) -> Value {
+    fallback: Func2<Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>, Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    decoder: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    input: Value,
+) -> std::rc::Rc<Purs_Data_Either::Either> {
     // decodeArray only calls this after decodeJArray succeeded. Anything else
     // is delegated before the first callback so a non-array never runs one.
     if !input.is_array() { return fallback(decoder, input); }
@@ -871,47 +873,50 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeArrayImpl(
     let mut result = Vec::with_capacity(items.len());
     for (index, item) in items.enumerate() {
         // Exactly one callback per element, in order.
-        let decoded = decoder(item);
-        // Decoder callbacks may return either carrier: nested Class (legacy)
-        // or the unsized shared owner emitted by the generator.
-        let either = decoded.unwrap_class_shared::<Purs_Data_Either::Either>();
+        let either = decoder(item);
         match either.as_ref() {
             // Stop at the first Left and wrap it exactly like decodeArrayPS.
             // The fallback is never re-run here: the callback may be expensive
             // or effectful and every element is decoded at most once.
             Purs_Data_Either::Either::Left(error) => {
                 let error = error.unwrap_class_shared::<Purs_Data_Argonaut_Decode_Error::JsonDecodeError>();
-                let at_index = Value::Class(Rc::new(Rc::new(
-                    Purs_Data_Argonaut_Decode_Error::JsonDecodeError::AtIndex(index as i64, error))));
-                return Value::Class(Rc::new(Rc::new(Purs_Data_Either::Either::Left(at_index))));
+                let at_index = Value::ClassShared(Rc::new(
+                    Purs_Data_Argonaut_Decode_Error::JsonDecodeError::AtIndex(index as i64, error)));
+                return Rc::new(Purs_Data_Either::Either::Left(at_index));
             }
             Purs_Data_Either::Either::Right(value) => result.push(value.clone()),
         }
     }
-    Value::Class(Rc::new(Rc::new(Purs_Data_Either::Either::Right(mk_array(result)))))
+    Rc::new(Purs_Data_Either::Either::Right(mk_array(result)))
 }
 
 pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeAnnWithUsageImpl(
-    fallback: Func4<String, Value, String, Value, Value>, module: String, table: Value, path: String, input: Value,
-) -> Value {
+    fallback: Func4<String, Value, String, Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    module: String,
+    table: Value,
+    path: String,
+    input: Value,
+) -> std::rc::Rc<Purs_Data_Either::Either> {
     if let Some(ann) = purust_ann::decode(&module, &table, &input) {
-        return Value::Class(Rc::new(Rc::new(Purs_Data_Either::Either::Right(ann))));
+        return Rc::new(Purs_Data_Either::Either::Right(ann));
     }
     fallback(module, table, path, input)
 }
 
 pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeModuleImpl(
-    fallback: Func1<Value, Value>, validate: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>, input: Value,
-) -> Value {
+    fallback: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    validate: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    input: Value,
+) -> std::rc::Rc<Purs_Data_Either::Either> {
     if let Some(module) = purust_module::decode(&input) {
         // decodeModulePS validates after a complete module and before Right.
         // The native path calls the same validate function exactly once and
         // returns its Left unchanged, so success and failure stay identical.
         return match validate(module.clone()).as_ref() {
-            Purs_Data_Either::Either::Left(error) => Value::Class(Rc::new(Rc::new(
-                Purs_Data_Either::Either::Left(error.clone())))),
-            Purs_Data_Either::Either::Right(_) => Value::Class(Rc::new(Rc::new(
-                Purs_Data_Either::Either::Right(module)))),
+            Purs_Data_Either::Either::Left(error) => Rc::new(
+                Purs_Data_Either::Either::Left(error.clone())),
+            Purs_Data_Either::Either::Right(_) => Rc::new(
+                Purs_Data_Either::Either::Right(module)),
         };
     }
     fallback(input)
