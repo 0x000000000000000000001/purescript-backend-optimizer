@@ -2527,7 +2527,7 @@ shouldInlineExternApp _ (BackendAnalysis s) _ args =
 
 -- | Analyse un argument d'application externe pour déterminer son impact sur la décision d'inlining.
 shouldInlineExternAppArg :: Usage -> BackendSemantics -> Boolean
-shouldInlineExternAppArg (Usage u) = case _ of
+shouldInlineExternAppArg (Usage u) = unwrapSemTyped >>> case _ of
   SemLam _ _ -> u.captured <= CaptureBranch && u.total > 0 && u.call == u.total
   _ -> false
 
@@ -2575,7 +2575,7 @@ shouldInlineExternLiteral = case _ of
 
 -- | Vérifie si l'expression est une abstraction (fonction).
 isAbs :: BackendExpr -> Boolean
-isAbs = syntaxOf >>> case _ of
+isAbs = untypedExpr >>> syntaxOf >>> case _ of
   Just (Abs _ _) -> true
   Just (UncurriedAbs _ _) -> true
   Just (UncurriedEffectAbs _ _) -> true
@@ -2584,7 +2584,7 @@ isAbs = syntaxOf >>> case _ of
 
 -- | Vérifie si l'expression correspond à un effet de bord connu et inlinable.
 isKnownEffect :: BackendExpr -> Boolean
-isKnownEffect = syntaxOf >>> case _ of
+isKnownEffect = untypedExpr >>> syntaxOf >>> case _ of
   Just (PrimEffect _) -> true
   Just (UncurriedEffectApp _ _) -> true
   Just (EffectBind _ _ _ _) -> true
@@ -2771,7 +2771,7 @@ evalMkFn :: Env -> Int -> BackendSemantics -> MkFn BackendSemantics
 evalMkFn env n sem
   | n == 0 = MkFnApplied sem
   | otherwise =
-      case sem of
+      case unwrapSemTyped sem of
         SemLam ident k -> do
           MkFnNext ident (evalMkFn env (n - 1) <<< k)
         _ ->
