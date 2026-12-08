@@ -29,7 +29,7 @@ mod purust_text {
     struct DecodeCtx<'a> {
         module_name: &'a str,
         table_tys: &'a [Rc<ExprType>],
-        table_vals: &'a [Value],
+        table_just_vals: Vec<Value>,
         empty_span: Value,
         nothing: Value,
         maybe_nothing_rc: Rc<Maybe>,
@@ -40,19 +40,22 @@ mod purust_text {
         meta_synth_app: Value,
         bool_true_just: Value,
         bool_false_just: Value,
+        max_uses_just: [Value; 9],
         empty_array: Value,
     }
 
     impl<'a> DecodeCtx<'a> {
-        fn new(module_name: &'a str, table_tys: &'a [Rc<ExprType>], table_vals: &'a [Value]) -> Self {
+        fn new(module_name: &'a str, table_tys: &'a [Rc<ExprType>], table_vals: &[Value]) -> Self {
             let maybe_nothing_rc = Rc::new(Maybe::Nothing);
             let nothing = Value::ClassShared(maybe_nothing_rc.clone());
             let just = |v: Value| Value::ClassShared(Rc::new(Maybe::Just(v)));
             let meta = |m: Meta| just(Value::ClassShared(Rc::new(m)));
+            let table_just_vals = table_vals.iter().map(|v| just(v.clone())).collect();
+            let max_uses_just = std::array::from_fn(|i| just(mk_int(i as i64)));
             Self {
                 module_name,
                 table_tys,
-                table_vals,
+                table_just_vals,
                 empty_span: Purs_PureScript_Backend_Optimizer_CoreFn::PureScript_Backend_Optimizer_CoreFn_emptySpan(),
                 nothing,
                 maybe_nothing_rc,
@@ -63,6 +66,7 @@ mod purust_text {
                 meta_synth_app: meta(Meta::IsSyntheticApp),
                 bool_true_just: just(mk_bool(true)),
                 bool_false_just: just(mk_bool(false)),
+                max_uses_just,
                 empty_array: mk_array(Vec::new()),
             }
         }
@@ -84,17 +88,14 @@ mod purust_text {
         value
     }
 
-    #[inline]
+    #[inline(always)]
     fn as_text(input: TC) -> Option<String> {
-        input.as_str_cow().map(|s| s.into_owned())
+        input.as_string()
     }
 
-    #[inline]
+    #[inline(always)]
     fn as_number(input: TC) -> Option<f64> {
-        match input.scalar("Number")? {
-            Value::Number(value) => Some(value),
-            _ => None,
-        }
+        input.as_f64()
     }
 
     #[inline]
@@ -148,7 +149,8 @@ mod purust_text {
         Some(out)
     }
 
-    fn array_of<'a>(input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Value> {
+    #[inline]
+    fn array_of<'a, F: FnMut(TC<'a>) -> Option<Value>>(input: TC<'a>, mut decode: F) -> Option<Value> {
         let items = input.array()?;
         let len = items.len();
         if len == 0 {
@@ -161,14 +163,30 @@ mod purust_text {
         Some(mk_array(decoded))
     }
 
-    fn optional_array<'a>(
+    #[inline]
+    fn array_of_ctx<'a, F: FnMut(TC<'a>) -> Option<Value>>(ctx: &DecodeCtx, input: TC<'a>, mut decode: F) -> Option<Value> {
+        let items = input.array()?;
+        let len = items.len();
+        if len == 0 {
+            return Some(ctx.empty_array.clone());
+        }
+        let mut decoded = Vec::with_capacity(len);
+        for item in items {
+            decoded.push(decode(item)?);
+        }
+        Some(mk_array(decoded))
+    }
+
+    #[inline]
+    fn optional_array<'a, F: FnMut(TC<'a>) -> Option<Value>>(
+        ctx: &DecodeCtx,
         value: Option<TC<'a>>,
-        decode: &dyn Fn(TC<'a>) -> Option<Value>,
+        decode: F,
     ) -> Option<Value> {
         match value {
-            None => Some(mk_array(Vec::new())),
-            Some(value) if as_null(value) => Some(mk_array(Vec::new())),
-            Some(value) => array_of(value, decode),
+            None => Some(ctx.empty_array.clone()),
+            Some(value) if as_null(value) => Some(ctx.empty_array.clone()),
+            Some(value) => array_of_ctx(ctx, value, decode),
         }
     }
 
@@ -448,8 +466,8 @@ mod purust_text {
                 if number == 2147483648.0 { return Some(ctx.nothing.clone()); }
                 return None;
             };
-            if let Some(entry) = ctx.table_vals.get(index) {
-                Some(ctx.just(entry.clone()))
+            if let Some(entry) = ctx.table_just_vals.get(index) {
+                Some(entry.clone())
             } else {
                 Some(ctx.nothing.clone())
             }
@@ -473,6 +491,9 @@ mod purust_text {
                 Some(value) => {
                     if let Some(int) = as_integer(value) {
                         if int < 0 { return None; }
+                        if let Some(cached) = ctx.max_uses_just.get(int as usize) {
+                            return Some(cached.clone());
+                        }
                         return Some(ctx.just(mk_int(int)));
                     }
                     let number = as_number(value)?;
@@ -646,7 +667,7 @@ mod purust_text {
             Some(Rc::new(Qualified::Qualified(module_rc, Value::String(identifier))))
         }
 
-        fn literal<'a>(ctx: &DecodeCtx, input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Rc<Literal>> {
+        fn literal<'a, F: FnMut(TC<'a>) -> Option<Value>>(ctx: &DecodeCtx, input: TC<'a>, decode: F) -> Option<Rc<Literal>> {
             let mut f_tag = None;
             let mut f_val = None;
             input.for_each_field(|k, v| match k {
@@ -668,14 +689,14 @@ mod purust_text {
                     Literal::LitChar(character)
                 }
                 "BooleanLiteral" => Literal::LitBoolean(as_bool(val)?),
-                "ArrayLiteral" => Literal::LitArray(array_of(val, decode)?),
+                "ArrayLiteral" => Literal::LitArray(array_of_ctx(ctx, val, decode)?),
                 "ObjectLiteral" => Literal::LitRecord(record(ctx, val, decode)?),
                 _ => return None,
             };
             Some(Rc::new(node))
         }
 
-        fn record<'a>(ctx: &DecodeCtx, input: TC<'a>, decode: &dyn Fn(TC<'a>) -> Option<Value>) -> Option<Value> {
+        fn record<'a, F: FnMut(TC<'a>) -> Option<Value>>(ctx: &DecodeCtx, input: TC<'a>, mut decode: F) -> Option<Value> {
             let items = input.array()?;
             if items.len() == 0 { return Some(ctx.empty_array.clone()); }
             let mut props = Vec::with_capacity(items.len());
@@ -717,7 +738,7 @@ mod purust_text {
                 "NullBinder" => Binder::BinderNull(annotation),
                 "VarBinder" => Binder::BinderVar(annotation, as_text(f_ident?)?),
                 "LiteralBinder" => {
-                    let literal = literal(ctx, f_lit?, &|inner| boxed_binder(ctx, inner))?;
+                    let literal = literal(ctx, f_lit?, |inner| boxed_binder(ctx, inner))?;
                     Binder::BinderLit(annotation, literal)
                 }
                 "ConstructorBinder" => {
@@ -729,7 +750,7 @@ mod purust_text {
                         },
                         None => qualified(ctx, f_ctor_name?)?,
                     };
-                    let binders = array_of(f_binders?, &|inner| boxed_binder(ctx, inner))?;
+                    let binders = array_of_ctx(ctx, f_binders?, |inner| boxed_binder(ctx, inner))?;
                     Binder::BinderConstructor(annotation, type_name, constructor, binders)
                 }
                 "NamedBinder" => {
@@ -809,7 +830,7 @@ mod purust_text {
                     Expr::ExprAbs(annotation, argument, body)
                 }
                 "Literal" => {
-                    let literal = literal(ctx, f_value?, &|inner| boxed_expr(ctx, inner))?;
+                    let literal = literal(ctx, f_value?, |inner| boxed_expr(ctx, inner))?;
                     Expr::ExprLit(annotation, literal)
                 }
                 "Accessor" => {
@@ -818,12 +839,12 @@ mod purust_text {
                     Expr::ExprAccessor(annotation, expression, field)
                 }
                 "Case" => {
-                    let expressions = array_of(f_case_exprs?, &|inner| boxed_expr(ctx, inner))?;
-                    let alternatives = array_of(f_case_alts?, &|inner| boxed_alternative(ctx, inner))?;
+                    let expressions = array_of_ctx(ctx, f_case_exprs?, |inner| boxed_expr(ctx, inner))?;
+                    let alternatives = array_of_ctx(ctx, f_case_alts?, |inner| boxed_alternative(ctx, inner))?;
                     Expr::ExprCase(annotation, expressions, alternatives)
                 }
                 "Let" => {
-                    let binds = array_of(f_binds?, &|inner| boxed_bind(ctx, inner))?;
+                    let binds = array_of_ctx(ctx, f_binds?, |inner| boxed_bind(ctx, inner))?;
                     let body = expr(ctx, f_expression?)?;
                     Expr::ExprLet(annotation, binds, body)
                 }
@@ -847,7 +868,7 @@ mod purust_text {
                 }
                 "ObjectUpdate" => {
                     let expression = expr(ctx, f_expression?)?;
-                    let updates = record(ctx, f_updates?, &|inner| boxed_expr(ctx, inner))?;
+                    let updates = record(ctx, f_updates?, |inner| boxed_expr(ctx, inner))?;
                     Expr::ExprUpdate(annotation, expression, updates)
                 }
                 _ => return None,
@@ -872,10 +893,10 @@ mod purust_text {
                 "expression" => if f_expr.is_none() { f_expr = Some(v); },
                 _ => {}
             })?;
-            let binders = array_of(f_binders?, &|inner| boxed_binder(ctx, inner))?;
+            let binders = array_of_ctx(ctx, f_binders?, |inner| boxed_binder(ctx, inner))?;
             let guarded = as_bool(f_guarded?)?;
             let result = if guarded {
-                let expressions = array_of(f_exprs?, &|inner| boxed_guard(ctx, inner))?;
+                let expressions = array_of_ctx(ctx, f_exprs?, |inner| boxed_guard(ctx, inner))?;
                 CaseGuard::Guarded(expressions)
             } else {
                 CaseGuard::Unconditional(expr(ctx, f_expr?)?)
@@ -1011,24 +1032,54 @@ mod purust_text {
             }
         }
 
-        fn module_prime(name: &str, root: TC) -> Option<Value> {
-            let (table_tys, table_vals) = match get_field(root, "typeTable") {
+        pub(super) fn decode(root: TC) -> Option<Value> {
+            let mut f_mod_name = None;
+            let mut f_type_table = None;
+            let mut f_mod_path = None;
+            let mut f_source_span = None;
+            let mut f_imports = None;
+            let mut f_exports = None;
+            let mut f_re_exports = None;
+            let mut f_data_decls = None;
+            let mut f_class_decls = None;
+            let mut f_decls = None;
+            let mut f_foreign = None;
+            let mut f_foreign_ann = None;
+            let mut f_comments = None;
+            root.for_each_field(|k, v| match k {
+                "moduleName" => if f_mod_name.is_none() { f_mod_name = Some(v); },
+                "typeTable" => if f_type_table.is_none() { f_type_table = Some(v); },
+                "modulePath" => if f_mod_path.is_none() { f_mod_path = Some(v); },
+                "sourceSpan" => if f_source_span.is_none() { f_source_span = Some(v); },
+                "imports" => if f_imports.is_none() { f_imports = Some(v); },
+                "exports" => if f_exports.is_none() { f_exports = Some(v); },
+                "reExports" => if f_re_exports.is_none() { f_re_exports = Some(v); },
+                "dataDecls" => if f_data_decls.is_none() { f_data_decls = Some(v); },
+                "classDecls" => if f_class_decls.is_none() { f_class_decls = Some(v); },
+                "decls" => if f_decls.is_none() { f_decls = Some(v); },
+                "foreign" => if f_foreign.is_none() { f_foreign = Some(v); },
+                "foreignAnnotations" => if f_foreign_ann.is_none() { f_foreign_ann = Some(v); },
+                "comments" => if f_comments.is_none() { f_comments = Some(v); },
+                _ => {}
+            })?;
+            let name = module_name(f_mod_name?)?;
+            let (table_tys, table_vals) = match f_type_table {
                 None => (Vec::new(), Vec::new()),
                 Some(value) if as_null(value) => (Vec::new(), Vec::new()),
                 Some(value) => super::purust_text_table::decode(value)?,
             };
-            let ctx = DecodeCtx::new(name, &table_tys, &table_vals);
-            let table_val = mk_array(table_vals.clone());
-            let path = field_text(root, "modulePath")?;
-            let span = source_span(&path, get_field(root, "sourceSpan")?)?;
-            let imports = array_of(get_field(root, "imports")?, &|value| import(&ctx, value))?;
-            let exports = strings_value(get_field(root, "exports")?)?;
-            let re_exports = re_exports(get_field(root, "reExports")?)?;
-            let data_decls = optional_array(get_field(root, "dataDecls"), &|value| data_decl(&table_val, value))?;
-            let class_decls = optional_array(get_field(root, "classDecls"), &|value| class_decl(&table_val, value))?;
-            let decls = array_of(get_field(root, "decls")?, &|value| boxed_bind(&ctx, value))?;
-            let foreign_idents = text_array(get_field(root, "foreign")?)?;
-            let foreign_annotations = match get_field(root, "foreignAnnotations") {
+            let ctx = DecodeCtx::new(&name, &table_tys, &table_vals);
+            let table_val = mk_array(table_vals);
+            let path = as_text(f_mod_path?)?;
+            let span = source_span(&path, f_source_span?)?;
+            let imports = array_of_ctx(&ctx, f_imports?, |value| import(&ctx, value))?;
+            let exports = strings_value(f_exports?)?;
+            let re_exports = re_exports(f_re_exports?)?;
+            let data_decls = optional_array(&ctx, f_data_decls, |value| data_decl(&table_val, value))?;
+            let class_decls = optional_array(&ctx, f_class_decls, |value| class_decl(&table_val, value))?;
+            let decls = array_of_ctx(&ctx, f_decls?, |value| boxed_bind(&ctx, value))?;
+            let foreign_idents = text_array(f_foreign?)?;
+            let foreign_annotations = match f_foreign_ann {
                 None => None,
                 Some(value) if as_null(value) => None,
                 Some(value) => Some(as_object(value)?),
@@ -1047,11 +1098,11 @@ mod purust_text {
                 Purs_Data_Foldable::Data_Foldable_foldableArray(),
                 mk_array(foreign_list),
             );
-            let comments = array_of(get_field(root, "comments")?, &|value| comment(value))?;
+            let comments = array_of_ctx(&ctx, f_comments?, |value| comment(value))?;
             Some(Value::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span(
                 perceus_ptr::PerceusPtr::new(
                     purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span {
-                        name: Some(Value::String(name.to_owned())),
+                        name: Some(Value::String(name)),
                         path: Some(Value::String(path)),
                         span: Some(span),
                         imports: Some(imports),
@@ -1064,12 +1115,6 @@ mod purust_text {
                         comments: Some(comments),
                         ..Default::default()
                     })))
-        }
-
-        pub(super) fn decode(root: TC) -> Option<Value> {
-            let root = as_object(root)?;
-            let name = module_name(get_field(root, "moduleName")?)?;
-            module_prime(&name, root)
         }
     }
 
