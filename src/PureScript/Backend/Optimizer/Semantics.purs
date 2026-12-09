@@ -1511,6 +1511,8 @@ isTrivialExternSpine = Array.all case _ of
     NeutVar _ -> true
     NeutStop _ -> true
     NeutLocal _ _ -> true
+    NeutData _ _ _ _ [] -> true
+    NeutCtorDef _ _ _ _ [] -> true
     NeutLit (LitInt _) -> true
     NeutLit (LitNumber _) -> true
     NeutLit (LitString _) -> true

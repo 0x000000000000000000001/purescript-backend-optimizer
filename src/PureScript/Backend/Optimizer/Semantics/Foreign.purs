@@ -65,11 +65,15 @@ coreForeignSemantics = Map.fromFoldable semantics
     , data_int_bits_xor
     , data_int_bits_zshr
     , data_ord_ordBoolean
+    , data_ord_ordBooleanImpl
     , data_ord_ordChar
+    , data_ord_ordCharImpl
     , data_ord_ordInt
     , data_ord_ordIntImpl
     , data_ord_ordNumber
+    , data_ord_ordNumberImpl
     , data_ord_ordString
+    , data_ord_ordStringImpl
     , data_ring_intSub
     , data_ring_negate
     , data_ring_numSub
@@ -177,6 +181,9 @@ data_eq_eqStringImpl = Tuple (qualified "Data.Eq" "eqStringImpl") $ primBinaryOp
 data_ord_ordBoolean :: ForeignSemantics
 data_ord_ordBoolean = Tuple (qualified "Data.Ord" "ordBoolean") $ primOrdOperator OpBooleanOrd
 
+data_ord_ordBooleanImpl :: ForeignSemantics
+data_ord_ordBooleanImpl = Tuple (qualified "Data.Ord" "ordBooleanImpl") $ primOrdImplOperator OpBooleanOrd
+
 data_ord_ordInt :: ForeignSemantics
 data_ord_ordInt = Tuple (qualified "Data.Ord" "ordInt") $ primOrdOperator OpIntOrd
 
@@ -186,11 +193,20 @@ data_ord_ordIntImpl = Tuple (qualified "Data.Ord" "ordIntImpl") $ primOrdImplOpe
 data_ord_ordNumber :: ForeignSemantics
 data_ord_ordNumber = Tuple (qualified "Data.Ord" "ordNumber") $ primOrdOperator OpNumberOrd
 
+data_ord_ordNumberImpl :: ForeignSemantics
+data_ord_ordNumberImpl = Tuple (qualified "Data.Ord" "ordNumberImpl") $ primOrdImplOperator OpNumberOrd
+
 data_ord_ordChar :: ForeignSemantics
 data_ord_ordChar = Tuple (qualified "Data.Ord" "ordChar") $ primOrdOperator OpCharOrd
 
+data_ord_ordCharImpl :: ForeignSemantics
+data_ord_ordCharImpl = Tuple (qualified "Data.Ord" "ordCharImpl") $ primOrdImplOperator OpCharOrd
+
 data_ord_ordString :: ForeignSemantics
 data_ord_ordString = Tuple (qualified "Data.Ord" "ordString") $ primOrdOperator OpStringOrd
+
+data_ord_ordStringImpl :: ForeignSemantics
+data_ord_ordStringImpl = Tuple (qualified "Data.Ord" "ordStringImpl") $ primOrdImplOperator OpStringOrd
 
 data_semiring_intAdd :: ForeignSemantics
 data_semiring_intAdd = Tuple (qualified "Data.Semiring" "intAdd") $ primBinaryOperator (OpIntNum OpAdd)
