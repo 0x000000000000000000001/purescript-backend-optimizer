@@ -1020,7 +1020,10 @@ monomorphizeUsing lookupOwn lookupBody lookup ownInstantiations (Module m) =
                             newName = Ident (name <> "__" <> specKeySuffix specKey)
                             -- Dynamic dictionaries still have runtime parameters.
                             -- Keep their constraints after removing only static ones.
-                            newBinding = Rec [ Binding (mapAnn substFn ann) newName etaExpandedExpr ]
+                            -- Emit as NonRec; sortBindingGroups upgrades any
+                            -- self- or mutually-recursive specialization to Rec
+                            -- while keeping non-recursive specializations inlineable.
+                            newBinding = NonRec (Binding (mapAnn substFn ann) newName etaExpandedExpr)
                           in
                             Just newBinding
                         else Nothing
@@ -1353,8 +1356,36 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
 
           rewrittenBinds = map goBind processBinds.binds
           rewrittenE = go e
+
+          -- Prune original polymorphic local bindings whose every call site
+          -- was rewritten to a specialized clone, so dead polymorphic loops
+          -- do not bloat letrec groups or block inlining / ADT monomorphization.
+          polyOriginals = Map.keys polys
+          bindFreeVars (Binding _ _ rhs) = collectFreeVars rhs
+          polyBindMap = foldl (\acc bn -> case bn of
+            NonRec b@(Binding _ id _) | Set.member id polyOriginals -> Map.insert id b acc
+            Rec bs -> foldl (\a b@(Binding _ id _) -> if Set.member id polyOriginals then Map.insert id b a else a) acc bs
+            _ -> acc
+          ) Map.empty rewrittenBinds
+          seedLive = foldl (\acc bn -> case bn of
+            NonRec b@(Binding _ id _) -> if Set.member id polyOriginals then acc else Set.union acc (bindFreeVars b)
+            Rec bs -> foldl (\a b@(Binding _ id _) -> if Set.member id polyOriginals then a else Set.union a (bindFreeVars b)) acc bs
+          ) (collectFreeVars rewrittenE) rewrittenBinds
+          growLive live =
+            let next = foldl (\acc (Tuple id b) ->
+                  if Set.member id live then Set.union acc (bindFreeVars b) else acc
+                ) live (Map.toUnfoldable polyBindMap :: Array _)
+            in if Set.size next == Set.size live then live else growLive next
+          liveIds = growLive seedLive
+          keepBind (Binding _ id _) = not (Set.member id polyOriginals) || Set.member id liveIds
+          prunedBinds = Array.mapMaybe (\bn -> case bn of
+            NonRec b -> if keepBind b then Just (NonRec b) else Nothing
+            Rec bs ->
+              let kept = Array.filter keepBind bs
+              in if Array.null kept then Nothing else Just (Rec kept)
+          ) rewrittenBinds
         in
-          ExprLet ann (map (monomorphizeBindLocal modName lookup newLocalDicts) rewrittenBinds) (monomorphizeExprWith modName lookup newLocalDicts rewrittenE)
+          ExprLet ann (map (monomorphizeBindLocal modName lookup newLocalDicts) prunedBinds) (monomorphizeExprWith modName lookup newLocalDicts rewrittenE)
   ExprCase ann exprs alts ->
     let exprs' = map (monomorphizeExprWith modName lookup localDicts) exprs
     in ExprCase ann exprs' (map (monomorphizeAlt modName lookup localDicts <<< staticCaseAliases exprs') alts)

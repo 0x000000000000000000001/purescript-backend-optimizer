@@ -78,13 +78,13 @@ fn purust_usage_binding_id<'a>(value: &'a Value) -> Result<(&'a str, i64), Purus
     else {
         return Err(PurustUsageError::Malformed);
     };
-    let Value::String(module_name) = module_name.resolve() else {
+    let Some(module_name) = module_name.as_str() else {
         return Err(PurustUsageError::Malformed);
     };
     let Value::Int(binding_id) = binding_id.resolve() else {
         return Err(PurustUsageError::Malformed);
     };
-    Ok((module_name.as_str(), *binding_id))
+    Ok((module_name, *binding_id))
 }
 
 #[inline]
@@ -251,10 +251,10 @@ impl<'a> PurustUsageChecker<'a> {
                     Qualified::Qualified(module, ident) => match module.as_ref() {
                         Maybe::Just(_) => None,
                         Maybe::Nothing => {
-                            let Value::String(ident) = ident.resolve() else {
+                            let Some(ident) = ident.as_str() else {
                                 return Err(PurustUsageError::Malformed);
                             };
-                            self.lookup(ident.as_str()).and_then(|binding| binding)
+                            self.lookup(ident).and_then(|binding| binding)
                         }
                     },
                 };
@@ -446,10 +446,10 @@ impl<'a> PurustUsageChecker<'a> {
         else {
             return Err(PurustUsageError::Malformed);
         };
-        let Value::String(name) = name.resolve() else {
+        let Some(name) = name.as_str() else {
             return Err(PurustUsageError::Malformed);
         };
-        self.module_name = name.as_str();
+        self.module_name = name;
         for import in purust_usage_array(imports)? {
             let node = purust_usage_node::<Import>(import)?;
             match node {

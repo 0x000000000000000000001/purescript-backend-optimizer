@@ -50,7 +50,7 @@ mod purust_type_table {
     }
 
     fn string(value: &Value) -> Option<String> {
-        if let Value::String(text) = value.resolve() { return Some(text.clone()); }
+        if let Some(text) = value.as_str() { return Some(text.to_owned()); }
         // PSString uses code-unit arrays for strings containing lone surrogates.
         let units = array(value, |unit| u16::try_from(integer(unit)?).ok())?;
         Some(units.into_iter().map(purust_char_from_code_unit).collect())
@@ -186,6 +186,7 @@ mod purust_ann {
         // Data.Argonaut caseJson's on_string accepts String and Char exactly.
         match value.resolve() {
             Value::String(text) => Some(text.clone()),
+            Value::SharedString(text) => Some(text.as_str().to_owned()),
             Value::Char(character) => Some(character.to_string()),
             _ => None,
         }
@@ -421,6 +422,7 @@ mod purust_module {
     fn string(value: &Value) -> Option<String> {
         match value.resolve() {
             Value::String(text) => Some(text.clone()),
+            Value::SharedString(text) => Some(text.as_str().to_owned()),
             Value::Char(character) => Some(character.to_string()),
             _ => None,
         }

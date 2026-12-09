@@ -11,6 +11,7 @@ fn purust_qualified_module_name(module: &Purs_Data_Maybe::Maybe) -> Option<&str>
         Purs_Data_Maybe::Maybe::Nothing => None,
         Purs_Data_Maybe::Maybe::Just(value) => match value.resolve() {
             Value::String(name) => Some(name.as_str()),
+            Value::SharedString(name) => Some(name.as_str()),
             _ => panic!("Expected a String module name in Qualified"),
         },
     }
@@ -19,6 +20,7 @@ fn purust_qualified_module_name(module: &Purs_Data_Maybe::Maybe) -> Option<&str>
 fn purust_qualified_ident(value: &Value) -> &str {
     match value.resolve() {
         Value::String(name) => name.as_str(),
+        Value::SharedString(name) => name.as_str(),
         _ => panic!("Expected a String identifier in Qualified"),
     }
 }

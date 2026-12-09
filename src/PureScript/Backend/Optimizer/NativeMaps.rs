@@ -9,7 +9,8 @@ use Purs_PureScript_Backend_Optimizer_CoreFn::Qualified;
 // can freely mix generated and native operations and retain old versions.
 fn purust_key_string(value: &Value) -> &str {
     match value.resolve() {
-        Value::String(value) => value,
+        Value::String(value) => value.as_str(),
+        Value::SharedString(value) => value.as_str(),
         _ => panic!("Expected a String map key"),
     }
 }

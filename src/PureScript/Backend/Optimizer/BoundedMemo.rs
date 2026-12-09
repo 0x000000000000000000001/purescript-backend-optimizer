@@ -13,6 +13,7 @@ fn purust_memo_key(value: &Value) -> Option<PurustMemoKey> {
         Value::Number(v) => K::Number(if v.is_nan() { f64::NAN.to_bits() } else if *v == 0.0 { 0 } else { v.to_bits() }),
         Value::Bool(v) => K::Bool(*v),
         Value::String(v) => K::String(v.clone()),
+        Value::SharedString(v) => K::String(v.as_str().to_owned()),
         Value::Char(v) => K::Char(*v),
         Value::Class(v) => {
             // Typed compiler trees are boxed again at generic call sites. The
