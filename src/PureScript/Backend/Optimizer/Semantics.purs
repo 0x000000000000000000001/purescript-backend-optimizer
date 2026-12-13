@@ -174,6 +174,7 @@ data BackendRewrite a
   | RewriteStop (Qualified Ident)
   | RewriteUnpackOp (Maybe Ident) Level (UnpackOp a) a
   | RewriteDistBranchesLet (Maybe Ident) Level (NonEmptyArray (Pair a)) a a
+  | RewriteDistBranchesLetBinding (Maybe Ident) Level (NonEmptyArray (Pair a)) a (Array ExprType) (Maybe Ident) Level a a
   | RewriteDistBranchesOp (NonEmptyArray (Pair a)) a (DistOp a)
 
 derive instance Eq a => Eq (BackendRewrite a)
@@ -521,6 +522,15 @@ instance Eval BackendExpr where
           RewriteDistBranchesLet ident _ branches def body ->
             rewriteBranches (\val -> makeLet ident val (flip eval body <<< bindLocal env <<< One))
               $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
+          RewriteDistBranchesLetBinding ident _ branches def tys ident2 _ binding2 rest ->
+            foldr SemTyped
+              ( makeLet ident2
+                  ( rewriteBranches (\val -> makeLet ident val (flip eval binding2 <<< bindLocal env <<< One))
+                      $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
+                  )
+                  (\val2 -> eval (bindLocal (bindLocal env (One NeutPrimUndefined)) (One val2)) rest)
+              )
+              tys
           RewriteDistBranchesOp branches def op ->
             rewriteBranches dist $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
             where
@@ -1602,12 +1612,12 @@ primOpOrdNot = case _ of
   OpGte -> OpLt
 
 -- | Détermine si un opérateur binaire primitif est associatif (utile pour la réorganisation des expressions).
+-- | Les opérations flottantes IEEE-754 (`OpNumberNum`) ne sont pas associatives :
+-- | ex. `(x + (-1e16)) + 1.0 /= x + ((-1e16) + 1.0)`.
 isAssocPrimOp :: BackendOperator2 -> Boolean
 isAssocPrimOp = case _ of
   OpIntNum OpAdd -> true
   OpIntNum OpMultiply -> true
-  OpNumberNum OpAdd -> true
-  OpNumberNum OpMultiply -> true
   OpStringAppend -> true
   _ -> false
 
@@ -1668,12 +1678,27 @@ evalRef env@(Env e) ref spine last sem = case ref of
     , isTrivialExternSpine (Array.take (Array.length outerSpine - Array.length spine) outerSpine) ->
         let
           combinedSpine = snocSpine outerSpine last
+          -- Never bypass a Let-bound runtime value on ADT field / array index / primop
+          -- projections (e.g. `let t = traverse f x in Tuple t.0 t.1`): re-evaluating
+          -- `qual` independently for each field duplicates the call. Still record
+          -- `combinedSpine` in the lazy thunk so a subsequent `GetProp` on a wrapped
+          -- dictionary constructor (`[ExternApp _, GetCtorField, GetProp]`) still resolves.
+          allowExternCombine = case last of
+            ExternApp _ -> true
+            ExternTypeApp _ -> true
+            ExternDictType _ -> true
+            ExternAccessor (GetProp _) -> true
+            _ -> false
         in
-          case e.evalExternSpine env qual combinedSpine of
-            Just sem' -> sem'
-            Nothing ->
-              SemRef ref spine' $ defer \_ ->
-                neutralSpine (NeutVar qual) combinedSpine
+          if allowExternCombine then
+            case e.evalExternSpine env qual combinedSpine of
+              Just sem' -> sem'
+              Nothing ->
+                SemRef ref spine' $ defer \_ ->
+                  neutralSpine (NeutVar qual) combinedSpine
+          else
+            SemRef ref spine' $ defer \_ ->
+              neutralSpine (NeutVar qual) combinedSpine
   _ ->
     SemRef ref spine' $ defer \_ ->
       deref $ evalRefSpine env ref spine' sem last
@@ -1837,7 +1862,7 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr _ expr)) s
 evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr)) spine
   | Just member <- classAccessorField expr
   , leadingTys <- Array.mapMaybe extractExternTypeApp (Array.takeWhile (not <<< isNotTypeApp) spine)
-  , [ ExternApp args ] <- Array.dropWhile (not <<< isNotTypeApp) spine
+  , Just { head: ExternApp args, tail: afterApp } <- Array.uncons (Array.dropWhile (not <<< isNotTypeApp) spine)
   , Just { head: dictionary, tail: rest } <- Array.uncons args
   , Just dictInfo <- knownInstanceDictionary dictionary
   , (e.lookupDirective (EvalExtern qual) e.directives >>= Map.lookup InlineRef) /= Just InlineNever =
@@ -1848,11 +1873,12 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr
             <> case info.dictInstTy of
               Just dty -> [ ExternDictType dty ]
               Nothing -> []
-        memberSpine =
+        baseMemberSpine =
           dictPrefix
             <> [ ExternAccessor (GetProp member) ]
             <> map ExternTypeApp info.methodTys
             <> (if Array.null rest then [] else [ ExternApp rest ])
+        memberSpine = foldl snocSpine baseMemberSpine afterApp
         dictEnv = if Array.null group then env else addStop env (EvalExtern qual) InlineRef
       in
         case e.evalExternSpine dictEnv dictInfo.qual memberSpine of
@@ -1887,12 +1913,18 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
   , Just { head: ExternApp args, tail } <- Array.uncons (Array.filter isNotDictType spine)
   , mbDirs <- e.lookupDirective (EvalExtern qual) e.directives
   , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size mbDirs args tail
-      || ( (mbDirs >>= Map.lookup InlineRef) /= Just InlineNever
-             && allowHeuristicInlining Release env qual
-             && ( (Array.null tail && Array.any isSemLambdaArg args)
-                    || (Array.null group && returnsRecord expr)
-                )
-             && shouldInlineExternApp (Array.null group) qual analysis expr args
+      || ( case mbDirs >>= Map.lookup InlineRef of
+             Just InlineNever -> false
+             Just (InlineArity _) -> false
+             Just InlineAlways ->
+               allowHeuristicInlining Release env qual
+                 && ( (Array.null tail && Array.any isSemLambdaArg args)
+                        || (Array.null group && returnsRecord expr)
+                    )
+                 && shouldInlineExternApp (Array.null group) qual analysis expr args
+             _ ->
+               allowHeuristicInlining Release env qual
+                 && shouldInlineExternApp (Array.null group) qual analysis expr args
          )
   , Just instantiated <- instantiateForValueCall expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
@@ -2016,12 +2048,17 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                 Just (InlineArity n) | spineLeadingAppArity otherSpine >= n ->
                   map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 Just (InlineArity _) -> Nothing
-                _ | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else fromMaybe [] mbArgs
-                  , not (Array.null effectiveArgs)
-                  , allowHeuristicInlining profile env qual
-                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs
-                  , not (hasLocalRecFast analysis' rawBody) ->
-                    map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
+                _ | allowHeuristicInlining profile env qual ->
+                  case Array.head (Array.filter isNotTypeApp otherSpine) of
+                    Just (ExternApp args)
+                      | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else args
+                      , isDictProjectionSpine rawBody otherSpine
+                          || (shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs && not (hasLocalRecFast analysis' rawBody)) ->
+                          map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull (Just args))
+                    Just (ExternAccessor _)
+                      | shouldInlineExternAccessor qual analysis' rawBody acc ->
+                          map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull Nothing)
+                    _ -> Nothing
                 _ -> Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
   [] ->
@@ -2208,7 +2245,8 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
           Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n ->
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           Just (InlineArity _) -> Nothing
-          _ | Array.all isNotTypeApp (Array.dropWhile (not <<< isNotTypeApp) spine)
+          _
+            | Array.all (not <<< isRealTypeApp) spine
             , allowHeuristicInlining profile env qual
             , shouldInlineExternApp (Array.null group) qual analysis expr (spineLeadingAppArgs nonTypeSpine)
             , not (hasLocalRecFast analysis expr) ->
@@ -2294,6 +2332,52 @@ shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
           allowHeuristicInlining profile env qual && shouldInlineExternApp isNonRec qual analysis expr (spineLeadingAppArgs valApps)
     _ ->
       false
+
+-- | True when a dictionary member (typically a superclass thunk `\_ -> dict`)
+-- | is immediately projected through one or more record fields down to a
+-- | non-record leaf (such as a class method), discarding sibling superclass
+-- | bindings rather than materializing an intermediate dictionary record.
+isDictProjectionSpine :: NeutralExpr -> Array ExternSpine -> Boolean
+isDictProjectionSpine rawBody spine =
+  walk false Map.empty (Array.filter isNotTypeApp spine) rawBody
+  where
+  walk projected lets rest (NeutralExpr syn) = case syn of
+    Typed _ inner ->
+      walk projected lets rest inner
+    Let _ lvl rhs body | isCheapDictLet rhs ->
+      walk projected (Map.insert lvl rhs lets) rest body
+    Local _ lvl
+      | Just rhs <- Map.lookup lvl lets ->
+          walk projected lets rest rhs
+    Abs params body
+      | Just { head: ExternApp args, tail } <- Array.uncons rest
+      , Array.length args >= NonEmptyArray.length params ->
+          let
+            remArgs = Array.drop (NonEmptyArray.length params) args
+            nextRest = if Array.null remArgs then tail else Array.cons (ExternApp remArgs) tail
+          in
+            walk projected lets nextRest body
+    Lit (LitRecord props)
+      | Just { head: ExternAccessor (GetProp prop), tail } <- Array.uncons rest
+      , Just fieldBody <- Array.findMap (\(Prop k v) -> if k == prop then Just v else Nothing) props ->
+          walk true lets tail fieldBody
+      | otherwise ->
+          false
+    _ ->
+      projected
+
+  isCheapDictLet (NeutralExpr s) = case s of
+    Typed _ inner -> isCheapDictLet inner
+    Syn.TypeApp inner _ -> isCheapDictLet inner
+    Var _ -> true
+    Local _ _ -> true
+    Abs _ _ -> true
+    UncurriedAbs _ _ -> true
+    Lit (LitRecord props) -> Array.all (isCheapDictLet <<< propValue) props
+    Lit _ -> true
+    Accessor inner _ -> isCheapDictLet inner
+    CtorSaturated _ _ _ _ fields -> Array.all (isCheapDictLet <<< snd) fields
+    _ -> false
 
 isIdentityImplementation :: NeutralExpr -> Boolean
 isIdentityImplementation expr = case stripTyped expr of
@@ -2855,20 +2939,47 @@ shouldUnpackArray ident level binding body = do
       Nothing
 
 -- | Décide si une expression conditionnelle (case) doit être distribuée à travers son application.
+-- | Lorsque le corps est un `Let` dont la suite n'utilise pas la variable liée, distribue d'abord
+-- | la branche dans le seul consommateur immédiat afin d'éviter de dupliquer toute la suite et
+-- | de permettre la fusion case-of-case même au milieu d'une grande fonction.
 shouldDistributeBranches :: Maybe Ident -> Level -> BackendExpr -> BackendExpr -> Maybe BackendExpr
-shouldDistributeBranches ident level a body = do
-  let BackendAnalysis s2 = analysisOf body
+shouldDistributeBranches ident level a body =
   case untypedExpr a of
     ExprSyntax (BackendAnalysis s1) (Branch branches def)
-      | s2.size <= 128
-      , s1.result == KnownNeutral
-      , Just (Usage us) <- Map.lookup level s2.usages
-      , us.total == us.access + us.case -> do
-          -- TODO: Not sure what to do about analysis, or if it matters.
-          let analysis = analysisOf a <> bound level (analysisOf body)
-          Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesLet ident level branches def body
+      | s1.result == KnownNeutral ->
+          let
+            BackendAnalysis s2 = analysisOf body
+            analysis = analysisOf a <> bound level (analysisOf body)
+          in
+            case Map.lookup level s2.usages of
+              Just (Usage us) | us.total == us.access + us.case ->
+                case splitTypedLet body of
+                  Just { tys, ident2, level2, binding2, rest }
+                    | level /= level2
+                    , not (Map.member level (unwrap (analysisOf rest)).usages)
+                    , BackendAnalysis sb <- analysisOf binding2
+                    , sb.size <= 128
+                    , Just (Usage usb) <- Map.lookup level sb.usages
+                    , usb.total == usb.access + usb.case ->
+                        Just $ ExprRewrite (withRewrite analysis) $
+                          RewriteDistBranchesLetBinding ident level branches def tys ident2 level2 binding2 rest
+                  _
+                    | s2.size <= 128 ->
+                        Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesLet ident level branches def body
+                    | otherwise ->
+                        Nothing
+              _ ->
+                Nothing
     _ ->
       Nothing
+  where
+  splitTypedLet = go []
+    where
+    go tys = case _ of
+      ExprSyntax _ (Typed ty inner) -> go (Array.snoc tys ty) inner
+      ExprSyntax _ (Let ident2 level2 binding2 rest) ->
+        Just { tys, ident2, level2, binding2, rest }
+      _ -> Nothing
 
 -- | Distribue les applications régulières sur les branches d'une conditionnelle.
 shouldDistributeBranchApps :: BackendAnalysis -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> NonEmptyArray BackendExpr -> Maybe BackendExpr
@@ -2944,6 +3055,8 @@ hasEagerUnsafeEffect = go
       RewriteUnpackOp _ _ _ body -> go body
       RewriteDistBranchesLet _ _ branches def body ->
         Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def || go body
+      RewriteDistBranchesLetBinding _ _ branches def _ _ _ binding2 rest ->
+        Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def || go binding2 || go rest
       RewriteDistBranchesOp branches def _ ->
         Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def
 
@@ -3340,6 +3453,9 @@ foldBackendExpr foldSyntax foldRewrite = go
               foldSyntax $ Let ident level (foldSyntax (CtorSaturated qual ct ty tag (map go <$> values))) (go body)
         RewriteDistBranchesLet ident level branches def body ->
           foldSyntax $ Let ident level (foldSyntax (Branch (map go <$> branches) (go def))) (go body)
+        RewriteDistBranchesLetBinding ident level branches def tys ident2 level2 binding2 rest ->
+          foldSyntax $ Let ident level (foldSyntax (Branch (map go <$> branches) (go def)))
+            (foldr (\ty acc -> foldSyntax (Typed ty acc)) (foldSyntax (Let ident2 level2 (go binding2) (go rest))) tys)
         RewriteDistBranchesOp branches def op -> do
           let branches' = foldSyntax $ Branch (map go <$> branches) (go def)
           case op of
@@ -3447,6 +3563,9 @@ mentionsLevel target = go
       RewriteUnpackOp _ lvl op b -> goUnpack op || (lvl /= target && go b)
       RewriteDistBranchesLet _ lvl branches def b ->
         Foldable.any (\(Pair c br) -> go c || go br) branches || go def || (lvl /= target && go b)
+      RewriteDistBranchesLetBinding _ lvl branches def _ _ lvl2 binding2 rest ->
+        Foldable.any (\(Pair c br) -> go c || go br) branches || go def
+          || (lvl /= target && (go binding2 || (lvl2 /= target && go rest)))
       RewriteDistBranchesOp branches def op ->
         Foldable.any (\(Pair c br) -> go c || go br) branches || go def || goDist op
 

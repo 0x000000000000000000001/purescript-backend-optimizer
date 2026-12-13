@@ -430,16 +430,20 @@ buildSubst (ForAll vars body) typeArgs =
 buildSubst (ConstrainedType _ body) typeArgs = buildSubst body typeArgs
 buildSubst _ _ = Map.empty
 
+countConstraints :: ExprType -> Int
+countConstraints = case _ of
+  ConstrainedType constraints body -> Array.length constraints + countConstraints body
+  ForAll _ body -> countConstraints body
+  _ -> 0
+
 partitionArgs :: ExprType -> Array (Expr Ann) -> { dictArgs :: Array (Expr Ann), normalArgs :: Array (Expr Ann) }
-partitionArgs = go []
-  where
-  go acc (ConstrainedType constraints body) args =
-    let
-      numDicts = Array.length constraints
-    in
-      go (acc <> Array.take numDicts args) body (Array.drop numDicts args)
-  go acc (ForAll _ body) args = go acc body args
-  go acc _ args = { dictArgs: acc, normalArgs: args }
+partitionArgs ty args =
+  let
+    numDicts = countConstraints ty
+    dictArgs = Array.take numDicts args
+    normalArgs = Array.drop numDicts args
+  in
+    { dictArgs, normalArgs }
 
 stripStaticConstraints :: Array (Expr Ann) -> ExprType -> ExprType
 stripStaticConstraints dictArgs = case _ of
@@ -731,7 +735,7 @@ rewriteExprUsing lookupBody = goLocals
           newLocals = foldl
             ( \acc b -> case b of
                 NonRec (Binding _ ident val) -> Map.insert ident val acc
-                _ -> acc
+                Rec bs -> foldl (\a (Binding _ ident _) -> Map.delete ident a) acc bs
             )
             locals
             binds'
@@ -821,14 +825,17 @@ rewriteExprUsing lookupBody = goLocals
       in
         Binding ann' id (goLocals locals globalSubst innerSubst e)
 
-    goAlt (CaseAlternative binders cg) = CaseAlternative (map goBinder binders) (goCaseGuard cg)
+    goAlt (CaseAlternative binders cg) =
+      let
+        bound = foldl (\acc binder -> Set.union acc (binderIdents binder)) Set.empty binders
+        branchLocals = Map.filterKeys (\ident -> not (Set.member ident bound)) locals
+        goBranch = goLocals branchLocals globalSubst subst
+        goBranchGuard (Unconditional e) = Unconditional (goBranch e)
+        goBranchGuard (Guarded guards) = Guarded (map (\(Guard e1 e2) -> Guard (goBranch e1) (goBranch e2)) guards)
+      in
+        CaseAlternative (map goBinder binders) (goBranchGuard cg)
 
     goBinder binder = map (mapAnn f) binder
-
-    goCaseGuard (Unconditional e) = Unconditional (go e)
-    goCaseGuard (Guarded guards) = Guarded (map goGuard guards)
-
-    goGuard (Guard e1 e2) = Guard (go e1) (go e2)
 
     goProp (Prop p e) = Prop p (go e)
 
@@ -1235,13 +1242,16 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
         _ -> transformedExpr
 
   ExprLit ann lit -> ExprLit ann (map (monomorphizeExprWith modName lookup localDicts) lit)
-  ExprAbs ann id e -> ExprAbs ann id (monomorphizeExprWith modName lookup localDicts e)
+  ExprAbs ann id e -> ExprAbs ann id (monomorphizeExprWith modName lookup (Map.delete id localDicts) e)
   ExprLet ann binds e ->
     let
       newLocalDicts = Array.foldl
         ( \acc b -> case b of
-            NonRec (Binding _ id bindExpr) | isStatic bindExpr -> Map.insert id bindExpr acc
-            _ -> acc
+            NonRec (Binding _ id bindExpr) ->
+              if isStatic bindExpr then Map.insert id bindExpr acc
+              else Map.delete id acc
+            Rec bs ->
+              foldl (\a (Binding _ id _) -> Map.delete id a) acc bs
         )
         localDicts
         binds
@@ -1508,7 +1518,12 @@ staticCaseAliases exprs (CaseAlternative binders guard) =
        in CaseAlternative binders guard'
 
 monomorphizeAlt :: String -> SpecializationLookup -> Map Ident (Expr Ann) -> CaseAlternative Ann -> CaseAlternative Ann
-monomorphizeAlt modName lookup localDicts (CaseAlternative binders cg) = CaseAlternative binders (monomorphizeCaseGuard modName lookup localDicts cg)
+monomorphizeAlt modName lookup localDicts (CaseAlternative binders cg) =
+  let
+    bound = foldl (\acc binder -> Set.union acc (binderIdents binder)) Set.empty binders
+    branchDicts = Map.filterKeys (\ident -> not (Set.member ident bound)) localDicts
+  in
+    CaseAlternative binders (monomorphizeCaseGuard modName lookup branchDicts cg)
 
 monomorphizeCaseGuard :: String -> SpecializationLookup -> Map Ident (Expr Ann) -> CaseGuard Ann -> CaseGuard Ann
 monomorphizeCaseGuard modName lookup localDicts (Unconditional e) = Unconditional (monomorphizeExprWith modName lookup localDicts e)

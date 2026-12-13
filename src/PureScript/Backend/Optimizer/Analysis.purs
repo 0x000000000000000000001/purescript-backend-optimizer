@@ -279,7 +279,7 @@ analyze externAnalysis expr = case expr of
       $ capture CaptureClosure
       $ foldr (boundArg <<< snd) (analyzeDefault expr) args
   UncurriedApp hd tl ->
-    case syntaxOf hd of
+    case untypedSyntaxOf hd of
       Just (Local _ lvl) ->
         callArity lvl (Array.length tl) analysis
       _ ->
@@ -295,7 +295,7 @@ analyze externAnalysis expr = case expr of
       $ capture CaptureClosure
       $ foldr (boundArg <<< snd) (analyzeDefault expr) args
   UncurriedEffectApp hd tl ->
-    case syntaxOf hd of
+    case untypedSyntaxOf hd of
       Just (Local _ lvl) ->
         callArity lvl (Array.length tl) analysis
       _ ->
@@ -307,7 +307,7 @@ analyze externAnalysis expr = case expr of
         $ capture CaptureClosure
         $ analyzeDefault expr
   App hd tl | BackendAnalysis { args } <- analysisOf hd ->
-    withArgs remainingArgs case syntaxOf hd of
+    withArgs remainingArgs case untypedSyntaxOf hd of
       Just (Local _ lvl) ->
         withResult Unknown
           $ callArity lvl (NonEmptyArray.length tl)
@@ -328,7 +328,7 @@ analyze externAnalysis expr = case expr of
   TypeApp hd _ ->
     analysisOf hd
   Update hd _ ->
-    case syntaxOf hd of
+    case untypedSyntaxOf hd of
       Just (Local _ lvl) ->
         updated lvl analysis
       _ ->
@@ -359,7 +359,7 @@ analyze externAnalysis expr = case expr of
   PrimOp op ->
     case op of
       Op1 (OpIsTag qi) b
-        | Just (Local _ lvl) <- syntaxOf b ->
+        | Just (Local _ lvl) <- untypedSyntaxOf b ->
             cased lvl $ usedDep qi $ analysis
         | otherwise ->
             usedDep qi analysis
@@ -378,7 +378,7 @@ analyze externAnalysis expr = case expr of
   PrimUndefined ->
     analyzeDefault expr
   Accessor hd acc ->
-    case syntaxOf hd of
+    case untypedSyntaxOf hd of
       Just (Accessor _ _) ->
         analysis
       Just (Local _ lvl) ->
@@ -419,6 +419,12 @@ analyze externAnalysis expr = case expr of
   Typed _ a ->
     analysisOf a
 
+untypedSyntaxOf :: forall a. HasSyntax a => a -> Maybe (BackendSyntax a)
+untypedSyntaxOf x = case syntaxOf x of
+  Just (Typed _ inner) -> untypedSyntaxOf inner
+  Just (TypeApp inner _) -> untypedSyntaxOf inner
+  other -> other
+
 analyzeEffectBlock :: forall a. HasAnalysis a => HasSyntax a => (Qualified Ident -> Maybe String -> Maybe BackendAnalysis) -> BackendSyntax a -> BackendAnalysis
 analyzeEffectBlock externAnalysis expr = case expr of
   Let _ lvl a b ->
@@ -446,7 +452,7 @@ analyzeEffectBlock externAnalysis expr = case expr of
       $ bump
       $ analysisOf a
   UncurriedEffectApp hd tl ->
-    case syntaxOf hd of
+    case untypedSyntaxOf hd of
       Just (Local _ lvl) ->
         callArity lvl (Array.length tl) analysis
       _ ->

@@ -305,6 +305,8 @@ printBackendRewriteCase = case _ of
     printUnpackOpCase unpackOp
   RewriteDistBranchesLet _ _ _ _ _ ->
     printRewrite "DistLet"
+  RewriteDistBranchesLetBinding _ _ _ _ _ _ _ _ _ ->
+    printRewrite "DistLetBinding"
   RewriteDistBranchesOp _ _ distOp ->
     printDistOpCase distOp
 
