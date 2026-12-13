@@ -22,6 +22,17 @@ import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
 unify :: ExprType -> ExprType -> Map String ExprType -> Map String ExprType
 unify (ForAll _ t1) t2 subst = unify t1 t2 subst
 unify t1 (ForAll _ t2) subst = unify t1 t2 subst
+unify (ConstrainedType cs1 t1) (ConstrainedType cs2 t2) subst =
+  let
+    s1 = foldl
+      ( \acc (Tuple (Tuple p1 a1) (Tuple p2 a2)) ->
+          if p1 == p2 then foldl (\a (Tuple x y) -> unify x y a) acc (Array.zip a1 a2)
+          else acc
+      )
+      subst
+      (Array.zip cs1 cs2)
+  in
+    unify t1 t2 s1
 unify (ConstrainedType _ t1) t2 subst = unify t1 t2 subst
 unify t1 (ConstrainedType _ t2) subst = unify t1 t2 subst
 unify (Func args1 ret1) (Func args2 ret2) subst =

@@ -588,6 +588,11 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
       | Array.length fields == List.length args ->
           withApplicationType mbTy (List.length args) $
             NeutData qual ct ty tag (Array.zip fields (Array.fromFoldable args))
+    SemTypeApp _ fn, args
+      | Just (Tuple qual (Tuple ct (Tuple ty (Tuple tag fields)))) <- unwrapCtorDef fn
+      , Array.length fields == List.length args ->
+          withApplicationType mbTy (List.length args) $
+            NeutData qual ct ty tag (Array.zip fields (Array.fromFoldable args))
     fn, List.Nil ->
       case mbTy of
         Just ty -> SemTyped ty fn
@@ -612,6 +617,12 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
           SemTyped _ inner -> SemTyped ty inner
           _ -> SemTyped ty value
         Nothing -> value
+
+  unwrapCtorDef = case _ of
+    SemTyped _ inner -> unwrapCtorDef inner
+    SemTypeApp _ inner -> unwrapCtorDef inner
+    NeutCtorDef qual ct ty tag fields -> Just (Tuple qual (Tuple ct (Tuple ty (Tuple tag fields))))
+    _ -> Nothing
 
   -- Dictionaries are runtime arguments too. Consume their constraints before
   -- the ordinary parameters, preserving any partially applied result type.
@@ -809,6 +820,14 @@ isAliasNeutral (NeutralExpr (Typed _ inner)) = isAliasNeutral inner
 isAliasNeutral (NeutralExpr (Syn.TypeApp inner _)) = isAliasNeutral inner
 isAliasNeutral (NeutralExpr (Var _)) = true
 isAliasNeutral _ = false
+
+isSemLambdaArg :: BackendSemantics -> Boolean
+isSemLambdaArg = case _ of
+  SemTyped _ inner -> isSemLambdaArg inner
+  SemTypeApp _ inner -> isSemLambdaArg inner
+  SemLam _ _ -> true
+  SemMkFn _ -> true
+  _ -> false
 
 hasExplicitInlineForApp :: Boolean -> Int -> Maybe (Map InlineAccessor InlineDirective) -> Array BackendSemantics -> Array ExternSpine -> Boolean
 hasExplicitInlineForApp _ _ Nothing _ _ = false
@@ -1300,16 +1319,14 @@ floatLetWith = go
   go f ident1 binding1 k1 = case binding1 of
     SemLet ident2 binding2 k2 ->
       go makeLet ident2 binding2 \nextBinding2 ->
-        f ident1 (k2 nextBinding2) k1
+        go f ident1 (k2 nextBinding2) k1
     SemLetRec bindings k2 ->
       SemLetRec bindings \nextBindings ->
-        makeLet ident1 (k2 nextBindings) k1
-    SemTyped ty (SemLet ident2 binding2 k2) ->
-      go makeLet ident2 binding2 \nextBinding2 ->
-        f ident1 (SemTyped ty (k2 nextBinding2)) k1
-    SemTyped ty (SemLetRec bindings k2) ->
-      SemLetRec bindings \nextBindings ->
-        makeLet ident1 (SemTyped ty (k2 nextBindings)) k1
+        go f ident1 (k2 nextBindings) k1
+    SemTyped ty inner ->
+      go (\id b k -> f id (SemTyped ty b) k) ident1 inner k1
+    SemTypeApp ty inner ->
+      go (\id b k -> f id (SemTypeApp ty b) k) ident1 inner k1
     NeutFail _ ->
       binding1
     _ ->
@@ -1720,7 +1737,8 @@ envForGroup env@(Env e) ref acc group =
       EvalExtern (Qualified (Just moduleName) _) -> Env (e { currentModule = moduleName })
       _ -> env
   in
-    if Array.null group then scopedEnv else addStop scopedEnv ref acc
+    if Array.null group then scopedEnv
+    else foldl (\accEnv q -> addStop accEnv (EvalExtern q) acc) (addStop scopedEnv ref acc) group
 
 -- | Tente d'évaluer une fonction externe (FFI) si une implémentation sémantique (ForeignEval) est fournie pour elle.
 classAccessorField :: NeutralExpr -> Maybe String
@@ -1849,7 +1867,13 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternEx
 evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
   | Array.all (not <<< isRealTypeApp) (Array.takeWhile isNotAccessor spine)
   , Just { head: ExternApp args, tail } <- Array.uncons (Array.filter isNotDictType spine)
-  , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size (e.lookupDirective (EvalExtern qual) e.directives) args tail
+  , mbDirs <- e.lookupDirective (EvalExtern qual) e.directives
+  , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size mbDirs args tail
+      || (Array.null tail
+            && (mbDirs >>= Map.lookup InlineRef) /= Just InlineNever
+            && Array.any isSemLambdaArg args
+            && allowHeuristicInlining Release env qual
+            && shouldInlineExternApp (Array.null group) qual analysis expr args)
   , Just instantiated <- instantiateForValueCall expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
 -- A value application does not instantiate the implementation's quantifiers.
@@ -1970,6 +1994,10 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                   map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 Just (InlineArity n) | spineLeadingAppArity otherSpine >= n ->
                   map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
+                _ | Just args <- mbArgs
+                  , allowHeuristicInlining profile env qual
+                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
+                    map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 _ -> Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
   [] ->
@@ -2698,11 +2726,19 @@ rewriteInline ident level binding body = do
   let
     s2 = analysisOf body
     powAnalysis = case Map.lookup level (unwrap s2).usages of
-      Just (Usage { total }) ->
+      Just (Usage { total }) | total > 0 ->
         -- TODO: There may be more work to be done here wrt size.
         s2 <> power (analysisOf binding) total
-      Nothing ->
-        s2
+      _ ->
+        -- If `optimize` stops before applying this rewrite (e.g. size > 2000),
+        -- `foldBackendExpr` falls back to emitting `Let ident level binding body`.
+        -- Retain `binding`'s external deps so dead-binding elimination never
+        -- drops a top-level declaration still referenced by the unapplied Let.
+        let
+          BackendAnalysis a2 = s2
+          BackendAnalysis a1 = analysisOf binding
+        in
+          BackendAnalysis (a2 { deps = Set.union a2.deps a1.deps })
   ExprRewrite (withRewrite (bound level powAnalysis)) $ RewriteInline ident level binding body
 
 -- | Décide si une fonction peut subir une eta-réduction (ex: transformer \x -> f x en f).

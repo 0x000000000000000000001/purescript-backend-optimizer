@@ -18,6 +18,7 @@ mod purust_type_table {
         Record(usize),
         Row(Vec<(String, usize)>, Option<usize>),
         ForAll(Value, usize),
+        TypeLam(Value, usize),
         Constrained(Vec<(Value, Vec<usize>)>, usize),
     }
 
@@ -102,6 +103,7 @@ mod purust_type_table {
                 Ref::Row(fields, tail)
             }
             "ForAll" => Ref::ForAll(strings(&obj.get("vars")?)?, index(&obj.get("body")?)?),
+            "TypeLam" => Ref::TypeLam(strings(&obj.get("vars")?)?, index(&obj.get("body")?)?),
             "ConstrainedType" => {
                 let constraints = array(&obj.get("constraints")?, |constraint| {
                     let constraint = object(constraint)?;
@@ -143,6 +145,7 @@ mod purust_type_table {
                 Ty::Row(mk_array(fields), Rc::new(tail))
             }
             Ref::ForAll(vars, body) => Ty::ForAll(vars.clone(), get(rows, *body)?),
+            Ref::TypeLam(vars, body) => Ty::TypeLam(vars.clone(), get(rows, *body)?),
             Ref::Constrained(constraints, body) => {
                 let constraints = constraints.iter().map(|(fqn, indices)| Some(tuple(fqn.clone(), args(rows, indices)?)))
                     .collect::<Option<Vec<_>>>()?;

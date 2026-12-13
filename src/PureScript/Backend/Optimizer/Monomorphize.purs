@@ -431,27 +431,29 @@ buildSubst (ConstrainedType _ body) typeArgs = buildSubst body typeArgs
 buildSubst _ _ = Map.empty
 
 partitionArgs :: ExprType -> Array (Expr Ann) -> { dictArgs :: Array (Expr Ann), normalArgs :: Array (Expr Ann) }
-partitionArgs (ConstrainedType constraints _) args =
-  let
-    numDicts = Array.length constraints
-    dictArgs = Array.take numDicts args
-    normalArgs = Array.drop numDicts args
-  in
-    { dictArgs, normalArgs }
-partitionArgs (ForAll _ body) args = partitionArgs body args
-partitionArgs _ args = { dictArgs: [], normalArgs: args }
-
-
+partitionArgs = go []
+  where
+  go acc (ConstrainedType constraints body) args =
+    let
+      numDicts = Array.length constraints
+    in
+      go (acc <> Array.take numDicts args) body (Array.drop numDicts args)
+  go acc (ForAll _ body) args = go acc body args
+  go acc _ args = { dictArgs: acc, normalArgs: args }
 
 stripStaticConstraints :: Array (Expr Ann) -> ExprType -> ExprType
 stripStaticConstraints dictArgs = case _ of
   ConstrainedType constraints body ->
     let
-      newConstraints = Array.mapMaybe (\(Tuple d c) -> if isStatic d then Nothing else Just c) (Array.zip dictArgs constraints)
-      remainingConstraints = Array.drop (Array.length dictArgs) constraints
+      n = Array.length constraints
+      hereDicts = Array.take n dictArgs
+      restDicts = Array.drop n dictArgs
+      newConstraints = Array.mapMaybe (\(Tuple d c) -> if isStatic d then Nothing else Just c) (Array.zip hereDicts constraints)
+      remainingConstraints = Array.drop (Array.length hereDicts) constraints
       finalConstraints = newConstraints <> remainingConstraints
+      body' = stripStaticConstraints restDicts body
     in
-      if Array.length finalConstraints == 0 then stripStaticConstraints dictArgs body else ConstrainedType finalConstraints (stripStaticConstraints dictArgs body)
+      if Array.length finalConstraints == 0 then body' else ConstrainedType finalConstraints body'
   ForAll vars body -> ForAll vars (stripStaticConstraints dictArgs body)
   t -> t
 
@@ -499,8 +501,14 @@ collectExpr globalAstMap modName acc expr = case expr of
                  unifySpine _ [] s = s
                  unifySpine (ForAll _ t) args' s = unifySpine t args' s
                  unifySpine (ConstrainedType constraints t) args' s =
-                   let numConstraints = Array.length constraints
-                   in unifySpine t (Array.drop numConstraints args') s
+                   let
+                     numConstraints = Array.length constraints
+                     appliedDicts = Array.take numConstraints args'
+                     s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
+                       let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                       in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
+                     ) s (Array.zip constraints appliedDicts)
+                   in unifySpine t (Array.drop numConstraints args') s1
                  unifySpine (Func paramTypes ret) args' s =
                    let
                      numParams = Array.length paramTypes
@@ -575,8 +583,14 @@ collectLocalExpr targets recs acc expr = case expr of
             unifySpine _ [] s = s
             unifySpine (ForAll _ t) args' s = unifySpine t args' s
             unifySpine (ConstrainedType constraints t) args' s =
-              let numConstraints = Array.length constraints
-              in unifySpine t (Array.drop numConstraints args') s
+              let
+                numConstraints = Array.length constraints
+                appliedDicts = Array.take numConstraints args'
+                s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
+                  let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                  in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
+                ) s (Array.zip constraints appliedDicts)
+              in unifySpine t (Array.drop numConstraints args') s1
             unifySpine (Func paramTypes ret) args' s =
               let
                 numParams = Array.length paramTypes
@@ -872,45 +886,66 @@ bodySubstitution info expr = case inferExprType expr of
 
 applyStaticArgs :: Array (Expr Ann) -> Array (Expr Ann) -> Expr Ann -> Expr Ann
 applyStaticArgs dictArgs normalArgs functionBody =
-  let
-    -- Traverse every supplied argument once so retained dynamic dictionary
-    -- binders are not consumed again as normal parameters.
-    args = map (Tuple "dict") dictArgs <> map (Tuple "norm") normalArgs
-    result = goCollect args functionBody
-  in
-    substituteVars result.subst result.expr
+  go Map.empty (map (Tuple "dict") dictArgs <> map (Tuple "norm") normalArgs) functionBody
   where
-  goCollect args e = case Array.uncons args of
-    Nothing -> { subst: Map.empty, expr: e }
+  go subst args e = case Array.uncons args of
+    Nothing -> substituteVars subst e
     Just { head: Tuple prefix a, tail: as' } ->
-      if isStatic a then
-        case e of
-          ExprAbs ann id b ->
-            let
-              rest = goCollect as' b
-            in
-              { subst: Map.insert id a rest.subst, expr: keepUnused prefix ann id rest.expr }
-          _ -> 
-            let
-              freshId = Ident ("__eta_" <> prefix <> "_" <> show (Array.length as'))
-              ann = getExprAnn e
-              etaBody = applyEtaArgument freshId a e
-              rest = goCollect as' etaBody
-            in
-              { subst: Map.insert freshId a rest.subst, expr: keepUnused prefix ann freshId rest.expr }
-      else
-        case e of
-          ExprAbs _ id b -> 
-            let rest = goCollect as' b
-            in { subst: rest.subst, expr: ExprAbs (getExprAnn e) id rest.expr }
-          _ ->
-            let
-              freshId = Ident ("__eta_" <> prefix <> "_" <> show (Array.length as'))
-              ann = getExprAnn e
-              etaBody = applyEtaArgument freshId a e
-              rest = goCollect as' etaBody
-            in
-              { subst: rest.subst, expr: ExprAbs ann freshId rest.expr }
+      case e of
+        ExprLet letAnn binds body ->
+          let
+            bound = foldl
+              ( \acc b -> case b of
+                  NonRec (Binding _ id _) -> Set.insert id acc
+                  Rec bs -> foldl (\acc2 (Binding _ id _) -> Set.insert id acc2) acc bs
+              )
+              Set.empty
+              binds
+            staticFvs = foldl
+              (\acc (Tuple _ arg) -> if isStatic arg then Set.union acc (collectFreeVars arg) else acc)
+              Set.empty
+              args
+          in
+            if Set.isEmpty (Set.intersection bound staticFvs) then
+              let
+                subst' = Map.filterKeys (\k -> not (Set.member k bound)) subst
+                binds' = map
+                  ( \b -> case b of
+                      NonRec (Binding annB id rhs) -> NonRec (Binding annB id (substituteVars subst' rhs))
+                      Rec bs -> Rec (map (\(Binding annB id rhs) -> Binding annB id (substituteVars subst' rhs)) bs)
+                  )
+                  binds
+                remDicts = Array.mapMaybe (\(Tuple p arg) -> if p == "dict" then Just arg else Nothing) args
+                letAnn' = mapAnn (stripStaticConstraints remDicts) letAnn
+              in
+                ExprLet letAnn' binds' (go subst' args body)
+            else
+              applyOne subst prefix a as' e
+        _ -> applyOne subst prefix a as' e
+
+  applyOne subst prefix a as' e =
+    if isStatic a then
+      case e of
+        ExprAbs ann id b ->
+          keepUnused prefix ann id (go (Map.insert id a subst) as' b)
+        _ ->
+          let
+            freshId = Ident ("__eta_" <> prefix <> "_" <> show (Array.length as'))
+            ann = getExprAnn e
+            etaBody = applyEtaArgument freshId a e
+          in
+            keepUnused prefix ann freshId (go (Map.insert freshId a subst) as' etaBody)
+    else
+      case e of
+        ExprAbs ann id b ->
+          ExprAbs ann id (go (Map.delete id subst) as' b)
+        _ ->
+          let
+            freshId = Ident ("__eta_" <> prefix <> "_" <> show (Array.length as'))
+            ann = getExprAnn e
+            etaBody = applyEtaArgument freshId a e
+          in
+            ExprAbs ann freshId (go (Map.delete freshId subst) as' etaBody)
 
   applyEtaArgument ident arg fn =
     let
@@ -1147,7 +1182,29 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
         ExprVar (Ann varAnn) (Qualified (Just mod) (Ident name)) | Just hasSpecialization <- lookup (unwrap mod <> "." <> name) ->
           let
              genericType = fromMaybe Any varAnn.type
-             subst = buildSubst genericType typeArgs
+             substFromTypeArgs = buildSubst genericType typeArgs
+             unifyCallSpine _ [] s = s
+             unifyCallSpine (ForAll _ t) as s = unifyCallSpine t as s
+             unifyCallSpine (ConstrainedType constraints t) as s =
+               let
+                 numConstraints = Array.length constraints
+                 appliedDicts = Array.take numConstraints as
+                 s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
+                   let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                   in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
+                 ) s (Array.zip constraints appliedDicts)
+               in unifyCallSpine t (Array.drop numConstraints as) s1
+             unifyCallSpine (Func paramTypes ret) as s =
+               let
+                 numParams = Array.length paramTypes
+                 appliedArgs = Array.take numParams as
+                 s1 = foldl (\currentSubst (Tuple paramType appliedArg) ->
+                   let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                   in unify paramType actualType currentSubst
+                 ) s (Array.zip paramTypes appliedArgs)
+               in unifyCallSpine ret (Array.drop numParams as) s1
+             unifyCallSpine _ _ s = s
+             subst = unifyCallSpine genericType args' substFromTypeArgs
              stripForAlls = case _ of
                ForAll _ b -> stripForAlls b
                x -> x
@@ -1312,8 +1369,14 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                       unifySpine _ [] s = s
                       unifySpine (ForAll _ t) args' s = unifySpine t args' s
                       unifySpine (ConstrainedType constraints t) args' s =
-                        let numConstraints = Array.length constraints
-                        in unifySpine t (Array.drop numConstraints args') s
+                        let
+                          numConstraints = Array.length constraints
+                          appliedDicts = Array.take numConstraints args'
+                          s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
+                            let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                            in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
+                          ) s (Array.zip constraints appliedDicts)
+                        in unifySpine t (Array.drop numConstraints args') s1
                       unifySpine (Func paramTypes ret) args' s =
                         let
                           numParams = Array.length paramTypes

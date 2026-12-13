@@ -17,6 +17,7 @@ import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
 import Data.String as String
+import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
 import Prelude (comparing, eq, map, not, otherwise, show, ($), (&&), (-), (<$>), (<<<), (<=), (<>), (==))
 import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Prop(..), Qualified(..), propKey)
@@ -84,6 +85,7 @@ coreForeignSemantics = Map.fromFoldable semantics
     , data_semiring_numAdd
     , data_semiring_numMul
     , data_string_codePoints_toCodePointArray
+    , data_string_codeUnits_length
     , effect_bindE
     , effect_pureE
     , effect_unsafe_unsafePerformEffect
@@ -362,6 +364,21 @@ data_string_codePoints_toCodePointArray = Tuple (qualified "Data.String.CodePoin
       Just $ NeutLit $ LitArray $ NeutLit <<< LitInt <<< fromEnum <$> String.toCodePointArray str
     _ ->
       Nothing
+
+data_string_codeUnits_length :: ForeignSemantics
+data_string_codeUnits_length = Tuple (qualified "Data.String.CodeUnits" "length") go
+  where
+  go _ _ = case _ of
+    [ ExternApp [ arg ] ]
+      | Just str <- unwrapLitString arg ->
+          Just $ NeutLit $ LitInt $ SCU.length str
+    _ ->
+      Nothing
+
+  unwrapLitString = case _ of
+    SemTyped _ inner -> unwrapLitString inner
+    NeutLit (LitString str) -> Just str
+    _ -> Nothing
 
 unsafe_coerce_unsafeCoerce :: ForeignSemantics
 unsafe_coerce_unsafeCoerce = Tuple (qualified "Unsafe.Coerce" "unsafeCoerce") go

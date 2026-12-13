@@ -65,7 +65,7 @@ import Control.Monad.RWS (ask)
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
-import Data.Foldable (foldMap, foldl)
+import Data.Foldable (any, foldMap, foldl)
 import Data.FoldableWithIndex (foldMapWithIndex, foldlWithIndex, foldrWithIndex)
 import Data.Function (on)
 import Data.FunctorWithIndex (mapWithIndex)
@@ -222,8 +222,21 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
           )
       # Map.fromFoldable
 
+    localExports :: Set Ident
+    localExports = Set.fromFoldable mod.exports
+
+    alignedDecls :: Array (Bind Ann)
+    alignedDecls = alignClassMemberAnnotations mod.classDecls mod.decls
+
+    singleUsePrivate :: Set Ident
+    singleUsePrivate =
+      let counts = countLocalDeclRefs mod.name alignedDecls
+      in foldlWithIndex (\id acc n ->
+           if n == 1 && not (Set.member id localExports) then Set.insert id acc else acc
+         ) Set.empty counts
+
     moduleBindings :: Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr)))
-    moduleBindings = toBackendTopLevelBindingGroups (alignClassMemberAnnotations mod.classDecls mod.decls) env
+    moduleBindings = toBackendTopLevelBindingGroups singleUsePrivate alignedDecls env
       { dataTypes = dataTypes
       , directives =
           foldlWithIndex
@@ -234,9 +247,6 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
             directives.exports
       , moduleImplementations = Map.empty
       }
-
-    localExports :: Set Ident
-    localExports = Set.fromFoldable mod.exports
 
     isBindingUsed :: forall a. Set (Qualified Ident) -> Tuple Ident a -> Boolean
     isBindingUsed deps (Tuple ident _) =
@@ -305,23 +315,23 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
 
 type WithDeps = Tuple (Set (Qualified Ident))
 
-toBackendTopLevelBindingGroups :: Array (Bind Ann) -> ConvertM (Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr))))
-toBackendTopLevelBindingGroups binds env = do
-  let result = mapAccumL toBackendTopLevelBindingGroup env binds
+toBackendTopLevelBindingGroups :: Set Ident -> Array (Bind Ann) -> ConvertM (Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr))))
+toBackendTopLevelBindingGroups singleUsePrivate binds env = do
+  let result = mapAccumL (toBackendTopLevelBindingGroup singleUsePrivate) env binds
   result
     { value =
         (\as -> { recursive: (NonEmptyArray.head as).recursive, bindings: _.bindings =<< NonEmptyArray.toArray as }) <$>
           Array.groupBy ((&&) `on` (not <<< _.recursive)) result.value
     }
 
-toBackendTopLevelBindingGroup :: ConvertEnv -> Bind Ann -> Accum ConvertEnv (BackendBindingGroup Ident (WithDeps NeutralExpr))
-toBackendTopLevelBindingGroup env = case _ of
+toBackendTopLevelBindingGroup :: Set Ident -> ConvertEnv -> Bind Ann -> Accum ConvertEnv (BackendBindingGroup Ident (WithDeps NeutralExpr))
+toBackendTopLevelBindingGroup singleUsePrivate env = case _ of
   Rec bindings -> do
     let group = (\(Binding _ ident _) -> Qualified (Just env.currentModule) ident) <$> bindings
-    mapAccumL (toTopLevelBackendBinding group) env bindings
+    mapAccumL (toTopLevelBackendBinding singleUsePrivate group) env bindings
       # overValue { recursive: true, bindings: _ }
   NonRec binding -> do
-    mapAccumL (toTopLevelBackendBinding []) env [ binding ]
+    mapAccumL (toTopLevelBackendBinding singleUsePrivate []) env [ binding ]
       # overValue { recursive: false, bindings: _ }
   where
   overValue f a =
@@ -333,8 +343,8 @@ toBackendTopLevelBindingGroup env = case _ of
 -- | - everything in-between the two are the steps that were taken from `head` to `last`
 type OptimizationSteps = Array (Tuple (Qualified Ident) (NonEmptyArray BackendExpr))
 
-toTopLevelBackendBinding :: Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
-toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
+toTopLevelBackendBinding :: Set Ident -> Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
+toTopLevelBackendBinding singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
   let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, directives: env.directives, lookupDirective: env.lookupDirective }
   let qualifiedIdent = Qualified (Just env.currentModule) ident
   let backendExpr = toBackendExpr cfn env
@@ -361,7 +371,24 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
       , moduleImplementations = insertQualifiedIdentImpl qualifiedIdentCompare qualifiedIdent impl env.moduleImplementations
       , optimizationSteps = maybe env.optimizationSteps (Array.snoc env.optimizationSteps <<< Tuple qualifiedIdent) $ NonEmptyArray.fromArray mbSteps
       , directives =
-          case inferTransitiveDirective env.optimizationProfile env.currentModule env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn of
+          let
+            inferredDirs = inferTransitiveDirective env.optimizationProfile env.currentModule env.lookupDirective env.directives (unwrap (fst impl)).size (snd impl) backendExpr cfn
+            singleUseDirs =
+              case env.optimizationProfile, inferredDirs of
+                Release, Nothing
+                  | Array.null group
+                  , not isDict
+                  , Set.member ident singleUsePrivate
+                  , (unwrap (fst impl)).size <= 384
+                  , arity <- directTopAbsArity expr'
+                  , arity >= 1
+                  , not (hasLocalRec expr')
+                  , isAbstractionEliminating (bindingAnn.type <|> mbType) arity expr'
+                  , isNothing (env.lookupDirective (EvalExtern qualifiedIdent) env.directives >>= Map.lookup InlineRef) ->
+                      let inlineAr = fromMaybe arity (firstHigherOrderArity (bindingAnn.type <|> mbType) arity)
+                      in Just (Map.singleton InlineRef (InlineArity inlineAr))
+                _, _ -> inferredDirs
+          in case singleUseDirs of
             Just dirs ->
               Map.alter
                 case _ of
@@ -385,6 +412,128 @@ toTopLevelBackendBinding group env (Binding (Ann bindingAnn) ident cfn) = do
       }
   , value: Tuple ident (Tuple (unwrap (fst impl)).deps expr')
   }
+
+directTopAbsArity :: NeutralExpr -> Int
+directTopAbsArity = case _ of
+  NeutralExpr (Typed _ inner) -> directTopAbsArity inner
+  NeutralExpr (Syn.TypeApp inner _) -> directTopAbsArity inner
+  NeutralExpr (Abs args body) -> NonEmptyArray.length args + directTopAbsArity body
+  NeutralExpr (UncurriedAbs args body) -> Array.length args + directTopAbsArity body
+  _ -> 0
+
+peelTopAbs :: NeutralExpr -> NeutralExpr
+peelTopAbs = case _ of
+  NeutralExpr (Typed _ inner) -> peelTopAbs inner
+  NeutralExpr (Syn.TypeApp inner _) -> peelTopAbs inner
+  NeutralExpr (Abs _ body) -> peelTopAbs body
+  NeutralExpr (UncurriedAbs _ body) -> peelTopAbs body
+  other -> other
+
+bodyReturnsAbs :: NeutralExpr -> Boolean
+bodyReturnsAbs = case _ of
+  NeutralExpr (Typed _ inner) -> bodyReturnsAbs inner
+  NeutralExpr (Syn.TypeApp inner _) -> bodyReturnsAbs inner
+  NeutralExpr (Abs _ _) -> true
+  NeutralExpr (UncurriedAbs _ _) -> true
+  NeutralExpr (Let _ _ _ body) -> bodyReturnsAbs body
+  NeutralExpr (Branch arms fb) -> bodyReturnsAbs fb || any (\(Pair _ b) -> bodyReturnsAbs b) arms
+  _ -> false
+
+surfaceTypeArity :: ExprType -> Int
+surfaceTypeArity = case _ of
+  ForAll _ inner -> surfaceTypeArity inner
+  ConstrainedType _ inner -> 1 + surfaceTypeArity inner
+  Func args res -> Array.length args + surfaceTypeArity res
+  _ -> 0
+
+containsFuncType :: ExprType -> Boolean
+containsFuncType = case _ of
+  Func _ _ -> true
+  ConstrainedType _ _ -> true
+  ForAll _ inner -> containsFuncType inner
+  Array inner -> containsFuncType inner
+  Record (Row fields _) -> any (containsFuncType <<< snd) fields
+  ADT _ _ args -> any containsFuncType args
+  _ -> false
+
+hasHigherOrderParam :: ExprType -> Boolean
+hasHigherOrderParam = case _ of
+  ForAll _ inner -> hasHigherOrderParam inner
+  ConstrainedType _ _ -> true
+  Func args res -> any containsFuncType args || hasHigherOrderParam res
+  _ -> false
+
+firstHigherOrderArity :: Maybe ExprType -> Int -> Maybe Int
+firstHigherOrderArity mbTy maxArity = mbTy >>= go 0
+  where
+  go idx = case _ of
+    ForAll _ inner -> go idx inner
+    ConstrainedType _ _ -> Just (min maxArity (idx + 1))
+    Func args res ->
+      case Array.findIndex containsFuncType args of
+        Just k -> Just (min maxArity (idx + k + 1))
+        Nothing -> go (idx + Array.length args) res
+    _ -> Nothing
+
+isAbstractionEliminating :: Maybe ExprType -> Int -> NeutralExpr -> Boolean
+isAbstractionEliminating mbTy arity expr' =
+  maybe false hasHigherOrderParam mbTy
+    || maybe false (\ty -> arity > surfaceTypeArity ty) mbTy
+    || bodyReturnsAbs (peelTopAbs expr')
+
+hasLocalRec :: NeutralExpr -> Boolean
+hasLocalRec (NeutralExpr syn) = case syn of
+  LetRec _ _ _ -> true
+  _ -> any hasLocalRec syn
+
+countLocalDeclRefs :: ModuleName -> Array (Bind Ann) -> Map Ident Int
+countLocalDeclRefs modName decls = foldl countBind Map.empty decls
+  where
+  bump id m = Map.alter (Just <<< maybe 1 (_ + 1)) id m
+
+  countBind acc = case _ of
+    NonRec (Binding _ _ expr) -> countExpr Set.empty acc expr
+    Rec bindings -> foldl (\a (Binding _ _ expr) -> countExpr Set.empty a expr) acc bindings
+
+  binderBound :: Binder Ann -> Set Ident
+  binderBound = case _ of
+    BinderVar _ id -> Set.singleton id
+    BinderNamed _ id b -> Set.insert id (binderBound b)
+    BinderConstructor _ _ _ bs -> foldl (\s b -> Set.union s (binderBound b)) Set.empty bs
+    BinderLit _ lit -> foldl (\s b -> Set.union s (binderBound b)) Set.empty lit
+    BinderNull _ -> Set.empty
+
+  countExpr :: Set Ident -> Map Ident Int -> Expr Ann -> Map Ident Int
+  countExpr shadowed acc = case _ of
+    ExprVar _ (Qualified (Just mn) id) | mn == modName -> bump id acc
+    ExprVar _ (Qualified Nothing id) | not (Set.member id shadowed) -> bump id acc
+    ExprVar _ _ -> acc
+    ExprLit _ lit -> foldl (countExpr shadowed) acc lit
+    ExprApp _ f x -> countExpr shadowed (countExpr shadowed acc f) x
+    ExprAbs _ id body -> countExpr (Set.insert id shadowed) acc body
+    ExprTypeApp _ inner _ -> countExpr shadowed acc inner
+    ExprAccessor _ inner _ -> countExpr shadowed acc inner
+    ExprUpdate _ base props -> foldl (\a (Prop _ v) -> countExpr shadowed a v) (countExpr shadowed acc base) props
+    ExprConstructor _ _ _ _ -> acc
+    ExprLet _ binds body ->
+      let
+        shadowed' = foldl (\s b -> case b of
+          NonRec (Binding _ id _) -> Set.insert id s
+          Rec bs -> foldl (\s2 (Binding _ id _) -> Set.insert id s2) s bs
+        ) shadowed binds
+        acc1 = foldl (\a b -> case b of
+          NonRec (Binding _ _ rhs) -> countExpr shadowed' a rhs
+          Rec bs -> foldl (\a2 (Binding _ _ rhs) -> countExpr shadowed' a2 rhs) a bs
+        ) acc binds
+      in countExpr shadowed' acc1 body
+    ExprCase _ heads alts ->
+      let acc1 = foldl (countExpr shadowed) acc heads
+      in foldl (\a (CaseAlternative binders cg) ->
+           let sh = foldl (\s b -> Set.union s (binderBound b)) shadowed binders
+           in case cg of
+             Unconditional e -> countExpr sh a e
+             Guarded gs -> foldl (\a2 (Guard g e) -> countExpr sh (countExpr sh a2 g) e) a gs
+         ) acc1 alts
 
 -- | Already-normal bindings that `optimize` (`eval` + `quote`) leaves unchanged
 -- | under the Dev profile: ADT constructor definitions, scalar literals, pure
@@ -508,9 +657,22 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           NeutralExpr (Abs args body) -> NonEmptyArray.length args + absArity body
           NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
           _ -> 0
+        isSuperclassDictThunk = case _ of
+          NeutralExpr (Typed _ inner) -> isSuperclassDictThunk inner
+          NeutralExpr (Syn.TypeApp inner _) -> isSuperclassDictThunk inner
+          NeutralExpr (Abs args body) | NonEmptyArray.length args == 1 -> returnsDict body
+          _ -> false
+        returnsDict = case _ of
+          NeutralExpr (Typed _ inner) -> returnsDict inner
+          NeutralExpr (Syn.TypeApp inner _) -> returnsDict inner
+          NeutralExpr (Let _ _ _ body) -> returnsDict body
+          NeutralExpr (Lit (LitRecord _)) -> true
+          NeutralExpr (Var _) -> true
+          _ -> false
         memberDirectives = case impl of
           ExternDict group _ members -> members >>= \(Prop prop (Tuple analysis body)) ->
-            if (unwrap analysis).size <= memberBudget then
+            if (unwrap analysis).size <= memberBudget
+              || (isRelease && (unwrap analysis).size <= 512 && Array.all (\q -> not (Set.member q (unwrap analysis).deps)) group && isSuperclassDictThunk body) then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
               ]
@@ -522,7 +684,7 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
               , Tuple (InlineSpineProp prop) (InlineArity 2)
               ]
             else []
-          _ | dictSize <= 512 ->
+          _ | not isRecursiveGroup && dictSize <= 512 ->
                 props >>= \p -> [ Tuple (InlineProp p) InlineAlways, Tuple (InlineSpineProp p) InlineAlways ]
             | otherwise ->
                 []
@@ -579,9 +741,22 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           NeutralExpr (Abs args body) -> NonEmptyArray.length args + absArity body
           NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
           _ -> 0
+        isSuperclassDictThunk = case _ of
+          NeutralExpr (Typed _ inner) -> isSuperclassDictThunk inner
+          NeutralExpr (Syn.TypeApp inner _) -> isSuperclassDictThunk inner
+          NeutralExpr (Abs args body) | NonEmptyArray.length args == 1 -> returnsDict body
+          _ -> false
+        returnsDict = case _ of
+          NeutralExpr (Typed _ inner) -> returnsDict inner
+          NeutralExpr (Syn.TypeApp inner _) -> returnsDict inner
+          NeutralExpr (Let _ _ _ body) -> returnsDict body
+          NeutralExpr (Lit (LitRecord _)) -> true
+          NeutralExpr (Var _) -> true
+          _ -> false
         memberDirectives = case impl of
           ExternDict group _ members -> members >>= \(Prop prop (Tuple analysis body)) ->
-            if (unwrap analysis).size <= memberBudget then
+            if (unwrap analysis).size <= memberBudget
+              || (isRelease && (unwrap analysis).size <= 512 && Array.all (\q -> not (Set.member q (unwrap analysis).deps)) group && isSuperclassDictThunk body) then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
               ]
@@ -595,8 +770,8 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
             else []
           -- A dictionary whose optimized form is not a record literal has no
           -- member analyses to budget. Only force its declared members inline
-          -- while the whole dictionary is small.
-          _ | dictSize <= 512 ->
+          -- while the whole dictionary is small and non-recursive.
+          _ | not isRecursiveGroup && dictSize <= 512 ->
                 props >>= \p -> [ Tuple (InlineProp p) InlineAlways, Tuple (InlineSpineProp p) InlineAlways ]
             | otherwise ->
                 []
@@ -1632,5 +1807,5 @@ memberSubstitution classDecls (Ident member) ty = do
 
   constraintsOf = case _ of
     ForAll _ body -> constraintsOf body
-    ConstrainedType constraints _ -> constraints
+    ConstrainedType constraints body -> constraints <> constraintsOf body
     _ -> []

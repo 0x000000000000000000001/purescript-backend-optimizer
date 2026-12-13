@@ -311,6 +311,7 @@ mod purust_text {
             Record(usize),
             Row(Vec<(String, usize)>, Option<usize>),
             ForAll(Value, usize),
+            TypeLam(Value, usize),
             Constrained(Vec<(Value, Vec<usize>)>, usize),
         }
 
@@ -435,6 +436,7 @@ mod purust_text {
                     Ref::Row(fields, tail)
                 }
                 "ForAll" => Ref::ForAll(strings_value(f_vars?)?, as_index(f_body?)?),
+                "TypeLam" => Ref::TypeLam(strings_value(f_vars?)?, as_index(f_body?)?),
                 "ConstrainedType" => {
                     let items = f_constraints?.array()?;
                     let mut constraints = Vec::with_capacity(items.len());
@@ -535,6 +537,10 @@ mod purust_text {
                 Ref::ForAll(vars, body) => {
                     let b = resolve_at(body, next_depth, scalars, refs, rows, state)?;
                     Rc::new(Ty::ForAll(vars, b))
+                }
+                Ref::TypeLam(vars, body) => {
+                    let b = resolve_at(body, next_depth, scalars, refs, rows, state)?;
+                    Rc::new(Ty::TypeLam(vars, b))
                 }
                 Ref::Constrained(constraints, body) => {
                     let out = if constraints.is_empty() {
