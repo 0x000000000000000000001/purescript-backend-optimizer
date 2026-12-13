@@ -552,6 +552,14 @@ snocApp prev next = case Array.last prev of
     Array.snoc prev (ExternApp [ next ])
 
 -- | Évalue l'application d'une fonction à ses arguments (l'épine). Gère la beta-réduction si la fonction est une abstraction connue.
+-- | Float `SemLet` wrappers (e.g. local dictionary/lambda bindings) out of
+-- | `SemRef` arguments so extern-app heuristics see the underlying record/lambda.
+hasLeadingSemLet :: BackendSemantics -> Boolean
+hasLeadingSemLet = case _ of
+  SemLet _ _ _ -> true
+  SemTyped _ inner -> hasLeadingSemLet inner
+  _ -> false
+
 evalApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
 evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
   where
@@ -568,6 +576,14 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
           nextTy = mbTy >>= consumeApplicationType 1
         in
           go nextTy env' (k nextArg) args
+    SemRef ref sp sem, List.Cons arg args
+      | Array.all (not <<< isNotTypeApp) sp
+      , hasLeadingSemLet arg ->
+          floatLet arg \arg' ->
+            let
+              nextTy = mbTy >>= consumeApplicationType 1
+            in
+              go nextTy env' (evalRef env' ref sp (ExternApp [ arg' ]) sem) args
     SemRef ref sp sem, List.Cons arg args ->
       let
         nextTy = mbTy >>= consumeApplicationType 1
@@ -1323,6 +1339,8 @@ floatLetWith = go
     SemLetRec bindings k2 ->
       SemLetRec bindings \nextBindings ->
         go f ident1 (k2 nextBindings) k1
+    SemTyped ty1 (SemTyped _ inner) ->
+      go f ident1 (SemTyped ty1 inner) k1
     SemTyped ty inner ->
       go (\id b k -> f id (SemTyped ty b) k) ident1 inner k1
     SemTypeApp ty inner ->
@@ -1869,11 +1887,13 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
   , Just { head: ExternApp args, tail } <- Array.uncons (Array.filter isNotDictType spine)
   , mbDirs <- e.lookupDirective (EvalExtern qual) e.directives
   , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size mbDirs args tail
-      || (Array.null tail
-            && (mbDirs >>= Map.lookup InlineRef) /= Just InlineNever
-            && Array.any isSemLambdaArg args
-            && allowHeuristicInlining Release env qual
-            && shouldInlineExternApp (Array.null group) qual analysis expr args)
+      || ( (mbDirs >>= Map.lookup InlineRef) /= Just InlineNever
+             && allowHeuristicInlining Release env qual
+             && ( (Array.null tail && Array.any isSemLambdaArg args)
+                    || (Array.null group && returnsRecord expr)
+                )
+             && shouldInlineExternApp (Array.null group) qual analysis expr args
+         )
   , Just instantiated <- instantiateForValueCall expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
 -- A value application does not instantiate the implementation's quantifiers.
@@ -1984,6 +2004,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
               _ -> Nothing
           otherSpine ->
             let
+              leadingArgs = spineLeadingAppArgs otherSpine
               mbArgs = case Array.head otherSpine of
                 Just (ExternApp args) -> Just args
                 _ -> Nothing
@@ -1994,9 +2015,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                   map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 Just (InlineArity n) | spineLeadingAppArity otherSpine >= n ->
                   map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
-                _ | Just args <- mbArgs
+                Just (InlineArity _) -> Nothing
+                _ | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else fromMaybe [] mbArgs
+                  , not (Array.null effectiveArgs)
                   , allowHeuristicInlining profile env qual
-                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
+                  , not (hasLocalRec rawBody)
+                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs ->
                     map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 _ -> Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
@@ -2183,6 +2207,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n ->
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+          Just (InlineArity _) -> Nothing
+          _ | Array.all isNotTypeApp (Array.dropWhile (not <<< isNotTypeApp) spine)
+            , not (hasLocalRec expr)
+            , allowHeuristicInlining profile env qual
+            , shouldInlineExternApp (Array.null group) qual analysis expr (spineLeadingAppArgs nonTypeSpine) ->
+              Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           _ -> Nothing
       _ -> Nothing
   _ ->
@@ -2193,6 +2223,15 @@ spineLeadingAppArity = go 0
   where
   go acc arr = case Array.uncons arr of
     Just { head: ExternApp args, tail } -> go (acc + Array.length args) tail
+    Just { head: ExternTypeApp _, tail } -> go acc tail
+    Just { head: ExternDictType _, tail } -> go acc tail
+    _ -> acc
+
+spineLeadingAppArgs :: Array ExternSpine -> Array BackendSemantics
+spineLeadingAppArgs = go []
+  where
+  go acc arr = case Array.uncons arr of
+    Just { head: ExternApp args, tail } -> go (acc <> args) tail
     Just { head: ExternTypeApp _, tail } -> go acc tail
     Just { head: ExternDictType _, tail } -> go acc tail
     _ -> acc
@@ -2250,8 +2289,9 @@ shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
       case unwrapLit expr of
         NeutralExpr (Lit lit) -> shouldInlineExternLiteral lit
         _ -> allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr
-    [ ExternApp args ] ->
-      allowHeuristicInlining profile env qual && shouldInlineExternApp isNonRec qual analysis expr args
+    valApps
+      | Just { head: ExternApp _ } <- Array.uncons valApps ->
+          allowHeuristicInlining profile env qual && shouldInlineExternApp isNonRec qual analysis expr (spineLeadingAppArgs valApps)
     _ ->
       false
 
@@ -2961,9 +3001,19 @@ shouldInlineExternApp isNonRec _ (BackendAnalysis s) body args =
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
     || (delayed && or (Array.zipWith shouldInlineExternAppArg s.args args) && s.size < 16)
     || (isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRec body))
+    || (isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRec body))
     || (isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRec body))
   where
   delayed = Array.length s.args > 0
+
+returnsRecord :: NeutralExpr -> Boolean
+returnsRecord (NeutralExpr syn) = case syn of
+  Typed _ inner -> returnsRecord inner
+  Abs _ body -> returnsRecord body
+  UncurriedAbs _ body -> returnsRecord body
+  Let _ _ _ body -> returnsRecord body
+  Lit (LitRecord _) -> true
+  _ -> false
 
 hasLocalRec :: NeutralExpr -> Boolean
 hasLocalRec (NeutralExpr syn) = case syn of
@@ -2980,23 +3030,34 @@ shouldInlineExternAppArg (Usage u) = unwrapSemTyped >>> case _ of
 -- | lambda parameter used exactly once (no duplication of the lambda body).
 shouldInlineExternSingleLambdaArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternSingleLambdaArg (Usage u) = unwrapSemTyped >>> case _ of
+  SemTypeApp _ inner -> shouldInlineExternSingleLambdaArg (Usage u) inner
   SemLam _ _ -> u.total == 1
   _ -> false
 
 -- | Inline small combinators applied to a known record/dictionary/constructor
--- | whose parameter is only ever projected (dictionary passing, IsSymbol, etc.).
+-- | whose parameter is projected or forwarded as a static record dictionary.
 shouldInlineExternDictArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternDictArg (Usage u) arg =
-  u.total > 0 && u.access == u.total && isKnownStructArg arg
+  u.total > 0 && ((u.access == u.total && isKnownStructArg arg) || isKnownRecordArg arg)
   where
   isKnownStructArg = unwrapSemTyped >>> case _ of
     SemTypeApp _ inner -> isKnownStructArg inner
     NeutLit (LitRecord _) -> true
     NeutData _ _ _ _ _ -> true
-    SemRef _ [] sem -> case unwrapSemTyped (force sem) of
-      NeutLit (LitRecord _) -> true
-      NeutData _ _ _ _ _ -> true
-      _ -> false
+    SemRef _ refSpine sem | Array.all (not <<< isNotTypeApp) refSpine ->
+      case unwrapSemTyped (force sem) of
+        NeutLit (LitRecord _) -> true
+        NeutData _ _ _ _ _ -> true
+        _ -> false
+    _ -> false
+
+  isKnownRecordArg = unwrapSemTyped >>> case _ of
+    SemTypeApp _ inner -> isKnownRecordArg inner
+    NeutLit (LitRecord _) -> true
+    SemRef _ refSpine sem | Array.all (not <<< isNotTypeApp) refSpine ->
+      case unwrapSemTyped (force sem) of
+        NeutLit (LitRecord _) -> true
+        _ -> false
     _ -> false
 
 -- | Vérifie si la sémantique d'une expression implique des effets de bord.
@@ -3028,7 +3089,8 @@ isPartialAssocOp = case _ of
 -- | Décide s'il faut inliner l'accès externe à un enregistrement.
 shouldInlineExternAccessor :: Qualified Ident -> BackendAnalysis -> NeutralExpr -> BackendAccessor -> Boolean
 shouldInlineExternAccessor _ (BackendAnalysis s) _ _ =
-  s.complexity <= Deref && s.size < 16
+  (s.complexity <= Deref && s.size < 16)
+    || (s.complexity <= KnownSize && s.size < 8 && Map.isEmpty s.usages)
 
 -- | Décide s'il faut inliner un littéral externe (souvent toujours vrai).
 shouldInlineExternLiteral :: Literal NeutralExpr -> Boolean
@@ -3088,7 +3150,8 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
     | n == 0 = do
         let name = foldMap ((_ <> ".") <<< unwrap) mn <> id
         unsafeCrashWith $ name <> ": Possible infinite optimization loop."
-    | (BackendAnalysis { size }) <- analysisOf expr1, size > 2000 =
+    | (BackendAnalysis { size, rewrite }) <- analysisOf expr1
+    , size > 2000 && (not rewrite || size > 8000) =
         let
           expr2 = optimizeChunk ctx env expr1
         in

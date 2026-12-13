@@ -66,3 +66,24 @@ test("record and constructor literals with non-trivial fields keep their let bin
   const resTriv = Sem.makeLet(identX)(recTrivial)(h);
   assert.ok(!(resTriv instanceof Sem.SemLet), "trivial record literal stays inlined");
 });
+
+test("nested SemTyped and chained SemLet wrappers float cleanly without leaking inner lets", () => {
+  const identZ = ident("z");
+  const chained = new Sem.SemTyped(
+    C.Int.value,
+    new Sem.SemTyped(
+      C.Int.value,
+      new Sem.SemLet(identX, call(), (x) => new Sem.SemLet(identZ, g(x), (z) => new Sem.NeutApp(new Sem.NeutVar(qualified("Fixture", "k")), [z]))),
+    ),
+  );
+  const result = Sem.makeLet(identY)(chained)(h);
+  assert.ok(result instanceof Sem.SemLet, "outermost let is x");
+  assert.deepStrictEqual(result.value0, identX);
+  const mid = result.value2(result.value1);
+  assert.ok(mid instanceof Sem.SemLet, "second let is z");
+  assert.deepStrictEqual(mid.value0, identZ);
+  const inner = mid.value2(mid.value1);
+  assert.ok(inner instanceof Sem.SemLet, "third let is y");
+  assert.deepStrictEqual(inner.value0, identY);
+  assert.ok(!(inner.value1 instanceof Sem.SemLet), "no nested SemLet remains inside y");
+});
