@@ -900,18 +900,18 @@ toExternImpl env group isDict expr = case unwrapTyped expr of
     let dictTy = findOuterDictType expr
     let fieldTys = collectRecordFieldTypes expr
     let propsWithAnalysis = map (\(Prop k v) -> Prop k (freeze (attachFieldForAll fieldTys k v))) props
-    let Tuple _ expr' = freeze expr
-    Tuple (Tuple (analysisOf expr) (ExternDict group dictTy propsWithAnalysis)) expr'
+    let Tuple analysis expr' = freeze expr
+    Tuple (Tuple analysis (ExternDict group dictTy propsWithAnalysis)) expr'
   app | isDict, Just (Tuple fieldTys props) <- getLitRecordWithFields app -> do
     let dictTy = findOuterDictType expr
     let allFieldTys = Map.union fieldTys (collectRecordFieldTypes expr)
     let propsWithAnalysis = map (\(Prop k v) -> Prop k (freeze (attachFieldForAll allFieldTys k v))) props
-    let Tuple _ expr' = freeze expr
-    Tuple (Tuple (analysisOf expr) (ExternDict group dictTy propsWithAnalysis)) expr'
+    let Tuple analysis expr' = freeze expr
+    Tuple (Tuple analysis (ExternDict group dictTy propsWithAnalysis)) expr'
   ExprSyntax _ (CtorDef ct ty tag fields) -> do
-    let Tuple _ expr' = freeze expr
+    let Tuple analysis expr' = freeze expr
     let meta = fromMaybe { constructors: Map.empty, size: 0 } $ lookupStringImpl stringCompare ty env.dataTypes
-    Tuple (Tuple (analysisOf expr) (ExternCtor meta ct ty tag fields)) expr'
+    Tuple (Tuple analysis (ExternCtor meta ct ty tag fields)) expr'
   _ -> do
     let Tuple analysis expr' = freeze expr
     Tuple (Tuple analysis (ExternExpr group expr')) expr'

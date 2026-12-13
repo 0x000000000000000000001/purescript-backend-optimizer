@@ -74,6 +74,7 @@ import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe, isNothing)
 import Data.Monoid (power)
 import Data.Newtype (class Newtype, unwrap)
+import Data.Set (Set)
 import Data.Set as Set
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
@@ -2891,7 +2892,8 @@ shouldUnpackCtor ident level a body = do
       | Just (Usage us) <- Map.lookup level s2.usages
       , us.total == us.access + us.case -> do
           -- TODO: Not sure what to do about analysis, or if it matters.
-          let analysis = foldr (append <<< analysisOf <<< snd) (complex NonTrivial (bound level (BackendAnalysis s2))) fields
+          let BackendAnalysis s = foldr (append <<< analysisOf <<< snd) (complex NonTrivial (bound level (BackendAnalysis s2))) fields
+          let analysis = BackendAnalysis s { deps = Set.insert qual s.deps }
           Just $ ExprRewrite (withRewrite analysis) $ RewriteUnpackOp ident level (UnpackData qual ct ty tag fields) body
     _ ->
       Nothing
@@ -3424,7 +3426,68 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
 
 -- | Gèle (freeze) une expression optimisée pour la transformer en sémantique neutre, prête à être utilisée ou inlinée par d'autres modules.
 freeze :: BackendExpr -> Tuple BackendAnalysis NeutralExpr
-freeze init = Tuple (analysisOf init) $ foldBackendExpr NeutralExpr (\_ neutExpr -> neutExpr) init
+freeze init =
+  let
+    neut = foldBackendExpr NeutralExpr (\_ neutExpr -> neutExpr) init
+    analysis = case analysisOf init of
+      a@(BackendAnalysis s)
+        | not s.rewrite -> a
+        | otherwise ->
+            let
+              extraDeps = pendingRewriteDeps init
+            in
+              if Set.isEmpty extraDeps then a
+              else BackendAnalysis s { deps = Set.union s.deps extraDeps }
+  in
+    Tuple analysis neut
+
+-- | Collect dependencies that `foldBackendExpr` materializes back into syntax
+-- | when pending `ExprRewrite` nodes remain unfired at `freeze` time (for
+-- | example after `optimizeChunk` stops on a `size > 2000` binding). In
+-- | particular, `rewriteInline` omits a dead `Let` binding's `deps` expecting a
+-- | subsequent pass to drop the binding, whereas `freeze` emits the `Let`.
+pendingRewriteDeps :: BackendExpr -> Set (Qualified Ident)
+pendingRewriteDeps = go
+  where
+  go = case _ of
+    ExprSyntax (BackendAnalysis s) syn
+      | not s.rewrite -> Set.empty
+      | otherwise -> Foldable.foldMap go syn
+    ExprRewrite _ rw -> case rw of
+      RewriteInline _ _ binding body ->
+        Set.union (unwrap (analysisOf binding)).deps (Set.union (go binding) (go body))
+      RewriteUncurry _ _ _ binding body ->
+        Set.union (unwrap (analysisOf binding)).deps (Set.union (go binding) (go body))
+      RewriteStop qual ->
+        Set.singleton qual
+      RewriteUnpackOp _ _ op body ->
+        Set.union (goUnpack op) (go body)
+      RewriteDistBranchesLet _ _ branches def body ->
+        Set.union
+          (Foldable.foldMap (\(Pair c b) -> Set.union (go c) (go b)) branches)
+          (Set.union (go def) (go body))
+      RewriteDistBranchesLetBinding _ _ branches def _ _ _ binding2 rest ->
+        Set.union
+          (Foldable.foldMap (\(Pair c b) -> Set.union (go c) (go b)) branches)
+          (Set.union (go def) (Set.union (go binding2) (go rest)))
+      RewriteDistBranchesOp branches def op ->
+        Set.union
+          (Foldable.foldMap (\(Pair c b) -> Set.union (go c) (go b)) branches)
+          (Set.union (go def) (goDist op))
+
+  goUnpack = case _ of
+    UnpackRecord props -> Foldable.foldMap (\(Prop _ v) -> go v) props
+    UnpackUpdate hd props -> Set.union (go hd) (Foldable.foldMap (\(Prop _ v) -> go v) props)
+    UnpackArray exprs -> Foldable.foldMap go exprs
+    UnpackData qual _ _ _ fields -> Set.insert qual (Foldable.foldMap (go <<< snd) fields)
+
+  goDist = case _ of
+    DistApp spine -> Foldable.foldMap go spine
+    DistUncurriedApp spine -> Foldable.foldMap go spine
+    DistAccessor _ -> Set.empty
+    DistPrimOp1 _ -> Set.empty
+    DistPrimOp2L _ rhs -> go rhs
+    DistPrimOp2R lhs _ -> go lhs
 
 -- | Parcourt de manière récursive (fold) un arbre d'expressions optimisées (BackendExpr).
 foldBackendExpr :: forall a. (BackendSyntax a -> a) -> (BackendRewrite BackendExpr -> a -> a) -> BackendExpr -> a
