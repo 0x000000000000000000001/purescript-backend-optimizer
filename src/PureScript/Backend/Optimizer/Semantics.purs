@@ -2019,8 +2019,8 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                 _ | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else fromMaybe [] mbArgs
                   , not (Array.null effectiveArgs)
                   , allowHeuristicInlining profile env qual
-                  , not (hasLocalRec rawBody)
-                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs ->
+                  , shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs
+                  , not (hasLocalRecFast analysis' rawBody) ->
                     map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
                 _ -> Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
@@ -2209,9 +2209,9 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           Just (InlineArity _) -> Nothing
           _ | Array.all isNotTypeApp (Array.dropWhile (not <<< isNotTypeApp) spine)
-            , not (hasLocalRec expr)
             , allowHeuristicInlining profile env qual
-            , shouldInlineExternApp (Array.null group) qual analysis expr (spineLeadingAppArgs nonTypeSpine) ->
+            , shouldInlineExternApp (Array.null group) qual analysis expr (spineLeadingAppArgs nonTypeSpine)
+            , not (hasLocalRecFast analysis expr) ->
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
           _ -> Nothing
       _ -> Nothing
@@ -2995,14 +2995,14 @@ shouldInlineExternReference _ (BackendAnalysis s) _ =
 
 -- | Décide s'il faut inliner l'application d'une fonction externe en analysant le coût et le contexte de l'application.
 shouldInlineExternApp :: Boolean -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Spine BackendSemantics -> Boolean
-shouldInlineExternApp isNonRec _ (BackendAnalysis s) body args =
+shouldInlineExternApp isNonRec _ an@(BackendAnalysis s) body args =
   (s.complexity <= Deref && s.size < 16)
     || (Map.isEmpty s.usages && not s.externs && s.size < 64)
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
     || (delayed && or (Array.zipWith shouldInlineExternAppArg s.args args) && s.size < 16)
-    || (isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRec body))
-    || (isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRec body))
-    || (isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRec body))
+    || (isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
+    || (isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
+    || (isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRecFast an body))
   where
   delayed = Array.length s.args > 0
 
@@ -3015,10 +3015,68 @@ returnsRecord (NeutralExpr syn) = case syn of
   Lit (LitRecord _) -> true
   _ -> false
 
+-- | Fast guard before scanning for `LetRec`: `analyze` marks every `LetRec`
+-- | `NonTrivial` (absorbing under `max`), so non-`NonTrivial` terms never have one.
+hasLocalRecFast :: BackendAnalysis -> NeutralExpr -> Boolean
+hasLocalRecFast (BackendAnalysis s) expr = s.complexity == NonTrivial && hasLocalRec expr
+
 hasLocalRec :: NeutralExpr -> Boolean
 hasLocalRec (NeutralExpr syn) = case syn of
   LetRec _ _ _ -> true
-  other -> Foldable.any hasLocalRec other
+  Var _ -> false
+  Local _ _ -> false
+  CtorDef _ _ _ _ -> false
+  PrimUndefined -> false
+  Fail _ -> false
+  Lit lit -> case lit of
+    LitArray xs -> anyExpr xs
+    LitRecord ps -> anyProp ps
+    _ -> false
+  App f xs -> hasLocalRec f || anyExprNea xs
+  Syn.TypeApp e _ -> hasLocalRec e
+  Typed _ e -> hasLocalRec e
+  Abs _ b -> hasLocalRec b
+  UncurriedAbs _ b -> hasLocalRec b
+  UncurriedEffectAbs _ b -> hasLocalRec b
+  UncurriedApp f xs -> hasLocalRec f || anyExpr xs
+  UncurriedEffectApp f xs -> hasLocalRec f || anyExpr xs
+  Accessor e _ -> hasLocalRec e
+  Update e ps -> hasLocalRec e || anyProp ps
+  CtorSaturated _ _ _ _ fs -> anyTuple fs
+  Let _ _ v b -> hasLocalRec v || hasLocalRec b
+  EffectBind _ _ v b -> hasLocalRec v || hasLocalRec b
+  EffectPure e -> hasLocalRec e
+  EffectDefer e -> hasLocalRec e
+  Branch ps d -> anyPair ps || hasLocalRec d
+  PrimOp op -> case op of
+    Op1 _ a -> hasLocalRec a
+    Op2 _ a b -> hasLocalRec a || hasLocalRec b
+  PrimEffect eff -> case eff of
+    EffectRefNew a -> hasLocalRec a
+    EffectRefRead a -> hasLocalRec a
+    EffectRefWrite a b -> hasLocalRec a || hasLocalRec b
+  where
+  anyExpr xs = loop 0
+    where
+    loop i = case Array.index xs i of
+      Nothing -> false
+      Just x -> hasLocalRec x || loop (i + 1)
+  anyExprNea xs = anyExpr (NonEmptyArray.toArray xs)
+  anyProp ps = loop 0
+    where
+    loop i = case Array.index ps i of
+      Nothing -> false
+      Just (Prop _ v) -> hasLocalRec v || loop (i + 1)
+  anyTuple fs = loop 0
+    where
+    loop i = case Array.index fs i of
+      Nothing -> false
+      Just (Tuple _ v) -> hasLocalRec v || loop (i + 1)
+  anyPair ps = loop 0 (NonEmptyArray.toArray ps)
+    where
+    loop i arr = case Array.index arr i of
+      Nothing -> false
+      Just (Pair c b) -> hasLocalRec c || hasLocalRec b || loop (i + 1) arr
 
 -- | Analyse un argument d'application externe pour déterminer son impact sur la décision d'inlining.
 shouldInlineExternAppArg :: Usage -> BackendSemantics -> Boolean
@@ -3135,23 +3193,24 @@ derive instance Generic NeutralExpr _
 -- | Le point d'entrée principal de l'optimisation pour une fonction donnée. Orchestre l'évaluation partielle, l'inlining et la réification (quote).
 optimize :: Boolean -> Ctx -> Env -> Qualified Ident -> Int -> BackendExpr -> Tuple (Array BackendExpr) BackendExpr
 optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
-  go (if traceSteps then pure originalExpr else List.Nil) initN originalExpr
+  go (if traceSteps then pure originalExpr else List.Nil) initN 0 originalExpr
   where
-  go steps n expr1 = do
-    let Tuple rewrite expr2 = goStep n expr1
+  go steps n prevSize expr1 = do
+    let BackendAnalysis { size: curSize } = analysisOf expr1
+    let Tuple rewrite expr2 = goStep n prevSize expr1
     let newSteps = if traceSteps then List.Cons expr2 steps else steps
     if rewrite then
-      go newSteps (n - 1) expr2
+      go newSteps (n - 1) curSize expr2
     else
       Tuple (Array.reverse (List.toUnfoldable newSteps)) expr2
 
-  goStep :: Int -> BackendExpr -> Tuple Boolean BackendExpr
-  goStep n expr1
+  goStep :: Int -> Int -> BackendExpr -> Tuple Boolean BackendExpr
+  goStep n prevSize expr1
     | n == 0 = do
         let name = foldMap ((_ <> ".") <<< unwrap) mn <> id
         unsafeCrashWith $ name <> ": Possible infinite optimization loop."
     | (BackendAnalysis { size, rewrite }) <- analysisOf expr1
-    , size > 2000 && (not rewrite || size > 8000) =
+    , size > 2000 && (not rewrite || size > 4000 || (prevSize > 2000 && size >= prevSize)) =
         let
           expr2 = optimizeChunk ctx env expr1
         in

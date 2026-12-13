@@ -10,7 +10,7 @@ module PureScript.Backend.Optimizer.TypeSubstitution
 import Prelude
 
 import Data.Array as Array
-import Data.Foldable (any, foldMap, foldl)
+import Data.Foldable (any, foldl)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
@@ -32,89 +32,89 @@ substituteMaybe :: Map String ExprType -> ExprType -> Maybe ExprType
 substituteMaybe substitution
   | Map.isEmpty substitution = \_ -> Nothing
   | otherwise = go
-  where
-  go ty = case ty of
-    TypeVar name -> Map.lookup name substitution
-    Array item -> map Array (go item)
-    ADT name path args ->
-      let
-        args' = mapMaybeChanged go args
-        argsVal = fromMaybe args args'
-      in
-        case normalizeAdt name argsVal of
-          Just norm -> Just norm
-          Nothing -> map (ADT name path) args'
-    TypeApp fn args ->
-      let
-        fn' = go fn
-        args' = mapMaybeChanged go args
-        fnVal = fromMaybe fn fn'
-        argsVal = fromMaybe args args'
-      in
-        case reduceTypeApp fnVal argsVal of
-          Just reduced -> Just reduced
-          Nothing -> case fn', args' of
-            Nothing, Nothing -> Nothing
-            _, _ -> Just (TypeApp fnVal argsVal)
-    Func args result -> case mapMaybeChanged go args, go result of
-      Nothing, Nothing -> case result of
-        Func more ret2 -> Just (Func (args <> more) ret2)
+      where
+      go ty = case ty of
+        TypeVar name -> Map.lookup name substitution
+        Array item -> map Array (go item)
+        ADT name path args ->
+          let
+            args' = mapTypesChanged go args
+            argsVal = fromMaybe args args'
+          in
+            case normalizeAdt name argsVal of
+              Just norm -> Just norm
+              Nothing -> map (ADT name path) args'
+        TypeApp fn args ->
+          let
+            fn' = go fn
+            args' = mapTypesChanged go args
+            fnVal = fromMaybe fn fn'
+            argsVal = fromMaybe args args'
+          in
+            case reduceTypeApp fnVal argsVal of
+              Just reduced -> Just reduced
+              Nothing -> case fn', args' of
+                Nothing, Nothing -> Nothing
+                _, _ -> Just (TypeApp fnVal argsVal)
+        Func args result -> case mapTypesChanged go args, go result of
+          Nothing, Nothing -> case result of
+            Func more ret2 -> Just (Func (args <> more) ret2)
+            _ -> Nothing
+          args', result' -> Just (mkFunc (fromMaybe args args') (fromMaybe result result'))
+        Row fields tail ->
+          let
+            fields' = mapRowFieldsChanged go fields
+          in
+            case tail of
+              Nothing -> map (\fs -> Row fs Nothing) fields'
+              Just tailTy -> case go tailTy of
+                Just (Row tailFields tailRest) ->
+                  Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
+                Just tailTy' ->
+                  Just (Row (fromMaybe fields fields') (Just tailTy'))
+                Nothing -> case tailTy of
+                  Row tailFields tailRest ->
+                    Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
+                  _ -> map (\fs -> Row fs tail) fields'
+        Record row -> map Record (go row)
+        ForAll vars body ->
+          let
+            scoped = foldl (flip Map.delete) substitution vars
+          in
+            if Map.isEmpty scoped then Nothing
+            else if not (anyBoundCaptured vars scoped) then
+              map (ForAll vars) (substituteMaybe scoped body)
+            else
+              let
+                res = underForAll substitution vars body
+              in
+                Just (ForAll res.vars (substitute res.substitution res.body))
+        TypeLam vars body ->
+          let
+            scoped = foldl (flip Map.delete) substitution vars
+          in
+            if Map.isEmpty scoped then Nothing
+            else if not (anyBoundCaptured vars scoped) then
+              map (TypeLam vars) (substituteMaybe scoped body)
+            else
+              let
+                res = underForAll substitution vars body
+              in
+                Just (TypeLam res.vars (substitute res.substitution res.body))
+        ConstrainedType constraints body ->
+          let
+            constraints' = mapConstraintsChanged go constraints
+            body' = go body
+          in
+            case constraints', body' of
+              Nothing, Nothing -> Nothing
+              _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
         _ -> Nothing
-      args', result' -> Just (mkFunc (fromMaybe args args') (fromMaybe result result'))
-    Row fields tail ->
-      let
-        fields' = mapMaybeChanged (\(Tuple k v) -> map (Tuple k) (go v)) fields
-      in
-        case tail of
-          Nothing -> map (\fs -> Row fs Nothing) fields'
-          Just tailTy -> case go tailTy of
-            Just (Row tailFields tailRest) ->
-              Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
-            Just tailTy' ->
-              Just (Row (fromMaybe fields fields') (Just tailTy'))
-            Nothing -> case tailTy of
-              Row tailFields tailRest ->
-                Just (Row (fromMaybe fields fields' <> tailFields) tailRest)
-              _ -> map (\fs -> Row fs tail) fields'
-    Record row -> map Record (go row)
-    ForAll vars body ->
-      let
-        scoped = foldl (flip Map.delete) substitution vars
-      in
-        if Map.isEmpty scoped then Nothing
-        else if not (anyBoundCaptured vars scoped) then
-          map (ForAll vars) (substituteMaybe scoped body)
-        else
-          let
-            res = underForAll substitution vars body
-          in
-            Just (ForAll res.vars (substitute res.substitution res.body))
-    TypeLam vars body ->
-      let
-        scoped = foldl (flip Map.delete) substitution vars
-      in
-        if Map.isEmpty scoped then Nothing
-        else if not (anyBoundCaptured vars scoped) then
-          map (TypeLam vars) (substituteMaybe scoped body)
-        else
-          let
-            res = underForAll substitution vars body
-          in
-            Just (TypeLam res.vars (substitute res.substitution res.body))
-    ConstrainedType constraints body ->
-      let
-        constraints' = mapMaybeChanged (\(Tuple cls args) -> map (Tuple cls) (mapMaybeChanged go args)) constraints
-        body' = go body
-      in
-        case constraints', body' of
-          Nothing, Nothing -> Nothing
-          _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
-    _ -> Nothing
 
--- | Zero-allocation scan over an array that copies only from the first changed
--- | element onward, returning `Nothing` if every element returned `Nothing`.
-mapMaybeChanged :: forall a. (a -> Maybe a) -> Array a -> Maybe (Array a)
-mapMaybeChanged f xs = scan 0
+-- | Zero-allocation scans over concrete type arrays that return `Nothing` when
+-- | every element is unchanged and perform a single O(n) pass when one changes.
+mapTypesChanged :: (ExprType -> Maybe ExprType) -> Array ExprType -> Maybe (Array ExprType)
+mapTypesChanged f xs = scan 0
   where
   n = Array.length xs
   scan i
@@ -123,12 +123,65 @@ mapMaybeChanged f xs = scan 0
         Nothing -> Nothing
         Just x -> case f x of
           Nothing -> scan (i + 1)
-          Just x' -> Just (build (Array.snoc (Array.slice 0 i xs) x') (i + 1))
-  build acc i
-    | i >= n = acc
+          Just x' -> Just $ Array.mapWithIndex
+            (\j cur -> if j < i then cur else if j == i then x' else fromMaybe cur (f cur))
+            xs
+
+mapRowFieldsChanged
+  :: (ExprType -> Maybe ExprType)
+  -> Array (Tuple String ExprType)
+  -> Maybe (Array (Tuple String ExprType))
+mapRowFieldsChanged f xs = scan 0
+  where
+  n = Array.length xs
+  scan i
+    | i >= n = Nothing
     | otherwise = case Array.index xs i of
-        Nothing -> acc
-        Just x -> build (Array.snoc acc (fromMaybe x (f x))) (i + 1)
+        Nothing -> Nothing
+        Just (Tuple k v) -> case f v of
+          Nothing -> scan (i + 1)
+          Just v' ->
+            let
+              first = Tuple k v'
+            in
+              Just $ Array.mapWithIndex
+                ( \j cur ->
+                    if j < i then cur
+                    else if j == i then first
+                    else case cur of
+                      Tuple k2 v2 -> case f v2 of
+                        Nothing -> cur
+                        Just v2' -> Tuple k2 v2'
+                )
+                xs
+
+mapConstraintsChanged
+  :: (ExprType -> Maybe ExprType)
+  -> Array (Tuple (Array String) (Array ExprType))
+  -> Maybe (Array (Tuple (Array String) (Array ExprType)))
+mapConstraintsChanged f xs = scan 0
+  where
+  n = Array.length xs
+  scan i
+    | i >= n = Nothing
+    | otherwise = case Array.index xs i of
+        Nothing -> Nothing
+        Just (Tuple cls args) -> case mapTypesChanged f args of
+          Nothing -> scan (i + 1)
+          Just args' ->
+            let
+              first = Tuple cls args'
+            in
+              Just $ Array.mapWithIndex
+                ( \j cur ->
+                    if j < i then cur
+                    else if j == i then first
+                    else case cur of
+                      Tuple cls2 args2 -> case mapTypesChanged f args2 of
+                        Nothing -> cur
+                        Just args2' -> Tuple cls2 args2'
+                )
+                xs
 
 mkFunc :: Array ExprType -> ExprType -> ExprType
 mkFunc args = case _ of
@@ -167,20 +220,26 @@ reduceTypeApp head args = case head of
         in
           Just (if Array.null remArgs then reduced else applyTypeApp reduced remArgs)
   ADT "Prim.Array" _ prev ->
-    let all = prev <> args
-    in case all of
-      [ elem ] -> Just (Array elem)
-      _ -> Just (ADT "Prim.Array" [ "Prim", "Array" ] all)
+    let
+      all = prev <> args
+    in
+      case all of
+        [ elem ] -> Just (Array elem)
+        _ -> Just (ADT "Prim.Array" [ "Prim", "Array" ] all)
   ADT "Prim.Function" _ prev ->
-    let all = prev <> args
-    in case all of
-      [ a, b ] -> Just (mkFunc [ a ] b)
-      _ -> Just (ADT "Prim.Function" [ "Prim", "Function" ] all)
+    let
+      all = prev <> args
+    in
+      case all of
+        [ a, b ] -> Just (mkFunc [ a ] b)
+        _ -> Just (ADT "Prim.Function" [ "Prim", "Function" ] all)
   ADT "Prim.Record" _ prev ->
-    let all = prev <> args
-    in case all of
-      [ row ] -> Just (Record row)
-      _ -> Just (ADT "Prim.Record" [ "Prim", "Record" ] all)
+    let
+      all = prev <> args
+    in
+      case all of
+        [ row ] -> Just (Record row)
+        _ -> Just (ADT "Prim.Record" [ "Prim", "Record" ] all)
   ADT name path prev -> Just (ADT name path (prev <> args))
   TypeApp inner prev -> Just (applyTypeApp inner (prev <> args))
   _ -> Nothing
@@ -197,29 +256,51 @@ anyBoundCaptured :: Array String -> Map String ExprType -> Boolean
 anyBoundCaptured vars scoped
   | Array.null vars || Map.isEmpty scoped = false
   | otherwise = any (hasFreeIn vars) scoped
-  where
-  hasFreeIn targets = go
-    where
-    go = case _ of
-      TypeVar name -> Array.elem name targets
-      Array item -> go item
-      ADT _ _ args -> Array.any go args
-      TypeApp fn args -> go fn || Array.any go args
-      Func args result -> Array.any go args || go result
-      Row fields tail ->
-        Array.any (\(Tuple _ v) -> go v) fields || case tail of
-          Nothing -> false
-          Just t -> go t
-      Record row -> go row
-      ForAll bound body ->
-        let remaining = Array.filter (\v -> not (Array.elem v bound)) targets
-        in not (Array.null remaining) && hasFreeIn remaining body
-      TypeLam bound body ->
-        let remaining = Array.filter (\v -> not (Array.elem v bound)) targets
-        in not (Array.null remaining) && hasFreeIn remaining body
-      ConstrainedType constraints body ->
-        Array.any (\(Tuple _ args) -> Array.any go args) constraints || go body
-      _ -> false
+      where
+      hasFreeIn targets = go
+        where
+        anyType xs = loop 0
+          where
+          loop i = case Array.index xs i of
+            Nothing -> false
+            Just x -> go x || loop (i + 1)
+
+        anyRowField fields = loop 0
+          where
+          loop i = case Array.index fields i of
+            Nothing -> false
+            Just (Tuple _ v) -> go v || loop (i + 1)
+
+        anyConstraint constraints = loop 0
+          where
+          loop i = case Array.index constraints i of
+            Nothing -> false
+            Just (Tuple _ args) -> anyType args || loop (i + 1)
+
+        go = case _ of
+          TypeVar name -> Array.elem name targets
+          Array item -> go item
+          ADT _ _ args -> anyType args
+          TypeApp fn args -> go fn || anyType args
+          Func args result -> anyType args || go result
+          Row fields tail ->
+            anyRowField fields || case tail of
+              Nothing -> false
+              Just t -> go t
+          Record row -> go row
+          ForAll bound body ->
+            let
+              remaining = Array.filter (\v -> not (Array.elem v bound)) targets
+            in
+              not (Array.null remaining) && hasFreeIn remaining body
+          TypeLam bound body ->
+            let
+              remaining = Array.filter (\v -> not (Array.elem v bound)) targets
+            in
+              not (Array.null remaining) && hasFreeIn remaining body
+          ConstrainedType constraints body ->
+            anyConstraint constraints || go body
+          _ -> false
 
 -- | Return the scope for both the quantified type and its expression annotations.
 -- | The body is unchanged; the effective substitution also performs alpha-renaming.
@@ -254,12 +335,10 @@ underForAllAvoidLazy avoid substitution vars body =
       { vars, body, substitution: scoped }
     else
       let
-        captures = foldMap freeVariables (Map.values scoped)
-        used = avoid unit
-          <> Set.fromFoldable vars
-          <> typeVariables body
-          <> Map.keys substitution
-          <> foldMap typeVariables (Map.values substitution)
+        captures = foldl (collectFreeVarsInto []) Set.empty scoped
+        used0 = foldl (flip Set.insert) (avoid unit) vars
+        used1 = collectTypeVarsInto used0 body
+        used = foldl collectTypeVarsInto (used1 <> Map.keys substitution) substitution
         renamed = foldl (rename captures)
           { vars: [], substitution: scoped, used }
           vars
@@ -286,28 +365,89 @@ underForAllAvoidLazy avoid substitution vars body =
 
 -- | Include bound names when reserving fresh names, even in nested quantifiers.
 typeVariables :: ExprType -> Set String
-typeVariables = collectVariables true
+typeVariables = collectTypeVarsInto Set.empty
 
-freeVariables :: ExprType -> Set String
-freeVariables = collectVariables false
-
-collectVariables :: Boolean -> ExprType -> Set String
-collectVariables includeBound = go
+collectTypeVarsInto :: Set String -> ExprType -> Set String
+collectTypeVarsInto acc0 = go acc0
   where
-  go = case _ of
-    TypeVar name -> Set.singleton name
-    Array item -> go item
-    ADT _ _ args -> foldMap go args
-    TypeApp fn args -> go fn <> foldMap go args
-    Func args result -> foldMap go args <> go result
-    Row fields tail -> foldMap (\(Tuple _ ty) -> go ty) fields <> foldMap go tail
-    Record row -> go row
+  foldTypes acc xs = loop 0 acc
+    where
+    loop i cur = case Array.index xs i of
+      Nothing -> cur
+      Just t -> loop (i + 1) (go cur t)
+
+  foldRowFields acc fields = loop 0 acc
+    where
+    loop i cur = case Array.index fields i of
+      Nothing -> cur
+      Just (Tuple _ t) -> loop (i + 1) (go cur t)
+
+  foldConstraints acc constraints = loop 0 acc
+    where
+    loop i cur = case Array.index constraints i of
+      Nothing -> cur
+      Just (Tuple _ args) -> loop (i + 1) (foldTypes cur args)
+
+  go acc = case _ of
+    TypeVar name -> Set.insert name acc
+    Array item -> go acc item
+    ADT _ _ args -> foldTypes acc args
+    TypeApp fn args -> foldTypes (go acc fn) args
+    Func args result -> go (foldTypes acc args) result
+    Row fields tail ->
+      let
+        acc1 = foldRowFields acc fields
+      in
+        case tail of
+          Nothing -> acc1
+          Just t -> go acc1 t
+    Record row -> go acc row
+    ForAll vars body -> go (foldl (flip Set.insert) acc vars) body
+    TypeLam vars body -> go (foldl (flip Set.insert) acc vars) body
+    ConstrainedType constraints body -> go (foldConstraints acc constraints) body
+    _ -> acc
+
+collectFreeVarsInto :: Array String -> Set String -> ExprType -> Set String
+collectFreeVarsInto bound acc0 = go acc0
+  where
+  hasBound = not (Array.null bound)
+
+  foldTypes acc xs = loop 0 acc
+    where
+    loop i cur = case Array.index xs i of
+      Nothing -> cur
+      Just t -> loop (i + 1) (go cur t)
+
+  foldRowFields acc fields = loop 0 acc
+    where
+    loop i cur = case Array.index fields i of
+      Nothing -> cur
+      Just (Tuple _ t) -> loop (i + 1) (go cur t)
+
+  foldConstraints acc constraints = loop 0 acc
+    where
+    loop i cur = case Array.index constraints i of
+      Nothing -> cur
+      Just (Tuple _ args) -> loop (i + 1) (foldTypes cur args)
+
+  go acc = case _ of
+    TypeVar name ->
+      if hasBound && Array.elem name bound then acc else Set.insert name acc
+    Array item -> go acc item
+    ADT _ _ args -> foldTypes acc args
+    TypeApp fn args -> foldTypes (go acc fn) args
+    Func args result -> go (foldTypes acc args) result
+    Row fields tail ->
+      let
+        acc1 = foldRowFields acc fields
+      in
+        case tail of
+          Nothing -> acc1
+          Just t -> go acc1 t
+    Record row -> go acc row
     ForAll vars body ->
-      if includeBound then Set.fromFoldable vars <> go body
-      else Set.difference (go body) (Set.fromFoldable vars)
+      collectFreeVarsInto (if hasBound then bound <> vars else vars) acc body
     TypeLam vars body ->
-      if includeBound then Set.fromFoldable vars <> go body
-      else Set.difference (go body) (Set.fromFoldable vars)
-    ConstrainedType constraints body ->
-      foldMap (\(Tuple _ args) -> foldMap go args) constraints <> go body
-    _ -> Set.empty
+      collectFreeVarsInto (if hasBound then bound <> vars else vars) acc body
+    ConstrainedType constraints body -> go (foldConstraints acc constraints) body
+    _ -> acc
