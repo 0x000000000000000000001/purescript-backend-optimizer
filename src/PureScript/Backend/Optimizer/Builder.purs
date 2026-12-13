@@ -35,6 +35,7 @@ module PureScript.Backend.Optimizer.Builder
   , buildModulesParallelWithBindingLookupAndProfile
   , createRankLookup
   , effectiveDirectives
+  , untypedPrivateGlobals
   ) where
 
 import Prelude
