@@ -104,6 +104,32 @@ unify (TypeApp c1 [ t1 ]) (Array t2) acc =
   unify t1 t2 (unify c1 (ADT "Prim.Array" [ "Prim", "Array" ] []) acc)
 unify (Array t1) (TypeApp c2 [ t2 ]) acc =
   unify t1 t2 (unify (ADT "Prim.Array" [ "Prim", "Array" ] []) c2 acc)
+unify (TypeApp c1 [ a1, b1 ]) (Func args2 ret2) acc =
+  case Array.uncons args2 of
+    Just { head: a2, tail: rest2 } ->
+      let b2 = if Array.null rest2 then ret2 else Func rest2 ret2
+      in unify b1 b2 (unify a1 a2 (unify c1 (ADT "Prim.Function" [ "Prim", "Function" ] []) acc))
+    Nothing -> acc
+unify (Func args1 ret1) (TypeApp c2 [ a2, b2 ]) acc =
+  case Array.uncons args1 of
+    Just { head: a1, tail: rest1 } ->
+      let b1 = if Array.null rest1 then ret1 else Func rest1 ret1
+      in unify b1 b2 (unify a1 a2 (unify (ADT "Prim.Function" [ "Prim", "Function" ] []) c2 acc))
+    Nothing -> acc
+unify (TypeApp c1 [ r1 ]) (Record r2) acc =
+  unify r1 r2 (unify c1 (ADT "Prim.Record" [ "Prim", "Record" ] []) acc)
+unify (Record r1) (TypeApp c2 [ r2 ]) acc =
+  unify r1 r2 (unify (ADT "Prim.Record" [ "Prim", "Record" ] []) c2 acc)
+unify (TypeLam vars1 body1) (TypeLam vars2 body2) acc
+  | Array.length vars1 == Array.length vars2 =
+      let
+        rename = Map.fromFoldable (Array.zip vars1 (map TypeVar vars2))
+        body1' = if vars1 == vars2 then body1 else substituteExprTypeScoped rename body1
+        inner = unify body1' body2 acc
+      in
+        foldl (\m v -> case Map.lookup v acc of
+          Just prev -> Map.insert v prev m
+          Nothing -> Map.delete v m) inner vars2
 unify (ADT name1 _ a1) (ADT name2 _ a2) acc | name1 == name2 =
   foldl (\acc' (Tuple t1 t2) -> unify t1 t2 acc') acc (Array.zip a1 a2)
 unify _ _ acc = acc
@@ -122,8 +148,10 @@ substituteExprTypeMaybe scopedForAll subst = go
   go t = case t of
     TypeVar a -> if empty then Nothing else Map.lookup a subst
     Func args ret -> case mapChanged go args, go ret of
-      Nothing, Nothing -> Nothing
-      args', ret' -> Just (Func (fromMaybe args args') (fromMaybe ret ret'))
+      Nothing, Nothing -> case ret of
+        Func more ret2 -> Just (Func (args <> more) ret2)
+        _ -> Nothing
+      args', ret' -> Just (mkFunc (fromMaybe args args') (fromMaybe ret ret'))
     Array inner -> map Array (go inner)
     Record row -> map Record (go row)
     Row props tail ->
@@ -143,15 +171,33 @@ substituteExprTypeMaybe scopedForAll subst = go
         cVal = fromMaybe c c'
         argsVal = fromMaybe args args'
       in
-        case cVal of
-          ADT "Prim.Array" _ [] -> case argsVal of
-            [ elem ] -> Just (Array elem)
-            _ -> Just (ADT "Prim.Array" [ "Prim", "Array" ] argsVal)
-          ADT name path cArgs -> Just (ADT name path (cArgs <> argsVal))
-          _ -> case c', args' of
+        case reduceTypeApp cVal argsVal of
+          Just reduced -> Just reduced
+          Nothing -> case c', args' of
             Nothing, Nothing -> Nothing
             _, _ -> Just (TypeApp cVal argsVal)
-    ADT name path args -> map (ADT name path) (mapChanged go args)
+    ADT name path args ->
+      let
+        args' = mapChanged go args
+        argsVal = fromMaybe args args'
+      in
+        case normalizeAdt name argsVal of
+          Just norm -> Just norm
+          Nothing -> map (ADT name path) args'
+    TypeLam vars body ->
+      let
+        scoped = foldl (flip Map.delete) subst vars
+      in
+        if Map.isEmpty scoped then
+          map (TypeLam vars) (substituteExprTypeMaybe true Map.empty body)
+        else
+          let
+            res = TypeSubstitution.underForAll subst vars body
+          in
+            if res.vars == vars then
+              map (TypeLam vars) (substituteExprTypeMaybe true res.substitution body)
+            else
+              Just (TypeLam res.vars (substituteExprTypeScoped res.substitution res.body))
     ForAll vars body ->
       if scopedForAll then
         let
@@ -201,6 +247,66 @@ substituteExprTypeMaybe scopedForAll subst = go
       | otherwise = case Array.index xs i of
           Nothing -> acc
           Just x -> build (Array.snoc acc (fromMaybe x (f x))) (i + 1)
+
+  mkFunc :: Array ExprType -> ExprType -> ExprType
+  mkFunc args = case _ of
+    Func more ret -> Func (args <> more) ret
+    ret -> Func args ret
+
+  normalizeAdt :: String -> Array ExprType -> Maybe ExprType
+  normalizeAdt name args = case name, args of
+    "Prim.Array", [ elem ] -> Just (Array elem)
+    "Prim.Function", [ a, b ] -> Just (mkFunc [ a ] b)
+    "Prim.Record", [ row ] -> Just (Record row)
+    _, _ -> Nothing
+
+  reduceTypeApp :: ExprType -> Array ExprType -> Maybe ExprType
+  reduceTypeApp head args = case head of
+    TypeLam vars body ->
+      let
+        nVars = Array.length vars
+        nArgs = Array.length args
+      in
+        if nArgs == 0 then Just (TypeLam vars body)
+        else if nVars == 0 then Just (applyTypeApp body args)
+        else if nArgs < nVars then
+          let
+            bound = Array.take nArgs vars
+            remVars = Array.drop nArgs vars
+            sub = Map.fromFoldable (Array.zip bound args)
+            res = TypeSubstitution.underForAll sub remVars body
+          in
+            Just (TypeLam res.vars (substituteExprTypeScoped res.substitution res.body))
+        else
+          let
+            sub = Map.fromFoldable (Array.zip vars (Array.take nVars args))
+            remArgs = Array.drop nVars args
+            reduced = substituteExprTypeScoped sub body
+          in
+            Just (if Array.null remArgs then reduced else applyTypeApp reduced remArgs)
+    ADT "Prim.Array" _ prev ->
+      let all = prev <> args
+      in case all of
+        [ elem ] -> Just (Array elem)
+        _ -> Just (ADT "Prim.Array" [ "Prim", "Array" ] all)
+    ADT "Prim.Function" _ prev ->
+      let all = prev <> args
+      in case all of
+        [ a, b ] -> Just (mkFunc [ a ] b)
+        _ -> Just (ADT "Prim.Function" [ "Prim", "Function" ] all)
+    ADT "Prim.Record" _ prev ->
+      let all = prev <> args
+      in case all of
+        [ row ] -> Just (Record row)
+        _ -> Just (ADT "Prim.Record" [ "Prim", "Record" ] all)
+    ADT name path prev -> Just (ADT name path (prev <> args))
+    TypeApp inner prev -> Just (applyTypeApp inner (prev <> args))
+    _ -> Nothing
+
+  applyTypeApp :: ExprType -> Array ExprType -> ExprType
+  applyTypeApp head args
+    | Array.null args = head
+    | otherwise = fromMaybe (TypeApp head args) (reduceTypeApp head args)
 
 setTcoExprType :: ExprType -> TcoExpr -> TcoExpr
 setTcoExprType ty (TcoExpr analysis syn) =

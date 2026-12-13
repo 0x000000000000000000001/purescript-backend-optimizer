@@ -107,6 +107,7 @@ data TypeRef
   | RecordRef Int
   | RowRef (Array FieldRef) (JsonDecode (Maybe Int))
   | ForAllRef (Array String) Int
+  | TypeLamRef (Array String) Int
   | ConstrainedRef (Array ConstraintRef) (JsonDecode Int)
 
 decodeTypeRef :: Json -> JsonDecode TypeRef
@@ -146,6 +147,10 @@ decodeTypeRef j = case decodeString j of
         vars <- getField (decodeArray decodeString) o "vars"
         body <- getField decodeInt o "body"
         pure (ForAllRef vars body)
+      Right "TypeLam" -> do
+        vars <- getField (decodeArray decodeString) o "vars"
+        body <- getField decodeInt o "body"
+        pure (TypeLamRef vars body)
       Right "ConstrainedType" -> do
         constraints <- getField (decodeArray decodeConstraintRef) o "constraints"
         pure (ConstrainedRef constraints (getField decodeInt o "body"))
@@ -265,6 +270,9 @@ decodeTypeTableST typeTableJson = do
       Right (ForAllRef vars bodyId) -> do
         mbBody <- resolveId force bodyId
         pure $ map (map (ForAll vars)) mbBody
+      Right (TypeLamRef vars bodyId) -> do
+        mbBody <- resolveId force bodyId
+        pure $ map (map (TypeLam vars)) mbBody
       Right (ConstrainedRef constraintRefs bodyResult) -> do
         mbConsts <- sequence <$> traverse (\{fqn, args} -> do
           mbArgs <- resolveArgs force args

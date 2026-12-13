@@ -277,6 +277,11 @@ data ExprType
   -- | Ex: `ForAll ["a"] (Func [TypeVar "a"] (TypeVar "a"))` represents `forall a. a -> a`.
   | ForAll (Array String) ExprType
 
+  -- | A type-level lambda produced when a higher-kinded newtype is under-applied
+  -- | (e.g. `Star Maybe` -> `TypeLam ["a", "b"] (Func [TypeVar "a"] (ADT Maybe [TypeVar "b"]))`).
+  -- | Beta-reduces cleanly when applied via `TypeApp`.
+  | TypeLam (Array String) ExprType
+
   -- | A constrained type (e.g., `Eq a => a -> a`).
   -- | Represents a type that requires one or more type class instances (dictionaries) to be passed at runtime.
   -- | 

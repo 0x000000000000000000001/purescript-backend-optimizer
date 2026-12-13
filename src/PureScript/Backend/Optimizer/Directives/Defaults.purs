@@ -279,9 +279,16 @@ defaultDirectives =
   Data.List.zipWith never
   Data.List.Types.listMap never
   Data.List.Types.foldableList.foldl never
+  Foreign.Object.filter never
+  Foreign.Object.filterWithKey never
 
   Control.Monad.ST.Internal.modify arity=2
   Effect.applyEffect.apply arity=2
+  Record.get arity=3
+  Record.set arity=4
+  Record.modify arity=4
+  Record.insert arity=4
+  Record.delete arity=3
   Record.Builder.build arity=1
   Record.Builder.rename arity=8
   """

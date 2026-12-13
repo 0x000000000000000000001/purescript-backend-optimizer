@@ -96,6 +96,7 @@ import PureScript.Backend.Optimizer.Semantics as Semantics
 import PureScript.Backend.Optimizer.Substitute (substituteExprType)
 import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, Accessor, Update, CtorDef, LetRec, Let, Branch, PrimOp, PrimUndefined, Fail, Typed), Level(..), Pair(..))
 import PureScript.Backend.Optimizer.Syntax as Syn
+import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
 import PureScript.Backend.Optimizer.Utils (foldl1Array)
 import PureScript.Backend.Optimizer.Cache (readPurmetaSync)
 import Safe.Coerce (coerce)
@@ -496,7 +497,7 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           if isGenericRepDict then 512 else 96
         isRecursiveGroup = case impl of
           ExternExpr g _ -> not (Array.null g)
-          ExternDict g _ -> not (Array.null g)
+          ExternDict g _ _ -> not (Array.null g)
           _ -> false
         refDirectives =
           if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
@@ -508,7 +509,7 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
           _ -> 0
         memberDirectives = case impl of
-          ExternDict group members -> members >>= \(Prop prop (Tuple analysis body)) ->
+          ExternDict group _ members -> members >>= \(Prop prop (Tuple analysis body)) ->
             if (unwrap analysis).size <= memberBudget then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
@@ -567,7 +568,7 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           if isRelease && isGenericRepDict then 512 else maxInlineDictionaryMemberSize
         isRecursiveGroup = case impl of
           ExternExpr g _ -> not (Array.null g)
-          ExternDict g _ -> not (Array.null g)
+          ExternDict g _ _ -> not (Array.null g)
           _ -> false
         refDirectives =
           if dictSize <= 512 && not isRecursiveGroup then [ Tuple InlineRef InlineAlways ] else []
@@ -579,7 +580,7 @@ inferTransitiveDirective profile currentModule lookupDirective directives dictSi
           NeutralExpr (UncurriedAbs args body) -> Array.length args + absArity body
           _ -> 0
         memberDirectives = case impl of
-          ExternDict group members -> members >>= \(Prop prop (Tuple analysis body)) ->
+          ExternDict group _ members -> members >>= \(Prop prop (Tuple analysis body)) ->
             if (unwrap analysis).size <= memberBudget then
               [ Tuple (InlineProp prop) InlineAlways
               , Tuple (InlineSpineProp prop) InlineAlways
@@ -721,13 +722,17 @@ dictionaryAlias arg = case _ of
 toExternImpl :: ConvertEnv -> Array (Qualified Ident) -> Boolean -> BackendExpr -> Tuple (Tuple BackendAnalysis ExternImpl) NeutralExpr
 toExternImpl env group isDict expr = case unwrapTyped expr of
   ExprSyntax _ (Lit (LitRecord props)) -> do
-    let propsWithAnalysis = map freeze <$> props
+    let dictTy = findOuterDictType expr
+    let fieldTys = collectRecordFieldTypes expr
+    let propsWithAnalysis = map (\(Prop k v) -> Prop k (freeze (attachFieldForAll fieldTys k v))) props
     let Tuple _ expr' = freeze expr
-    Tuple (Tuple (analysisOf expr) (ExternDict group propsWithAnalysis)) expr'
-  app | isDict, Just props <- getLitRecord app -> do
-    let propsWithAnalysis = map freeze <$> props
+    Tuple (Tuple (analysisOf expr) (ExternDict group dictTy propsWithAnalysis)) expr'
+  app | isDict, Just (Tuple fieldTys props) <- getLitRecordWithFields app -> do
+    let dictTy = findOuterDictType expr
+    let allFieldTys = Map.union fieldTys (collectRecordFieldTypes expr)
+    let propsWithAnalysis = map (\(Prop k v) -> Prop k (freeze (attachFieldForAll allFieldTys k v))) props
     let Tuple _ expr' = freeze expr
-    Tuple (Tuple (analysisOf expr) (ExternDict group propsWithAnalysis)) expr'
+    Tuple (Tuple (analysisOf expr) (ExternDict group dictTy propsWithAnalysis)) expr'
   ExprSyntax _ (CtorDef ct ty tag fields) -> do
     let Tuple _ expr' = freeze expr
     let meta = fromMaybe { constructors: Map.empty, size: 0 } $ lookupStringImpl stringCompare ty env.dataTypes
@@ -736,11 +741,36 @@ toExternImpl env group isDict expr = case unwrapTyped expr of
     let Tuple analysis expr' = freeze expr
     Tuple (Tuple analysis (ExternExpr group expr')) expr'
   where
-  getLitRecord = case _ of
-    ExprSyntax _ (Typed _ inner) -> getLitRecord inner
-    ExprSyntax _ (Syn.TypeApp inner _) -> getLitRecord inner
-    ExprSyntax _ (App _ rhs) -> getLitRecord (NonEmptyArray.last rhs)
-    ExprSyntax _ (Lit (LitRecord props)) -> Just props
+  findOuterDictType = case _ of
+    ExprSyntax _ (Typed ty@(ForAll _ _) _) -> Just ty
+    ExprSyntax _ (Typed _ inner) -> findOuterDictType inner
+    ExprSyntax _ (Syn.TypeApp inner _) -> findOuterDictType inner
+    _ -> Nothing
+
+  extractRowFields = case _ of
+    Record (Row fields _) -> Map.fromFoldable fields
+    ForAll _ inner -> extractRowFields inner
+    _ -> Map.empty
+
+  collectRecordFieldTypes = case _ of
+    ExprSyntax _ (Typed ty inner) ->
+      Map.union (extractRowFields ty) (collectRecordFieldTypes inner)
+    ExprSyntax _ (Syn.TypeApp inner _) -> collectRecordFieldTypes inner
+    _ -> Map.empty
+
+  attachFieldForAll fieldTys k v = case Map.lookup k fieldTys of
+    Just fieldTy@(ForAll _ _) -> case v of
+      ExprSyntax _ (Typed (ForAll _ _) _) -> v
+      ExprSyntax a (Typed _ inner) -> ExprSyntax a (Typed fieldTy inner)
+      _ -> ExprSyntax (analysisOf v) (Typed fieldTy v)
+    _ -> v
+
+  getLitRecordWithFields = case _ of
+    ExprSyntax _ (Typed ty inner) ->
+      map (\(Tuple fs ps) -> Tuple (Map.union (extractRowFields ty) fs) ps) (getLitRecordWithFields inner)
+    ExprSyntax _ (Syn.TypeApp inner _) -> getLitRecordWithFields inner
+    ExprSyntax _ (App _ rhs) -> getLitRecordWithFields (NonEmptyArray.last rhs)
+    ExprSyntax _ (Lit (LitRecord props)) -> Just (Tuple Map.empty props)
     _ -> Nothing
 
   unwrapTyped = case _ of
@@ -764,6 +794,7 @@ unwrapNonCallbackExternSpine :: ExternSpine -> ExternSpine
 unwrapNonCallbackExternSpine = case _ of
   ExternApp sems -> ExternApp (unwrapNonCallbackSemTyped <$> sems)
   ExternTypeApp ty -> ExternTypeApp ty
+  ExternDictType ty -> ExternDictType ty
   ExternUncurriedApp sems -> ExternUncurriedApp (unwrapNonCallbackSemTyped <$> sems)
   ExternAccessor acc -> ExternAccessor acc
   ExternPrimOp op -> ExternPrimOp op
@@ -772,6 +803,7 @@ unwrapExternSpine :: ExternSpine -> ExternSpine
 unwrapExternSpine = case _ of
   ExternApp sems -> ExternApp (unwrapSemTyped <$> sems)
   ExternTypeApp ty -> ExternTypeApp ty
+  ExternDictType ty -> ExternDictType ty
   ExternUncurriedApp sems -> ExternUncurriedApp (unwrapSemTyped <$> sems)
   ExternAccessor acc -> ExternAccessor acc
   ExternPrimOp op -> ExternPrimOp op
@@ -813,6 +845,7 @@ makeExternEvalSpine group conv env qual spine = do
     res
   where
   isRuntimeSpine (ExternTypeApp _) = false
+  isRuntimeSpine (ExternDictType _) = false
   isRuntimeSpine _ = true
 
 lookupImplementation :: ConvertEnv -> Qualified Ident -> Maybe (Tuple BackendAnalysis ExternImpl)
@@ -872,7 +905,7 @@ getCtx env = Ctx
           case acc of
             Nothing -> Just s
             _ -> Nothing
-        ExternDict _ a ->
+        ExternDict _ _ a ->
           case acc of
             Just prop ->
               fst <$> findProp prop a
@@ -946,6 +979,21 @@ toBackendExprWithType mbTy expr = do
           buildM (Var (Qualified (Just currentModule) ident))
         _ ->
           buildM (Var qi)
+    ExprLit (Ann { type: mbLitTy }) (LitRecord props) -> do
+      let
+        rowFields = case mbLitTy of
+          Just (Record (Row fields _)) -> Map.fromFoldable fields
+          Just (ForAll _ (Record (Row fields _))) -> Map.fromFoldable fields
+          _ -> Map.empty
+        convertProp (Prop k v) = do
+          v' <- toBackendExpr v
+          pure $ Prop k case Map.lookup k rowFields of
+            Just fieldTy@(ForAll _ _) -> case v' of
+              ExprSyntax _ (Typed (ForAll _ _) _) -> v'
+              ExprSyntax a (Typed _ inner) -> ExprSyntax a (Typed fieldTy inner)
+              _ -> ExprSyntax (analysisOf v') (Typed fieldTy v')
+            _ -> v'
+      buildM <<< Lit <<< LitRecord =<< traverse convertProp props
     ExprLit _ lit ->
       buildM <<< Lit =<< traverse toBackendExpr lit
     ExprConstructor _ ty name fields -> do
@@ -1536,7 +1584,10 @@ inferExprType (ExprApp _ fn _) = case exprAnn fn of
 inferExprType _ = Nothing
 
 getReturnType :: ExprType -> Maybe ExprType
-getReturnType (ForAll _ t) = getReturnType t
+getReturnType (ForAll vars t) = do
+  res <- getReturnType t
+  if Set.isEmpty (Set.intersection (Set.fromFoldable vars) (TypeSubstitution.typeVariables res)) then Just res
+  else Nothing
 getReturnType (ConstrainedType _ t) = getReturnType t
 getReturnType (Func args ret) = case Array.uncons args of
   Just { tail } | Array.length tail > 0 -> Just (Func tail ret)

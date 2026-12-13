@@ -49,6 +49,7 @@ const (
 	ntTagRow             = 2829620449
 	ntTagRecord          = 286668774
 	ntTagForAll          = 1096143921
+	ntTagTypeLam         = 1752103507
 	ntTagConstrainedType = 3148489123
 )
 
@@ -114,6 +115,10 @@ func ntRowType(fields []*Constructor_Data_Tuple_Tuple[string, gopurs_runtime.Val
 
 func ntForAll(vars []string, body gopurs_runtime.Value) gopurs_runtime.Value {
 	return gopurs_runtime.Value{Type: 9, IntVal: ntTagForAll, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll{1, vars, body})}
+}
+
+func ntTypeLam(vars []string, body gopurs_runtime.Value) gopurs_runtime.Value {
+	return gopurs_runtime.Value{Type: 9, IntVal: ntTagTypeLam, UnsafePtr: unsafe.Pointer(&Constructor_PureScript_Backend_Optimizer_CoreFn_TypeLam{1, vars, body})}
 }
 
 func ntConstrainedType(constraints []*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], body gopurs_runtime.Value) gopurs_runtime.Value {
@@ -349,6 +354,7 @@ const (
 	ntRefRecord
 	ntRefRow
 	ntRefForAll
+	ntRefTypeLam
 	ntRefConstrained
 )
 
@@ -495,6 +501,16 @@ func (t *ntTable) decodeRef(raw any) ntRef {
 			return ntRef{value: err}
 		}
 		return ntRef{ok: true, kind: ntRefForAll, names: vars, link: body}
+	case "TypeLam":
+		vars, err, ok := t.ntStringArrayField(obj, "vars")
+		if !ok {
+			return ntRef{value: err}
+		}
+		body, err, ok := ntIntField(obj, "body")
+		if !ok {
+			return ntRef{value: err}
+		}
+		return ntRef{ok: true, kind: ntRefTypeLam, names: vars, link: body}
 	case "ConstrainedType":
 		constraints, err, ok := t.ntDecodeConstraints(obj)
 		if !ok {
@@ -663,6 +679,7 @@ type ntTable struct {
 	joinChunk    []byte
 	funcChunk    []Constructor_PureScript_Backend_Optimizer_CoreFn_Func
 	forAllChunk  []Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll
+	typeLamChunk []Constructor_PureScript_Backend_Optimizer_CoreFn_TypeLam
 	conChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_ConstrainedType
 	adtChunk     []Constructor_PureScript_Backend_Optimizer_CoreFn_ADT
 	tvarChunk    []Constructor_PureScript_Backend_Optimizer_CoreFn_TypeVar
@@ -789,6 +806,16 @@ func (t *ntTable) mkForAll(vars []string, body gopurs_runtime.Value) gopurs_runt
 	t.forAllChunk = t.forAllChunk[1:]
 	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_ForAll{1, vars, body}
 	return gopurs_runtime.Value{Type: 9, IntVal: ntTagForAll, UnsafePtr: unsafe.Pointer(slot)}
+}
+
+func (t *ntTable) mkTypeLam(vars []string, body gopurs_runtime.Value) gopurs_runtime.Value {
+	if len(t.typeLamChunk) == 0 {
+		t.typeLamChunk = make([]Constructor_PureScript_Backend_Optimizer_CoreFn_TypeLam, 32)
+	}
+	slot := &t.typeLamChunk[0]
+	t.typeLamChunk = t.typeLamChunk[1:]
+	*slot = Constructor_PureScript_Backend_Optimizer_CoreFn_TypeLam{1, vars, body}
+	return gopurs_runtime.Value{Type: 9, IntVal: ntTagTypeLam, UnsafePtr: unsafe.Pointer(slot)}
 }
 
 func (t *ntTable) mkConstrainedType(constraints []*Constructor_Data_Tuple_Tuple[[]string, []gopurs_runtime.Value], body gopurs_runtime.Value) gopurs_runtime.Value {
@@ -1053,6 +1080,15 @@ func (t *ntTable) resolveType(ref *ntRef, force bool) ntResult {
 			return body
 		}
 		return ntResult{ok: true, right: true, value: t.mkForAll(ref.names, body.value)}
+	case ntRefTypeLam:
+		body := t.resolveId(ref.link, force)
+		if !body.ok {
+			return ntResult{}
+		}
+		if !body.right {
+			return body
+		}
+		return ntResult{ok: true, right: true, value: t.mkTypeLam(ref.names, body.value)}
 	case ntRefConstrained:
 		firstErr := ntResult{ok: true, right: true}
 		for _, refConstraint := range ref.constraints {

@@ -51,6 +51,7 @@ module PureScript.Backend.Optimizer.Semantics
   , optimize
   , unwrapSemTyped
   , instantiateNeutralType
+  , instantiateNeutralTypes
   , foldBackendExpr
   ) where
 
@@ -75,6 +76,8 @@ import Data.Monoid (power)
 import Data.Newtype (class Newtype, unwrap)
 import Data.Set as Set
 import Data.String as String
+import Data.String.CodeUnits as CodeUnits
+import Data.String.Pattern (Pattern(..))
 import Data.Tuple (Tuple(..), fst, snd)
 import Partial.Unsafe (unsafeCrashWith)
 import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis(..), Capture(..), Complexity(..), ResultTerm(..), Usage(..), analysisOf, bound, bump, complex, updated, withRewrite)
@@ -198,7 +201,7 @@ derive instance Eq a => Eq (DistOp a)
 -- | Représente les implémentations sémantiques fournies pour évaluer statiquement le code externe (FFI).
 data ExternImpl
   = ExternExpr (Array (Qualified Ident)) NeutralExpr
-  | ExternDict (Array (Qualified Ident)) (Array (Prop (Tuple BackendAnalysis NeutralExpr)))
+  | ExternDict (Array (Qualified Ident)) (Maybe ExprType) (Array (Prop (Tuple BackendAnalysis NeutralExpr)))
   | ExternCtor DataTypeMeta ConstructorType ProperName Ident (Array String)
 
 -- | Métadonnées d'un type algébrique (ADT), listant l'ensemble de ses constructeurs.
@@ -236,6 +239,7 @@ data ExternSpine
   | ExternAccessor BackendAccessor
   | ExternPrimOp BackendOperator1
   | ExternTypeApp ExprType
+  | ExternDictType ExprType
 
 -- | Une référence permettant d'identifier de manière unique une variable locale ou externe.
 data EvalRef
@@ -303,7 +307,26 @@ type InlineDirectiveMap = Map EvalRef (Map InlineAccessor InlineDirective)
 type DirectiveLookup = EvalRef -> InlineDirectiveMap -> Maybe (Map InlineAccessor InlineDirective)
 
 lookupDirective :: DirectiveLookup
-lookupDirective = lookupEvalRefImpl evalRefCompare compare
+lookupDirective ref dirs = case lookupEvalRefImpl evalRefCompare compare ref dirs of
+  Just found -> Just found
+  Nothing -> case ref of
+    EvalExtern (Qualified mbMod (Ident name))
+      | Just baseName <- stripMonoSuffix name ->
+          case lookupEvalRefImpl evalRefCompare compare (EvalExtern (Qualified mbMod (Ident baseName))) dirs of
+            Just baseDirs | Map.lookup InlineRef baseDirs == Just InlineNever ->
+              Just (Map.singleton InlineRef InlineNever)
+            _ -> Nothing
+    _ -> Nothing
+  where
+  stripMonoSuffix s = do
+    idx <- String.lastIndexOf (Pattern "__") s
+    let suffix = CodeUnits.drop (idx + 2) s
+    if not (String.null suffix) && Array.all isAsciiDigit (CodeUnits.toCharArray suffix) then
+      Just (CodeUnits.take idx s)
+    else
+      Nothing
+
+  isAsciiDigit c = c >= '0' && c <= '9'
 
 -- | L'environnement d'évaluation, transportant les variables locales et la configuration d'inlining.
 newtype Env = Env
@@ -593,7 +616,11 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
   -- Dictionaries are runtime arguments too. Consume their constraints before
   -- the ordinary parameters, preserving any partially applied result type.
   consumeApplicationType 0 ty = Just ty
-  consumeApplicationType count (ForAll _ ty) = consumeApplicationType count ty
+  consumeApplicationType count (ForAll vars ty) = do
+    res <- consumeApplicationType count ty
+    let varSet = Set.fromFoldable vars
+    if Set.isEmpty (Set.intersection varSet (TypeSubstitution.typeVariables res)) then Just res
+    else Nothing
   consumeApplicationType count (ConstrainedType constraints body) =
     if count < Array.length constraints then
       Just (ConstrainedType (Array.drop count constraints) body)
@@ -688,6 +715,8 @@ evalSpine env = foldl go
       evalPrimOp env (Op1 op1 hd)
     ExternTypeApp ty ->
       evalTypeApp env hd ty
+    ExternDictType _ ->
+      hd
 
 -- | Retain type arguments on references until the implementation is available.
 -- | Its syntax is instantiated before value arguments enter the callee's scope.
@@ -702,18 +731,78 @@ evalTypeApp env = case _, _ of
           SemTyped instantiated (evalTypeApp env fn ty)
   SemTyped _ fn, ty -> evalTypeApp env fn ty
   SemRef ref spine sem, ty -> evalRef env ref spine (ExternTypeApp ty) sem
+  SemLet ident val k, ty ->
+    SemLet ident val \nextVal ->
+      evalTypeApp (bindLocal env (One nextVal)) (k nextVal) ty
+  SemLetRec vals k, ty ->
+    SemLetRec vals \nextVals ->
+      evalTypeApp (bindLocal env (Group nextVals)) (k nextVals) ty
+  fn@(SemLam _ _), _ -> fn
+  fn@(SemMkFn _), _ -> fn
+  fn@(SemMkEffectFn _), _ -> fn
+  fn@(SemEffectBind _ _ _), _ -> fn
+  fn@(SemEffectPure _), _ -> fn
+  fn@(SemEffectDefer _), _ -> fn
   fn, ty -> SemTypeApp ty fn
 
--- | Consume one explicitly quantified parameter, without rewriting the shared
--- | generic implementation or any semantic values supplied by its caller.
+-- | Consume one explicitly quantified parameter with capture-avoiding
+-- | substitution across both the remaining signature and the body.
 instantiateNeutralType :: ExprType -> NeutralExpr -> Maybe NeutralExpr
-instantiateNeutralType arg (NeutralExpr (Typed (ForAll vars bodyTy) body)) = do
-  { head: name, tail: remaining } <- Array.uncons vars
-  let
-    rest = if Array.null remaining then bodyTy else ForAll remaining bodyTy
-    expression = NeutralExpr (Typed rest body)
-  pure $ substituteNeutralTypes (Map.singleton name arg) expression
-instantiateNeutralType _ _ = Nothing
+instantiateNeutralType arg expr = instantiateNeutralTypes [ arg ] expr
+
+-- | Simultaneously consume `k <= length vars` leading quantifiers from a
+-- | `ForAll`-typed neutral expression. Applying all bindings in one
+-- | simultaneous map avoids sequential variable capture (e.g. `maybe @b @(Array b)`),
+-- | and any remaining quantifier colliding with free variables of `args` is
+-- | alpha-renamed consistently in BOTH the remaining signature and `body`.
+instantiateNeutralTypes :: Array ExprType -> NeutralExpr -> Maybe NeutralExpr
+instantiateNeutralTypes args (NeutralExpr (Typed (ForAll vars bodyTy) body))
+  | not (Array.null args) && Array.length args <= Array.length vars =
+      let
+        k = Array.length args
+        takenVars = Array.take k vars
+        remaining = Array.drop k vars
+        argFreeVars = foldl (\acc ty -> Set.union acc (TypeSubstitution.typeVariables ty)) Set.empty args
+        renamed =
+          if Array.null remaining then
+            { remVars: [], renameSub: Map.empty }
+          else
+            let
+              bodyFreeVars = Set.union (TypeSubstitution.typeVariables bodyTy) (neutralTypeVariables body)
+              avoid0 = Set.union (Set.fromFoldable vars) (Set.union argFreeVars bodyFreeVars)
+              step acc v =
+                if Set.member v argFreeVars then
+                  let v' = freshNeutralTypeVar acc.avoid v
+                  in
+                    { avoid: Set.insert v' acc.avoid
+                    , remVars: Array.snoc acc.remVars v'
+                    , renameSub: Map.insert v (TypeVar v') acc.renameSub
+                    }
+                else
+                  acc { remVars = Array.snoc acc.remVars v }
+              res = foldl step { avoid: avoid0, remVars: [], renameSub: Map.empty } remaining
+            in
+              { remVars: res.remVars, renameSub: res.renameSub }
+        sub = Map.union (Map.fromFoldable (Array.zip takenVars args)) renamed.renameSub
+        bodyTy' = TypeSubstitution.substitute sub bodyTy
+        restTy = if Array.null renamed.remVars then bodyTy' else ForAll renamed.remVars bodyTy'
+        body' = substituteNeutralTypes sub body
+      in
+        Just (NeutralExpr (Typed restTy body'))
+instantiateNeutralTypes _ _ = Nothing
+
+freshNeutralTypeVar :: Set.Set String -> String -> String
+freshNeutralTypeVar avoid base = go 0
+  where
+  go n =
+    let candidate = base <> "$t" <> show n
+    in if Set.member candidate avoid then go (n + 1) else candidate
+
+neutralTypeVariables :: NeutralExpr -> Set.Set String
+neutralTypeVariables (NeutralExpr expr) = case expr of
+  Typed ty inner -> Set.union (TypeSubstitution.typeVariables ty) (neutralTypeVariables inner)
+  Syn.TypeApp inner ty -> Set.union (neutralTypeVariables inner) (TypeSubstitution.typeVariables ty)
+  _ -> Foldable.foldMap neutralTypeVariables expr
 
 isAliasNeutral :: NeutralExpr -> Boolean
 isAliasNeutral (NeutralExpr (Typed _ inner)) = isAliasNeutral inner
@@ -763,98 +852,151 @@ instantiateForValueCall (NeutralExpr (Typed outerTy@(ForAll _ _) body)) args =
   where
   peelAllForAll (ForAll vs inner) acc = peelAllForAll inner (acc <> vs)
   peelAllForAll ty acc = Tuple acc ty
+instantiateForValueCall _ _ = Nothing
 
-  semType :: BackendSemantics -> Maybe ExprType
-  semType = case _ of
-    SemTyped ty _ -> Just ty
-    NeutLit (LitInt _) -> Just Int
-    NeutLit (LitNumber _) -> Just Number
-    NeutLit (LitString _) -> Just String
-    NeutLit (LitChar _) -> Just Char
-    NeutLit (LitBoolean _) -> Just Boolean
-    _ -> Nothing
+inferDictVarsFromCall :: Array String -> NeutralExpr -> Array BackendSemantics -> Map String ExprType
+inferDictVarsFromCall dictVars body args =
+  let
+    Tuple shadowed strippedTy = case body of
+      NeutralExpr (Typed ty _) -> peel ty Set.empty
+      _ -> Tuple Set.empty Any
+    inferred = unifyArgs strippedTy args Map.empty
+  in
+    foldl
+      ( \acc varName ->
+          if Set.member varName shadowed then
+            Map.insert varName Any acc
+          else case Map.lookup varName inferred of
+            Just ty | not (hasAnyTypeVar ty) -> Map.insert varName ty acc
+            _ -> Map.insert varName Any acc
+      )
+      Map.empty
+      dictVars
+  where
+  peel (ForAll vs inner) acc = peel inner (Set.union acc (Set.fromFoldable vs))
+  peel ty acc = Tuple acc ty
 
-  unifyType :: ExprType -> ExprType -> Map String ExprType -> Map String ExprType
-  unifyType pat act s = case pat, act of
-    TypeVar _, Any -> s
-    TypeVar v, t -> case Map.lookup v s of
-      Nothing -> Map.insert v t s
-      Just _ -> s
-    ADT n1 _ a1, ADT n2 _ a2 | n1 == n2 ->
-      foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip a1 a2)
-    ADT n1 p1 a1, TypeApp f a2 -> case flattenTypeApp f a2 of
-      ADT n2 p2 a2' -> unifyType (ADT n1 p1 a1) (ADT n2 p2 a2') s
-      _ -> s
-    TypeApp f a1, ADT n2 p2 a2 -> case flattenTypeApp f a1 of
-      ADT n1 p1 a1' -> unifyType (ADT n1 p1 a1') (ADT n2 p2 a2) s
-      _ -> s
-    TypeApp f1 a1, TypeApp f2 a2 ->
-      foldl (\acc (Tuple p a) -> unifyType p a acc) (unifyType f1 f2 s) (Array.zip a1 a2)
-    Array t1, Array t2 -> unifyType t1 t2 s
-    Func p1 r1, Func p2 r2 ->
-      unifyType r1 r2 (foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip p1 p2))
-    Record r1, Record r2 -> unifyType r1 r2 s
-    Row fs1 t1, Row fs2 t2 ->
-      let
-        s1 = foldl (\acc (Tuple (Tuple k1 v1) (Tuple k2 v2)) -> if k1 == k2 then unifyType v1 v2 acc else acc) s (Array.zip fs1 fs2)
-      in
-        case t1, t2 of
-          Just a, Just b -> unifyType a b s1
-          _, _ -> s1
-    ForAll _ b, t -> unifyType b t s
-    t, ForAll _ b -> unifyType t b s
-    _, _ -> s
+semType :: BackendSemantics -> Maybe ExprType
+semType = case _ of
+  SemTyped ty _ -> Just ty
+  NeutLit (LitInt _) -> Just Int
+  NeutLit (LitNumber _) -> Just Number
+  NeutLit (LitString _) -> Just String
+  NeutLit (LitChar _) -> Just Char
+  NeutLit (LitBoolean _) -> Just Boolean
+  _ -> Nothing
 
+unifyArgs :: ExprType -> Array BackendSemantics -> Map String ExprType -> Map String ExprType
+unifyArgs _ [] s = s
+unifyArgs (ForAll _ inner) as s = unifyArgs inner as s
+unifyArgs (ConstrainedType constraints inner) as s =
+  let
+    n = Array.length constraints
+    s1 = foldl
+      ( \acc (Tuple (Tuple path cArgs) arg) -> case semType arg of
+          Just actual -> unifyType (ADT (String.joinWith "." path) path cArgs) actual acc
+          Nothing -> acc
+      )
+      s
+      (Array.zip constraints (Array.take n as))
+  in
+    unifyArgs inner (Array.drop n as) s1
+unifyArgs (Func params ret) as s =
+  let
+    n = Array.length params
+    s1 = foldl
+      ( \acc (Tuple paramTy arg) -> case semType arg of
+          Just actual -> unifyType paramTy actual acc
+          Nothing -> acc
+      )
+      s
+      (Array.zip params (Array.take n as))
+  in
+    unifyArgs ret (Array.drop n as) s1
+unifyArgs _ _ s = s
+
+hasAnyTypeVar :: ExprType -> Boolean
+hasAnyTypeVar = case _ of
+  TypeVar _ -> true
+  ADT _ _ ts -> Array.any hasAnyTypeVar ts
+  Array t -> hasAnyTypeVar t
+  Func ps r -> Array.any hasAnyTypeVar ps || hasAnyTypeVar r
+  TypeApp f ts -> hasAnyTypeVar f || Array.any hasAnyTypeVar ts
+  ForAll _ b -> hasAnyTypeVar b
+  ConstrainedType cs b -> Array.any (\(Tuple _ ts) -> Array.any hasAnyTypeVar ts) cs || hasAnyTypeVar b
+  Record r -> hasAnyTypeVar r
+  Row fs tail -> Array.any (\(Tuple _ t) -> hasAnyTypeVar t) fs || case tail of
+    Nothing -> false
+    Just t -> hasAnyTypeVar t
+  _ -> false
+
+unifyType :: ExprType -> ExprType -> Map String ExprType -> Map String ExprType
+unifyType pat act s = case pat, act of
+  TypeVar _, Any -> s
+  TypeVar v, t -> case Map.lookup v s of
+    Nothing -> Map.insert v t s
+    Just _ -> s
+  ADT n1 _ a1, ADT n2 _ a2 | n1 == n2 ->
+    foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip a1 a2)
+  ADT n1 p1 a1, TypeApp f a2 -> case flattenTypeApp f a2 of
+    ADT n2 p2 a2' -> unifyType (ADT n1 p1 a1) (ADT n2 p2 a2') s
+    _ -> s
+  TypeApp f a1, ADT n2 p2 a2 -> case flattenTypeApp f a1 of
+    ADT n1 p1 a1' -> unifyType (ADT n1 p1 a1') (ADT n2 p2 a2) s
+    _ -> s
+  TypeApp f1 a1, TypeApp f2 a2 ->
+    foldl (\acc (Tuple p a) -> unifyType p a acc) (unifyType f1 f2 s) (Array.zip a1 a2)
+  Array t1, Array t2 -> unifyType t1 t2 s
+  Func p1 r1, Func p2 r2
+    | Array.length p1 == Array.length p2 ->
+        unifyType r1 r2 (foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip p1 p2))
+    | Array.length p1 < Array.length p2 ->
+        let
+          n = Array.length p1
+          s1 = foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip p1 (Array.take n p2))
+        in
+          unifyType r1 (Func (Array.drop n p2) r2) s1
+    | otherwise ->
+        let
+          n = Array.length p2
+          s1 = foldl (\acc (Tuple p a) -> unifyType p a acc) s (Array.zip (Array.take n p1) p2)
+        in
+          unifyType (Func (Array.drop n p1) r1) r2 s1
+  Record r1, Record r2 -> unifyType r1 r2 s
+  Row fs1 t1, Row fs2 t2 ->
+    let
+      s1 = foldl (\acc (Tuple (Tuple k1 v1) (Tuple k2 v2)) -> if k1 == k2 then unifyType v1 v2 acc else acc) s (Array.zip fs1 fs2)
+    in
+      case t1, t2 of
+        Just a, Just b -> unifyType a b s1
+        _, _ -> s1
+  TypeLam vs1 b1, TypeLam vs2 b2 | Array.length vs1 == Array.length vs2 ->
+    let
+      bound2 = Set.fromFoldable vs2
+      inner = unifyType b1 b2 s
+    in
+      foldl
+        (\acc v -> if Map.member v s then acc else Map.delete v acc)
+        (Map.filter (\t -> Set.isEmpty (Set.intersection bound2 (TypeSubstitution.typeVariables t))) inner)
+        vs1
+  ForAll vs b, t ->
+    let
+      inner = unifyType b t s
+    in
+      foldl (\acc v -> if Map.member v s then acc else Map.delete v acc) inner vs
+  t, ForAll vs b ->
+    let
+      bound = Set.fromFoldable vs
+      inner = unifyType t b s
+    in
+      Map.filter (\ty -> Set.isEmpty (Set.intersection bound (TypeSubstitution.typeVariables ty))) inner
+  _, _ -> s
+  where
   flattenTypeApp :: ExprType -> Array ExprType -> ExprType
   flattenTypeApp fn more = case fn of
     ADT n p prev -> ADT n p (prev <> more)
     TypeApp inner prev -> flattenTypeApp inner (prev <> more)
     other -> TypeApp other more
-
-  unifyArgs :: ExprType -> Array BackendSemantics -> Map String ExprType -> Map String ExprType
-  unifyArgs _ [] s = s
-  unifyArgs (ForAll _ inner) as s = unifyArgs inner as s
-  unifyArgs (ConstrainedType constraints inner) as s =
-    let
-      n = Array.length constraints
-      s1 = foldl
-        ( \acc (Tuple (Tuple path cArgs) arg) -> case semType arg of
-            Just actual -> unifyType (ADT (String.joinWith "." path) path cArgs) actual acc
-            Nothing -> acc
-        )
-        s
-        (Array.zip constraints (Array.take n as))
-    in
-      unifyArgs inner (Array.drop n as) s1
-  unifyArgs (Func params ret) as s =
-    let
-      n = Array.length params
-      s1 = foldl
-        ( \acc (Tuple paramTy arg) -> case semType arg of
-            Just actual -> unifyType paramTy actual acc
-            Nothing -> acc
-        )
-        s
-        (Array.zip params (Array.take n as))
-    in
-      unifyArgs ret (Array.drop n as) s1
-  unifyArgs _ _ s = s
-
-  hasAnyTypeVar :: ExprType -> Boolean
-  hasAnyTypeVar = case _ of
-    TypeVar _ -> true
-    ADT _ _ ts -> Array.any hasAnyTypeVar ts
-    Array t -> hasAnyTypeVar t
-    Func ps r -> Array.any hasAnyTypeVar ps || hasAnyTypeVar r
-    TypeApp f ts -> hasAnyTypeVar f || Array.any hasAnyTypeVar ts
-    ForAll _ b -> hasAnyTypeVar b
-    ConstrainedType cs b -> Array.any (\(Tuple _ ts) -> Array.any hasAnyTypeVar ts) cs || hasAnyTypeVar b
-    Record r -> hasAnyTypeVar r
-    Row fs tail -> Array.any (\(Tuple _ t) -> hasAnyTypeVar t) fs || case tail of
-      Nothing -> false
-      Just t -> hasAnyTypeVar t
-    _ -> false
-instantiateForValueCall _ _ = Nothing
 
 substituteNeutralTypes :: Map String ExprType -> NeutralExpr -> NeutralExpr
 substituteNeutralTypes subst expression
@@ -985,10 +1127,16 @@ neutralSpine = foldl go
       NeutPrimOp (Op1 op1 hd)
     ExternTypeApp ty ->
       SemTypeApp ty hd
+    ExternDictType _ ->
+      hd
 
 -- | Évalue l'accès à une propriété d'un enregistrement (record). Si l'enregistrement est statique, extrait directement la valeur.
 evalAccessor :: Env -> BackendSemantics -> BackendAccessor -> BackendSemantics
 evalAccessor env lhs accessor = floatLet lhs case _ of
+  SemTyped ty (SemRef ref@(EvalExtern _) spine sem)
+    | GetProp _ <- accessor
+    , Array.all (not <<< isNotTypeApp) spine ->
+        evalRef env ref (Array.snoc spine (ExternDictType ty)) (ExternAccessor accessor) sem
   SemTyped _ a ->
     evalAccessor env a accessor
   SemTypeApp _ a ->
@@ -1501,6 +1649,7 @@ isTrivialExternSpine :: Array ExternSpine -> Boolean
 isTrivialExternSpine = Array.all case _ of
   ExternApp args -> Array.all isTrivialArg args
   ExternTypeApp _ -> true
+  ExternDictType _ -> true
   ExternAccessor _ -> true
   _ -> false
   where
@@ -1542,6 +1691,8 @@ evalRefSpine env ref spine sem = case _ of
     evalPrimOp env (Op1 op (force sem))
   ExternTypeApp ty ->
     SemTypeApp ty (force sem)
+  ExternDictType _ ->
+    force sem
 
 -- | Convertit une référence d'évaluation (EvalRef) en sémantique de backend.
 evalEvalRef :: EvalRef -> BackendSemantics
@@ -1584,18 +1735,22 @@ classAccessorField = go
   strip (NeutralExpr (Typed _ inner)) = strip inner
   strip other = other
 
-knownInstanceDictionary :: BackendSemantics -> Maybe NeutralExpr
-knownInstanceDictionary = go
+knownInstanceDictionary :: BackendSemantics -> Maybe { qual :: Qualified Ident, dictTys :: Array ExprType }
+knownInstanceDictionary = go []
   where
-  go (SemTyped _ inner) = go inner
-  go (SemTypeApp _ inner) = go inner
-  go (NeutVar qual) = Just (NeutralExpr (Var qual))
-  -- Instances are usually still references when the accessor is applied;
-  -- accept only nullary references so no type application is dropped.
-  go (SemRef (EvalExtern qual) refSpine _)
-    | Array.null refSpine = Just (NeutralExpr (Var qual))
-    | otherwise = Nothing
-  go _ = Nothing
+  go tys = case _ of
+    SemTyped _ inner -> go tys inner
+    SemTypeApp ty inner -> go (Array.cons ty tys) inner
+    NeutVar qual -> Just { qual, dictTys: tys }
+    -- Instances are usually still references when the accessor is applied;
+    -- accept references carrying at most type applications so no value spine
+    -- or type argument is dropped.
+    SemRef (EvalExtern qual) refSpine _
+      | Array.all (not <<< isNotTypeApp) refSpine ->
+          let refTys = Array.mapMaybe extractExternTypeApp refSpine
+          in Just { qual, dictTys: refTys <> tys }
+      | otherwise -> Nothing
+    _ -> Nothing
 
 
 -- The class-accessor shortcut only pays off when the member actually resolves
@@ -1639,25 +1794,51 @@ evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr _ expr)) s
           let applied = if Array.null restArgs then arg else evalApp env arg restArgs
           in Just (evalSpine env applied tail)
 -- A class accessor is an outer lambda projecting one dictionary field.
--- Resolve it before running TypeSubstitution on leading TypeApps.
+-- Forward both the instantiated dictionary type (for polymorphic instances like
+-- `Functor (Either e)`) and the method's own quantified type arguments onto
+-- `dictionary.member` in a single spine evaluation so neither instance nor
+-- method `ForAll` variables leak and method TypeApps arrive before inlining.
 evalExternFromImplWithProfile _ env@(Env e) qual (Tuple _ (ExternExpr group expr)) spine
   | Just member <- classAccessorField expr
+  , leadingTys <- Array.mapMaybe extractExternTypeApp (Array.takeWhile (not <<< isNotTypeApp) spine)
   , [ ExternApp args ] <- Array.dropWhile (not <<< isNotTypeApp) spine
   , Just { head: dictionary, tail: rest } <- Array.uncons args
-  , Just dictionaryExpr <- knownInstanceDictionary dictionary
+  , Just dictInfo <- knownInstanceDictionary dictionary
   , (e.lookupDirective (EvalExtern qual) e.directives >>= Map.lookup InlineRef) /= Just InlineNever =
-      let resolved = evalApp env
-            (eval (envForGroup env (EvalExtern qual) InlineRef group) (NeutralExpr (Accessor dictionaryExpr (GetProp member))))
-            rest
-      in if memberResolved resolved then Just resolved else Nothing
+      let
+        info = extractClassMethodInfo expr leadingTys
+        dictPrefix =
+          map ExternTypeApp dictInfo.dictTys
+            <> case info.dictInstTy of
+              Just dty -> [ ExternDictType dty ]
+              Nothing -> []
+        memberSpine =
+          dictPrefix
+            <> [ ExternAccessor (GetProp member) ]
+            <> map ExternTypeApp info.methodTys
+            <> (if Array.null rest then [] else [ ExternApp rest ])
+        dictEnv = if Array.null group then env else addStop env (EvalExtern qual) InlineRef
+      in
+        case e.evalExternSpine dictEnv dictInfo.qual memberSpine of
+          Just resolved | memberResolved resolved -> Just resolved
+          _ -> Nothing
 evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
   | Just { head: ExternTypeApp (ADT "Prim.Type" _ _), tail } <- Array.uncons spine
   , countLeadingTypeApps spine > countForAllVars expr =
       evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group expr)) tail
-evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternExpr group expr)) spine
-  | Just { head: ExternTypeApp ty, tail } <- Array.uncons spine
-  , shouldInstantiateForSpine profile env qual analysis expr tail
-  , Just instantiated <- e.instantiateNeutral ty expr =
+evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll vars _) _)))) spine
+  | leadingTys <- Array.mapMaybe extractExternTypeApp (Array.takeWhile (not <<< isNotTypeApp) spine)
+  , not (Array.null leadingTys)
+  , k <- min (Array.length vars) (Array.length leadingTys)
+  , tail <- Array.drop k spine
+  , shouldInstantiateForSpine (Array.null group) profile env qual analysis expr tail
+  , Just instantiated <-
+      if k == 1 then
+        case Array.head leadingTys of
+          Just ty -> e.instantiateNeutral ty expr
+          Nothing -> Nothing
+      else
+        instantiateNeutralTypes (Array.take k leadingTys) expr =
       evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group instantiated)) tail
 -- A directive-authorized value application of a `ForAll`-quantified external
 -- (e.g. compiler-synthesized dictionary applications like `bindStateT monad`
@@ -1666,8 +1847,8 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternEx
 -- uninstantiated callee variables to `Any` so no unbound callee type variable
 -- can ever enter or be captured by the caller.
 evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
-  | Array.all isNotTypeApp (Array.takeWhile isNotAccessor spine)
-  , Just { head: ExternApp args, tail } <- Array.uncons spine
+  | Array.all (not <<< isRealTypeApp) (Array.takeWhile isNotAccessor spine)
+  , Just { head: ExternApp args, tail } <- Array.uncons (Array.filter isNotDictType spine)
   , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size (e.lookupDirective (EvalExtern qual) e.directives) args tail
   , Just instantiated <- instantiateForValueCall expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
@@ -1676,7 +1857,120 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
 -- later caller substitution could capture those still-unbound type names.
 evalExternFromImplWithProfile _ _ _ (Tuple _ (ExternExpr _ (NeutralExpr (Typed (ForAll _ _) _)))) _ = Nothing
 evalExternFromImplWithProfile _ _ _ (Tuple _ (ExternExpr _ _)) spine
-  | Array.any (not <<< isNotTypeApp) (Array.takeWhile isNotAccessor spine) = Nothing
+  | Array.any isRealTypeApp (Array.takeWhile isNotAccessor spine) = Nothing
+-- Instance dictionary member projection with optional dictionary TypeApps/type
+-- instantiation, optional trailing method TypeApps, and optional value
+-- application. Instantiate both the dictionary's own `ForAll` parameters (e.g.
+-- `e` in `Functor (Either e)`) and the method's `ForAll` parameters so no
+-- unbound type variable can ever leak into callers.
+evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict group mbDictTy props)) spine
+  | dictPrefix <- Array.takeWhile (not <<< isNotTypeApp) spine
+  , Just { head: ExternAccessor acc@(GetProp prop), tail: afterProp } <- Array.uncons (Array.dropWhile (not <<< isNotTypeApp) spine)
+  , Just (Tuple analysis' rawBody) <- findProp prop props =
+      let
+        ref = EvalExtern qual
+        dictTys = Array.mapMaybe extractExternTypeApp dictPrefix
+        dictInstTy = Array.findMap extractExternDictType dictPrefix
+        rawMemberTys = Array.mapMaybe extractExternTypeApp (Array.takeWhile (not <<< isNotTypeApp) afterProp)
+        restSpine = Array.dropWhile (not <<< isNotTypeApp) afterProp
+        stripExtraKindTysCount n tys
+          | Array.length tys > n
+          , Just { head: ADT "Prim.Type" _ _, tail } <- Array.uncons tys = stripExtraKindTysCount n tail
+          | otherwise = tys
+        instantiateDictOwner body mbArgs = case mbDictTy of
+          Just (ForAll dictVars dictHeadTy) ->
+            let
+              alignedDictTys = stripExtraKindTysCount (Array.length dictVars) dictTys
+            in
+              if Array.length alignedDictTys >= Array.length dictVars then
+                let sub = Map.fromFoldable (Array.zip dictVars (Array.take (Array.length dictVars) alignedDictTys))
+                in Just (substituteNeutralTypes sub body)
+              else case dictInstTy of
+                Just actualDictTy ->
+                  let
+                    unified = unifyType dictHeadTy actualDictTy Map.empty
+                    sub = foldl
+                      (\m v -> Map.insert v (fromMaybe Any (Map.lookup v unified)) m)
+                      Map.empty
+                      dictVars
+                  in Just (substituteNeutralTypes sub body)
+                Nothing ->
+                  case mbArgs of
+                    Just args ->
+                      let sub = inferDictVarsFromCall dictVars body args
+                      in Just (substituteNeutralTypes sub body)
+                    Nothing ->
+                      let sub = foldl (\m v -> Map.insert v Any m) Map.empty dictVars
+                      in Just (substituteNeutralTypes sub body)
+          _ -> Just body
+        instantiateDictBody body tys mbArgs = case body of
+          NeutralExpr (Typed (ForAll vars _) _) ->
+            let
+              aligned = stripExtraKindTysCount (countForAllVars body) tys
+              k = min (Array.length vars) (Array.length aligned)
+            in
+              if k > 0 then
+                case instantiateNeutralTypes (Array.take k aligned) body of
+                  Just body1 ->
+                    let
+                      remTys = Array.drop k aligned
+                    in
+                      case body1 of
+                        NeutralExpr (Typed (ForAll _ _) _) -> instantiateDictBody body1 remTys mbArgs
+                        _ -> Just (Tuple body1 remTys)
+                  Nothing -> Nothing
+              else case mbArgs of
+                Just args -> map (\b -> Tuple b []) (instantiateForValueCall body args)
+                Nothing -> Just (Tuple (eraseForAllToAny body) [])
+          _ -> Just (Tuple body tys)
+        instantiateFull mbArgs = do
+          bodyAfterDict <- instantiateDictOwner rawBody mbArgs
+          instantiateDictBody bodyAfterDict rawMemberTys mbArgs
+        evalInstantiated body remTys =
+          let base = eval (envForGroup env ref (InlineProp prop) group) body
+          in foldl (evalTypeApp env) base remTys
+        dir = case e.lookupDirective ref e.directives of
+          Just dirs -> case Map.lookup (InlineProp prop) dirs of
+            Just propDir -> Just propDir
+            Nothing -> case Map.lookup InlineRef dirs of
+              Just InlineNever -> Just InlineNever
+              _ -> Nothing
+          Nothing -> Nothing
+      in
+        case restSpine of
+          [] ->
+            case dir of
+              Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
+              Just InlineAlways ->
+                map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
+              Just (InlineArity _) -> Nothing
+              _ | allowHeuristicInlining profile env qual && shouldInlineExternAccessor qual analysis' rawBody acc ->
+                map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
+              _ -> Nothing
+          [ ExternApp args ] ->
+            case dir of
+              Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
+              Just InlineAlways ->
+                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
+              Just (InlineArity n) | Array.length args >= n ->
+                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
+              Just (InlineArity _) -> Nothing
+              _ | allowHeuristicInlining profile env qual && shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
+                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
+              _ -> Nothing
+          otherSpine ->
+            let
+              mbArgs = case Array.head otherSpine of
+                Just (ExternApp args) -> Just args
+                _ -> Nothing
+            in
+              case dir of
+                Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
+                Just InlineAlways ->
+                  map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
+                Just (InlineArity n) | spineLeadingAppArity otherSpine >= n ->
+                  map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
+                _ -> Nothing
 evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
   [] ->
     case impl of
@@ -1701,7 +1995,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
         Just $ NeutData qual ct ty tag []
       _ ->
         Nothing
-  [ ExternAccessor acc@(GetProp prop) ] ->
+  [ ExternAccessor (GetProp prop) ] ->
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
@@ -1716,19 +2010,6 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
             _ ->
               Nothing
-      ExternDict group props | Just (Tuple analysis' body) <- findProp prop props -> do
-        let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineProp prop) of
-          Just InlineNever ->
-            Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ eval (envForGroup env ref (InlineProp prop) group) body
-          Just (InlineArity _) ->
-            Nothing
-          _ | shouldInlineExternAccessor qual analysis' body acc ->
-            Just $ eval (envForGroup env ref (InlineProp prop) group) body
-          _ ->
-            Nothing
       _ ->
         Nothing
   [ ExternAccessor (GetProp prop), ExternApp args ] ->
@@ -1751,22 +2032,6 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
             _ ->
               Nothing
-      ExternDict group props | Just (Tuple analysis' body) <- findProp prop props -> do
-        let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineProp prop) of
-          Just InlineNever ->
-            Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalApp env (eval (envForGroup env ref (InlineProp prop) group) body) args
-          Just (InlineArity n)
-            | Array.length args >= n ->
-                Just $ evalApp env (eval (envForGroup env ref (InlineProp prop) group) body) args
-            | otherwise ->
-                Nothing
-          _ | shouldInlineExternApp qual analysis' body args ->
-            Just $ evalApp env (eval (envForGroup env ref (InlineProp prop) group) body) args
-          _ ->
-            Nothing
       _ ->
         Nothing
   [ ExternApp args ] ->
@@ -1783,7 +2048,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
                 Just $ evalApp env (eval (envForGroup env ref InlineRef group) expr) args
             | otherwise ->
                 Nothing
-          _ | allowHeuristicInlining profile env qual && shouldInlineExternApp qual analysis expr args ->
+          _ | allowHeuristicInlining profile env qual && shouldInlineExternApp (Array.null group) qual analysis expr args ->
             Just $ evalApp env (eval (envForGroup env ref InlineRef group) expr) args
           _ ->
             Nothing
@@ -1863,16 +2128,6 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just InlineAlways | isAliasNeutral expr ->
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
             _ -> Nothing
-      ExternDict group props | Just (Tuple _ body) <- findProp prop props -> do
-        let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineProp prop) of
-          Just InlineNever ->
-            Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) body) tail
-          Just (InlineArity n) | spineLeadingAppArity tail >= n ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) body) tail
-          _ -> Nothing
       _ -> Nothing
   _
     | Just { prop, tail: tail2 } <- matchAppliedProp (Array.filter isNotTypeApp spine) ->
@@ -1911,6 +2166,7 @@ spineLeadingAppArity = go 0
   go acc arr = case Array.uncons arr of
     Just { head: ExternApp args, tail } -> go (acc + Array.length args) tail
     Just { head: ExternTypeApp _, tail } -> go acc tail
+    Just { head: ExternDictType _, tail } -> go acc tail
     _ -> acc
 
 matchAppliedProp :: Array ExternSpine -> Maybe { prop :: String, tail :: Array ExternSpine }
@@ -1943,8 +2199,8 @@ allowHeuristicInlining Dev (Env env) (Qualified owner _) =
 -- | Avoid running expensive `TypeSubstitution` across a polymorphic callee body
 -- | for leading `TypeApp`s unless the remaining value spine can actually reduce
 -- | or inline the binding.
-shouldInstantiateForSpine :: OptimizationProfile -> Env -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Array ExternSpine -> Boolean
-shouldInstantiateForSpine profile env@(Env e) qual analysis expr tail =
+shouldInstantiateForSpine :: Boolean -> OptimizationProfile -> Env -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Array ExternSpine -> Boolean
+shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
   let
     valSpine = Array.dropWhile (not <<< isNotTypeApp) tail
   in
@@ -1967,7 +2223,7 @@ shouldInstantiateForSpine profile env@(Env e) qual analysis expr tail =
         NeutralExpr (Lit lit) -> shouldInlineExternLiteral lit
         _ -> allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr
     [ ExternApp args ] ->
-      allowHeuristicInlining profile env qual && shouldInlineExternApp qual analysis expr args
+      allowHeuristicInlining profile env qual && shouldInlineExternApp isNonRec qual analysis expr args
     _ ->
       false
 
@@ -1981,8 +2237,57 @@ isIdentityImplementation expr = case stripTyped expr of
   stripTyped (NeutralExpr (Typed _ inner)) = stripTyped inner
   stripTyped (NeutralExpr syntax) = syntax
 
+extractExternTypeApp :: ExternSpine -> Maybe ExprType
+extractExternTypeApp = case _ of
+  ExternTypeApp ty -> Just ty
+  _ -> Nothing
+
+extractExternDictType :: ExternSpine -> Maybe ExprType
+extractExternDictType = case _ of
+  ExternDictType ty -> Just ty
+  _ -> Nothing
+
+extractClassMethodInfo :: NeutralExpr -> Array ExprType -> { dictInstTy :: Maybe ExprType, methodTys :: Array ExprType }
+extractClassMethodInfo (NeutralExpr (Typed outerTy _)) rawLeadingTys =
+  let
+    peelVars (ForAll vs inner) acc = peelVars inner (acc <> vs)
+    peelVars ty acc = Tuple acc ty
+    Tuple outerVars afterOuter = peelVars outerTy []
+    Tuple classConstraint innerVars = case afterOuter of
+      ConstrainedType constraints rest ->
+        let
+          Tuple moreVars _ = peelVars rest []
+        in Tuple (Array.head constraints) moreVars
+      _ -> Tuple Nothing []
+    cVars = case classConstraint of
+      Just (Tuple _ cArgs) -> foldl (\s ty -> Set.union s (TypeSubstitution.typeVariables ty)) Set.empty cArgs
+      Nothing -> Set.empty
+    allVars = outerVars <> innerVars
+    stripKindArgs tys
+      | Array.length tys > Array.length allVars
+      , Just { head: ADT "Prim.Type" _ _, tail } <- Array.uncons tys = stripKindArgs tail
+      | otherwise = tys
+    alignedTys = stripKindArgs rawLeadingTys
+  in
+    if Array.length allVars == 0 || Array.length alignedTys < Array.length allVars then
+      { dictInstTy: Nothing, methodTys: [] }
+    else
+      let
+        pairs = Array.zip allVars alignedTys
+        classSub = Map.fromFoldable (Array.filter (\(Tuple v _) -> Set.member v cVars) pairs)
+        dictInstTy = case classConstraint of
+          Just (Tuple cPath cArgs) ->
+            Just (ADT (String.joinWith "." cPath) cPath (map (TypeSubstitution.substitute classSub) cArgs))
+          Nothing -> Nothing
+        methodTys = Array.mapMaybe
+          (\(Tuple v ty) -> if Set.member v cVars then Nothing else Just ty)
+          pairs
+      in
+        { dictInstTy, methodTys }
+extractClassMethodInfo _ _ = { dictInstTy: Nothing, methodTys: [] }
+
 countLeadingTypeApps :: Array ExternSpine -> Int
-countLeadingTypeApps = Array.length <<< Array.takeWhile (not <<< isNotTypeApp)
+countLeadingTypeApps = Array.length <<< Array.mapMaybe extractExternTypeApp <<< Array.takeWhile (not <<< isNotTypeApp)
 
 countForAllVars :: NeutralExpr -> Int
 countForAllVars (NeutralExpr (Typed ty _)) = go ty
@@ -1991,18 +2296,36 @@ countForAllVars (NeutralExpr (Typed ty _)) = go ty
   go _ = 0
 countForAllVars _ = 0
 
+eraseForAllToAny :: NeutralExpr -> NeutralExpr
+eraseForAllToAny (NeutralExpr (Typed outerTy@(ForAll _ _) inner)) =
+  let
+    peel (ForAll vs b) acc = peel b (acc <> vs)
+    peel ty acc = Tuple acc ty
+    Tuple allVars strippedTy = peel outerTy []
+    sub = foldl (\m v -> Map.insert v Any m) Map.empty allVars
+  in
+    substituteNeutralTypes sub (NeutralExpr (Typed strippedTy inner))
+eraseForAllToAny expr = expr
+
 -- | Tente d'évaluer une référence externe (FFI) si une implémentation sémantique est fournie.
 evalExternRefFromImpl :: Env -> Qualified Ident -> Tuple BackendAnalysis ExternImpl -> BackendSemantics
 evalExternRefFromImpl env qual (Tuple _ impl) = case impl of
   ExternExpr group (NeutralExpr expr)
     | isRefExpr expr ->
         eval (envForGroup env (EvalExtern qual) InlineRef group) expr
-  ExternDict group props ->
-    NeutLit $ LitRecord $ map
-      ( \(Prop prop (Tuple _ (NeutralExpr expr))) ->
-          Prop prop $ eval (envForGroup env (EvalExtern qual) (InlineProp prop) group) expr
-      )
-      props
+  ExternDict group mbDictTy props ->
+    let
+      dictEraseSub = case mbDictTy of
+        Just (ForAll dictVars _) -> foldl (\m v -> Map.insert v Any m) Map.empty dictVars
+        _ -> Map.empty
+      sanitizeBody expr = eraseForAllToAny (substituteNeutralTypes dictEraseSub expr)
+    in
+      NeutLit $ LitRecord $ map
+        ( \(Prop prop (Tuple _ expr)) ->
+            let NeutralExpr cleanExpr = sanitizeBody expr
+            in Prop prop $ eval (envForGroup env (EvalExtern qual) (InlineProp prop) group) cleanExpr
+        )
+        props
   _ ->
     NeutVar qual
 
@@ -2016,7 +2339,7 @@ isDevOpaqueImpl = case _ of
     not (isIdentityImplementation expr)
       && isNothing (classAccessorField expr)
       && not (isRefOrLitNeutral expr)
-  ExternDict _ _ -> false
+  ExternDict _ _ _ -> false
   ExternCtor _ _ _ _ _ -> false
   where
   isRefOrLitNeutral (NeutralExpr (Typed _ inner)) = isRefOrLitNeutral inner
@@ -2595,20 +2918,50 @@ shouldInlineExternReference _ (BackendAnalysis s) _ =
   s.complexity <= Deref && s.size < 16
 
 -- | Décide s'il faut inliner l'application d'une fonction externe en analysant le coût et le contexte de l'application.
-shouldInlineExternApp :: Qualified Ident -> BackendAnalysis -> NeutralExpr -> Spine BackendSemantics -> Boolean
-shouldInlineExternApp _ (BackendAnalysis s) _ args =
+shouldInlineExternApp :: Boolean -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Spine BackendSemantics -> Boolean
+shouldInlineExternApp isNonRec _ (BackendAnalysis s) body args =
   (s.complexity <= Deref && s.size < 16)
     || (Map.isEmpty s.usages && not s.externs && s.size < 64)
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
     || (delayed && or (Array.zipWith shouldInlineExternAppArg s.args args) && s.size < 16)
+    || (isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRec body))
+    || (isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRec body))
   where
   delayed = Array.length s.args > 0
+
+hasLocalRec :: NeutralExpr -> Boolean
+hasLocalRec (NeutralExpr syn) = case syn of
+  LetRec _ _ _ -> true
+  other -> Foldable.any hasLocalRec other
 
 -- | Analyse un argument d'application externe pour déterminer son impact sur la décision d'inlining.
 shouldInlineExternAppArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternAppArg (Usage u) = unwrapSemTyped >>> case _ of
   SemLam _ _ -> u.captured <= CaptureBranch && u.total > 0 && u.call == u.total
   _ -> false
+
+-- | Inline small non-recursive higher-order combinators applied to a known
+-- | lambda parameter used exactly once (no duplication of the lambda body).
+shouldInlineExternSingleLambdaArg :: Usage -> BackendSemantics -> Boolean
+shouldInlineExternSingleLambdaArg (Usage u) = unwrapSemTyped >>> case _ of
+  SemLam _ _ -> u.total == 1
+  _ -> false
+
+-- | Inline small combinators applied to a known record/dictionary/constructor
+-- | whose parameter is only ever projected (dictionary passing, IsSymbol, etc.).
+shouldInlineExternDictArg :: Usage -> BackendSemantics -> Boolean
+shouldInlineExternDictArg (Usage u) arg =
+  u.total > 0 && u.access == u.total && isKnownStructArg arg
+  where
+  isKnownStructArg = unwrapSemTyped >>> case _ of
+    SemTypeApp _ inner -> isKnownStructArg inner
+    NeutLit (LitRecord _) -> true
+    NeutData _ _ _ _ _ -> true
+    SemRef _ [] sem -> case unwrapSemTyped (force sem) of
+      NeutLit (LitRecord _) -> true
+      NeutData _ _ _ _ _ -> true
+      _ -> false
+    _ -> false
 
 -- | Vérifie si la sémantique d'une expression implique des effets de bord.
 isEffectSemantics :: BackendSemantics -> Boolean
@@ -2956,6 +3309,7 @@ mentionsLevel target = go
 unwrapBackendExpr :: BackendExpr -> BackendExpr
 unwrapBackendExpr expr@(ExprSyntax _ syn) = case syn of
   Typed _ inner -> unwrapBackendExpr inner
+  Syn.TypeApp inner _ -> unwrapBackendExpr inner
   _ -> expr
 unwrapBackendExpr expr = expr
 
@@ -2967,4 +3321,13 @@ untypedExpr = case _ of
 
 isNotTypeApp :: ExternSpine -> Boolean
 isNotTypeApp (ExternTypeApp _) = false
+isNotTypeApp (ExternDictType _) = false
 isNotTypeApp _ = true
+
+isRealTypeApp :: ExternSpine -> Boolean
+isRealTypeApp (ExternTypeApp _) = true
+isRealTypeApp _ = false
+
+isNotDictType :: ExternSpine -> Boolean
+isNotDictType (ExternDictType _) = false
+isNotDictType _ = true

@@ -174,6 +174,7 @@ hasPhantomRows = go false
     Func args ret -> Array.any (go false) args || go false ret
     TypeApp c args -> go false c || Array.any (go false) args
     ForAll _ body -> go false body
+    TypeLam _ body -> go false body
     ConstrainedType constraints body ->
       Array.any (\(Tuple _ a) -> Array.any (go false) a) constraints || go false body
     ADT _ _ args -> Array.any (go false) args
@@ -195,6 +196,7 @@ erasePhantomRows = go false
     Func args ret -> Func (map (go false) args) (go false ret)
     TypeApp c args -> TypeApp (go false c) (map (go false) args)
     ForAll vars body -> ForAll vars (go false body)
+    TypeLam vars body -> TypeLam vars (go false body)
     ConstrainedType constraints body ->
       ConstrainedType
         (map (\(Tuple c a) -> Tuple c (map (go false) a)) constraints)
@@ -213,17 +215,20 @@ erasePhantomRowsInSubst = map goTop
     other -> erasePhantomRows other
 
 defaultToAny :: ExprType -> ExprType
-defaultToAny = case _ of
-  TypeVar _ -> Any
-  Array t -> Array (defaultToAny t)
-  Func args ret -> Func (map defaultToAny args) (defaultToAny ret)
-  Record row -> Record (defaultToAny row)
-  Row props tail -> Row (map (\(Tuple k v) -> Tuple k (defaultToAny v)) props) (map defaultToAny tail)
-  TypeApp c args -> TypeApp (defaultToAny c) (map defaultToAny args)
-  ForAll vars body -> ForAll vars (defaultToAny body)
-  ConstrainedType constraints body -> ConstrainedType (map (\(Tuple c a) -> Tuple c (map defaultToAny a)) constraints) (defaultToAny body)
-  ADT fn names args -> ADT fn names (map defaultToAny args)
-  t -> t
+defaultToAny = go Set.empty
+  where
+  go bound = case _ of
+    TypeVar v -> if Set.member v bound then TypeVar v else Any
+    Array t -> Array (go bound t)
+    Func args ret -> Func (map (go bound) args) (go bound ret)
+    Record row -> Record (go bound row)
+    Row props tail -> Row (map (\(Tuple k v) -> Tuple k (go bound v)) props) (map (go bound) tail)
+    TypeApp c args -> TypeApp (go bound c) (map (go bound) args)
+    ForAll vars body -> ForAll vars (go bound body)
+    TypeLam vars body -> TypeLam vars (go (foldl (flip Set.insert) bound vars) body)
+    ConstrainedType constraints body -> ConstrainedType (map (\(Tuple c a) -> Tuple c (map (go bound) a)) constraints) (go bound body)
+    ADT fn names args -> ADT fn names (map (go bound) args)
+    t -> t
 
 mangleType :: ExprType -> String
 mangleType Int = "Int"
@@ -240,15 +245,16 @@ mangleType (Record row) = "Record_" <> mangleType row
 mangleType (Row props tail) = "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> mangleType v) props) <> "_" <> maybe "Empty" mangleType tail
 mangleType (TypeApp c args) = "TypeApp_" <> mangleType c <> "_" <> String.joinWith "_" (map mangleType args)
 mangleType (ForAll vars body) = "ForAll_" <> String.joinWith "_" vars <> "_" <> mangleType body
+mangleType (TypeLam vars body) = "TypeLam_" <> String.joinWith "_" vars <> "_" <> mangleType body
 mangleType (ConstrainedType constraints body) = "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map mangleType a)) constraints) <> "_" <> mangleType body
 mangleType (ADT _ names args) = "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map mangleType args))
 mangleType (TypeVar name) = "Var_" <> name
 
 
 mangleTypeDefault :: ExprType -> String
-mangleTypeDefault = go false
+mangleTypeDefault = go false Set.empty
   where
-  go inRecord = case _ of
+  go inRecord bound = case _ of
     Int -> "Int"
     Number -> "Number"
     String -> "String"
@@ -256,18 +262,19 @@ mangleTypeDefault = go false
     Boolean -> "Boolean"
     Unit -> "Unit"
     Any -> "Any"
-    TypeVar _ -> "Any"
+    TypeVar v -> if Set.member v bound then "Var_" <> v else "Any"
     TypeLevelString s -> "TypeLevelString_" <> s
-    Array t -> "Array_" <> go false t
-    Func args ret -> "Func_" <> String.joinWith "_" (map (go false) args) <> "_" <> go false ret
-    Record row -> "Record_" <> go true row
+    Array t -> "Array_" <> go false bound t
+    Func args ret -> "Func_" <> String.joinWith "_" (map (go false bound) args) <> "_" <> go false bound ret
+    Record row -> "Record_" <> go true bound row
     Row props tail
-      | inRecord -> "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> go false v) props) <> "_" <> maybe "Empty" (go true) tail
+      | inRecord -> "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> go false bound v) props) <> "_" <> maybe "Empty" (go true bound) tail
       | otherwise -> "Row_Phantom"
-    TypeApp c args -> "TypeApp_" <> go false c <> "_" <> String.joinWith "_" (map (go false) args)
-    ForAll vars body -> "ForAll_" <> String.joinWith "_" vars <> "_" <> go false body
-    ConstrainedType constraints body -> "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map (go false) a)) constraints) <> "_" <> go false body
-    ADT _ names args -> "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map (go false) args))
+    TypeApp c args -> "TypeApp_" <> go false bound c <> "_" <> String.joinWith "_" (map (go false bound) args)
+    ForAll vars body -> "ForAll_" <> String.joinWith "_" vars <> "_" <> go false bound body
+    TypeLam vars body -> "TypeLam_" <> String.joinWith "_" vars <> "_" <> go false (foldl (flip Set.insert) bound vars) body
+    ConstrainedType constraints body -> "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map (go false bound) a)) constraints) <> "_" <> go false bound body
+    ADT _ names args -> "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map (go false bound) args))
 
 -- | Bound map/cache specialization key length to avoid multi-hundred-KB strings
 -- | in InstantiationMap, GW2 serialization, and incremental proof indices.
@@ -1470,29 +1477,31 @@ rebuildSpecializedCall (Ann sourceAnn) f args = Array.foldl applyArgument f args
     _ -> Nothing
 
 hasTypeVariables :: ExprType -> Boolean
-hasTypeVariables (TypeVar v) = String.take 1 v == String.toLower (String.take 1 v) && v /= "gopurs_runtime.Value"
-hasTypeVariables (Func args ret) = Array.any hasTypeVariables args || hasTypeVariables ret
-hasTypeVariables (Array t) = hasTypeVariables t
-hasTypeVariables (Record row) = hasTypeVariables row
-hasTypeVariables (Row props tail) =
-  let
-    tailHas = case tail of
-      Nothing -> false
-      Just t -> hasTypeVariables t
-  in
-    Array.any (\(Tuple _ v) -> hasTypeVariables v) props || tailHas
-hasTypeVariables (TypeApp c args) = hasTypeVariables c || Array.any hasTypeVariables args
-hasTypeVariables (ForAll _ body) = hasTypeVariables body
-hasTypeVariables (ConstrainedType constraints body) = Array.any (\(Tuple _ a) -> Array.any hasTypeVariables a) constraints || hasTypeVariables body
-hasTypeVariables Int = false
-hasTypeVariables String = false
-hasTypeVariables Char = false
-hasTypeVariables Number = false
-hasTypeVariables Boolean = false
-hasTypeVariables Unit = false
-hasTypeVariables (TypeLevelString _) = false
-hasTypeVariables (ADT _ _ args) = Array.any hasTypeVariables args
-hasTypeVariables Any = true
+hasTypeVariables = go Set.empty
+  where
+  go bound = case _ of
+    TypeVar v -> not (Set.member v bound) && String.take 1 v == String.toLower (String.take 1 v) && v /= "gopurs_runtime.Value"
+    Func args ret -> Array.any (go bound) args || go bound ret
+    Array t -> go bound t
+    Record row -> go bound row
+    Row props tail ->
+      let tailHas = case tail of
+            Nothing -> false
+            Just t -> go bound t
+      in Array.any (\(Tuple _ v) -> go bound v) props || tailHas
+    TypeApp c args -> go bound c || Array.any (go bound) args
+    ForAll _ body -> go bound body
+    TypeLam vars body -> go (foldl (flip Set.insert) bound vars) body
+    ConstrainedType constraints body -> Array.any (\(Tuple _ a) -> Array.any (go bound) a) constraints || go bound body
+    Int -> false
+    String -> false
+    Char -> false
+    Number -> false
+    Boolean -> false
+    Unit -> false
+    TypeLevelString _ -> false
+    ADT _ _ args -> Array.any (go bound) args
+    Any -> true
 
 -- Local specialization keeps dictionary arguments at runtime. Remove only
 -- quantifiers so applying a dictionary still leaves the ordinary function.
