@@ -10,6 +10,7 @@ module PureScript.Backend.Optimizer.Analysis
   , analyzeEffectBlock
   , bound
   , bump
+  , capture
   , complex
   , resultOf
   , updated
@@ -206,7 +207,7 @@ complex :: Complexity -> BackendAnalysis -> BackendAnalysis
 complex complexity (BackendAnalysis s) = BackendAnalysis s { complexity = s.complexity <> complexity }
 
 capture :: Capture -> BackendAnalysis -> BackendAnalysis
-capture cap (BackendAnalysis s) = BackendAnalysis s { usages = over Usage _ { captured = cap } <$> s.usages }
+capture cap (BackendAnalysis s) = BackendAnalysis s { usages = over Usage (\u -> u { captured = u.captured <> cap }) <$> s.usages }
 
 callArity :: Level -> Int -> BackendAnalysis -> BackendAnalysis
 callArity lvl arity (BackendAnalysis s) = BackendAnalysis s

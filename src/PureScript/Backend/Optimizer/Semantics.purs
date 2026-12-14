@@ -81,7 +81,7 @@ import Data.String.CodeUnits as CodeUnits
 import Data.String.Pattern (Pattern(..))
 import Data.Tuple (Tuple(..), fst, snd)
 import Partial.Unsafe (unsafeCrashWith)
-import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis(..), Capture(..), Complexity(..), ResultTerm(..), Usage(..), analysisOf, bound, bump, complex, updated, withRewrite)
+import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis(..), Capture(..), Complexity(..), ResultTerm(..), Usage(..), analysisOf, bound, bump, capture, complex, updated, withRewrite)
 import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType(..), Ident(..), Literal(..), ModuleName(..), Prop(..), ProperName, Qualified(..), compareIdents, compareQualifiedIdent, eqIdents, eqQualifiedIdent, findProp, propKey, propValue)
 import PureScript.Backend.Optimizer.FfiSupport (compareIntImpl)
 import PureScript.Backend.Optimizer.NativeMaps (evalRefCompare, lookupEvalRefImpl)
@@ -2851,9 +2851,9 @@ rewriteInline ident level binding body = do
   let
     s2 = analysisOf body
     powAnalysis = case Map.lookup level (unwrap s2).usages of
-      Just (Usage { total }) | total > 0 ->
+      Just (Usage { total, captured }) | total > 0 ->
         -- TODO: There may be more work to be done here wrt size.
-        s2 <> power (analysisOf binding) total
+        s2 <> capture captured (power (analysisOf binding) total)
       _ ->
         -- If `optimize` stops before applying this rewrite (e.g. size > 2000),
         -- `foldBackendExpr` falls back to emitting `Let ident level binding body`.
@@ -2988,7 +2988,7 @@ shouldDistributeBranchApps :: BackendAnalysis -> NonEmptyArray (Pair BackendExpr
 shouldDistributeBranchApps analysis1 branches def spine =
   if NonEmptyArray.all ((_ <= Deref) <<< _.complexity <<< unwrap <<< analysisOf) spine then do
     -- TODO: Not sure what what to do about analysis, or if it matters.
-    let analysis = analysis1 <> foldMap analysisOf spine
+    let analysis = analysis1 <> capture CaptureBranch (foldMap analysisOf spine)
     Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesOp branches def (DistApp spine)
   else
     Nothing
@@ -2998,7 +2998,7 @@ shouldDistributeBranchUncurriedApps :: BackendAnalysis -> NonEmptyArray (Pair Ba
 shouldDistributeBranchUncurriedApps analysis1 branches def spine =
   if Array.all ((_ <= Deref) <<< _.complexity <<< unwrap <<< analysisOf) spine then do
     -- TODO: Not sure what what to do about analysis, or if it matters.
-    let analysis = analysis1 <> foldMap analysisOf spine
+    let analysis = analysis1 <> capture CaptureBranch (foldMap analysisOf spine)
     Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesOp branches def (DistUncurriedApp spine)
   else
     Nothing
@@ -3022,7 +3022,7 @@ shouldDistributeBranchPrimOp2L :: BackendAnalysis -> NonEmptyArray (Pair Backend
 shouldDistributeBranchPrimOp2L analysis1 branches def op2 rhs =
   if (unwrap (analysisOf rhs)).complexity <= Deref then do
     -- TODO: Not sure what what to do about analysis, or if it matters.
-    let analysis = bump $ analysis1 <> analysisOf rhs
+    let analysis = bump $ analysis1 <> capture CaptureBranch (analysisOf rhs)
     Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesOp branches def (DistPrimOp2L op2 rhs)
   else
     Nothing
@@ -3032,7 +3032,7 @@ shouldDistributeBranchPrimOp2R :: BackendAnalysis -> NonEmptyArray (Pair Backend
 shouldDistributeBranchPrimOp2R analysis1 branches def lhs op2 =
   if (unwrap (analysisOf lhs)).complexity <= Deref then do
     -- TODO: Not sure what what to do about analysis, or if it matters.
-    let analysis = bump $ analysis1 <> analysisOf lhs
+    let analysis = bump $ analysis1 <> capture CaptureBranch (analysisOf lhs)
     Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesOp branches def (DistPrimOp2R lhs op2)
   else
     Nothing
