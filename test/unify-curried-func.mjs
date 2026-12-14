@@ -5,11 +5,14 @@ import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const output = process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL("../output/", import.meta.url));
-const [C, M, Mono, Maybe, Sub, T, Ord] = await Promise.all([
+const [A, C, M, Mono, Maybe, Sem, Syn, Sub, T, Ord] = await Promise.all([
+  "PureScript.Backend.Optimizer.Analysis",
   "PureScript.Backend.Optimizer.CoreFn",
   "Data.Map",
   "PureScript.Backend.Optimizer.Monomorphize",
   "Data.Maybe",
+  "PureScript.Backend.Optimizer.Semantics",
+  "PureScript.Backend.Optimizer.Syntax",
   "PureScript.Backend.Optimizer.Substitute",
   "Data.Tuple",
   "Data.Ord",
@@ -188,3 +191,40 @@ test("monomorphize preserves function accumulator type when body uses different 
   walk(specDecl.value0.value2);
   assert.deepEqual(accType, envToSem, "specialized local `acc` must remain `Env -> Sem`, not `Env`");
 });
+
+test("Dev profile resolves cross-module ExternDict member projections via dictionary heuristics", () => {
+  const dictQual = q("Data.Semiring", "semiringInt");
+  const addQual = q("Data.Semiring", "intAdd");
+  const addExpr = new Sem.NeutralExpr(new Syn.Var(addQual));
+  const analysis = A.analyze(Sem.hasAnalysisBackendExpr)(Sem.hasSyntaxBackendExpr)(() => () => nothing)(
+    new Syn.Var(addQual),
+  );
+  const impl = tuple(
+    analysis,
+    new Sem.ExternDict([], nothing, [new C.Prop("add", tuple(analysis, addExpr))]),
+  );
+  const env = {
+    currentModule: "Main",
+    locals: M.empty,
+    localsSize: 0,
+    directives: M.empty,
+    lookupDirective: Sem.lookupDirective,
+    instantiateNeutral: Sem.instantiateNeutralType,
+    evalExternRef: () => () => nothing,
+    evalExternSpine: () => () => () => nothing,
+  };
+  const x = new Sem.NeutLit(new C.LitInt(40));
+  const y = new Sem.NeutLit(new C.LitInt(2));
+
+  const projected = Sem.evalExternFromImplWithProfile(Sem.Dev.value)(env)(dictQual)(impl)([
+    new Sem.ExternAccessor(new Syn.GetProp("add")),
+  ]);
+  assert.ok(projected instanceof Maybe.Just, "expected Dev profile to resolve ExternDict accessor");
+
+  const applied = Sem.evalExternFromImplWithProfile(Sem.Dev.value)(env)(dictQual)(impl)([
+    new Sem.ExternAccessor(new Syn.GetProp("add")),
+    new Sem.ExternApp([x, y]),
+  ]);
+  assert.ok(applied instanceof Maybe.Just, "expected Dev profile to resolve applied ExternDict member");
+});
+

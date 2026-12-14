@@ -2021,7 +2021,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
               Just InlineAlways ->
                 map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
               Just (InlineArity _) -> Nothing
-              _ | allowHeuristicInlining profile env qual && shouldInlineExternAccessor qual analysis' rawBody acc ->
+              _ | shouldInlineExternAccessor qual analysis' rawBody acc ->
                 map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
               _ -> Nothing
           [ ExternApp args ] ->
@@ -2032,7 +2032,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
               Just (InlineArity n) | Array.length args >= n ->
                 map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
               Just (InlineArity _) -> Nothing
-              _ | allowHeuristicInlining profile env qual && shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
+              _ | shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
                 map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
               _ -> Nothing
           otherSpine ->
