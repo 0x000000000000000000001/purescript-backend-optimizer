@@ -102,6 +102,7 @@ pub fn PureScript_Backend_Optimizer_FfiSupport_findFfiFileImpl(
             let root = std::env::current_dir().expect("compiler working directory");
             for directory in purust_ffi_dirs(&root, &extra, &directory) {
                 for file in [directory.join("src").join(module.replace('.', "/") + &extension),
+                    directory.join(module.replace('.', "/") + &extension),
                     directory.join("src").join(module.clone() + &extension), directory.join(module.clone() + &extension)] {
                     if file.exists() { return Some(file); }
                 }

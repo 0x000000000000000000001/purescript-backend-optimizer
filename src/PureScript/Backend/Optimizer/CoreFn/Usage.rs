@@ -37,6 +37,7 @@ struct PurustUsageChecker<'a> {
 #[inline]
 fn purust_usage_class<T: std::any::Any + 'static>(value: &Value) -> Option<&T> {
     match value.resolve() {
+        Value::FastClass(payload) => payload.downcast_ref::<T>(),
         Value::ClassShared(payload) => payload.downcast_ref::<T>(),
         Value::Class(payload) => payload
             .downcast_ref::<Rc<T>>()
@@ -480,8 +481,8 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Usage_validateSourceUsageModuleImpl(
     match result {
         Ok(()) => Rc::new(Either::Right(mk_unit(()))),
         Err(PurustUsageError::Usage(message)) => {
-            Rc::new(Either::Left(Value::ClassShared(Rc::new(
-                JsonDecodeError::TypeMismatch(message.to_owned()),
+            Rc::new(Either::Left(Value::box_shared(Rc::new(
+                JsonDecodeError::TypeMismatch(purust_core::PursString::from_str_slice(message)),
             ))))
         }
         Err(PurustUsageError::Malformed) => fallback(module),

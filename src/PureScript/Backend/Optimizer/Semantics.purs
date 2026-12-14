@@ -108,6 +108,7 @@ data MkFn a
 -- | Le type central de l'évaluateur. Représente les valeurs du programme pendant l'évaluation sémantique (réduites, neutres, primitives).
 data BackendSemantics
   = SemTyped ExprType BackendSemantics
+  | SemForAll (Array String) ExprType (Map String ExprType -> BackendSemantics)
   | SemTypeApp ExprType BackendSemantics
   | SemRef EvalRef (Array ExternSpine) (Lazy BackendSemantics)
   | SemLam (Maybe Ident) Int (BackendSemantics -> BackendSemantics)
@@ -337,6 +338,7 @@ newtype Env = Env
   , locals :: Map Int (LocalBinding BackendSemantics)
   , localsSize :: Int
   , inlineWeight :: Int
+  , typeSubst :: Map String ExprType
   , evalExternRef :: Env -> Qualified Ident -> Maybe BackendSemantics
   , evalExternSpine :: Env -> Qualified Ident -> Array ExternSpine -> Maybe BackendSemantics
   , directives :: InlineDirectiveMap
@@ -388,8 +390,43 @@ addStop (Env env) ref acc = Env env
 -- | Classe de types caractérisant les structures capables d'être réduites en 'BackendSemantics'.
 class Eval f where
   eval :: Env -> f -> BackendSemantics
+  hasFreeTypeVars :: Array String -> f -> Boolean
+
+eraseTypeVars :: Array String -> Map String ExprType
+eraseTypeVars = foldl (\acc v -> Map.insert v Any acc) Map.empty
+
+applyScopeSubst :: Map String ExprType -> Array String -> Array String -> Map String ExprType -> Map String ExprType
+applyScopeSubst base origVars extVars argSub =
+  foldl step base (Array.zip origVars extVars)
+  where
+  step acc (Tuple origVar extVar) = case Map.lookup extVar argSub of
+    Just ty -> Map.insert origVar ty acc
+    Nothing
+      | origVar /= extVar -> Map.insert origVar (TypeVar extVar) acc
+      | otherwise -> acc
 
 instance Eval f => Eval (BackendSyntax f) where
+  hasFreeTypeVars targets
+    | Array.null targets = const false
+    | otherwise = case _ of
+        Typed (ForAll vars bodyTy) inner ->
+          let
+            rem = Array.filter (\v -> not (Array.elem v vars)) targets
+          in
+            not (Array.null rem)
+              && (TypeSubstitution.hasFreeTypeVars rem bodyTy || hasFreeTypeVars rem inner)
+        Typed ty inner ->
+          TypeSubstitution.hasFreeTypeVars targets ty || hasFreeTypeVars targets inner
+        Syn.TypeApp hd ty ->
+          TypeSubstitution.hasFreeTypeVars targets ty || hasFreeTypeVars targets hd
+        Var _ -> false
+        Local _ _ -> false
+        CtorDef _ _ _ _ -> false
+        PrimUndefined -> false
+        Fail _ -> false
+        other ->
+          Foldable.any (hasFreeTypeVars targets) other
+
   eval env@(Env e) = case _ of
     Var qual ->
       case e.evalExternSpine env qual [] of
@@ -416,7 +453,10 @@ instance Eval f => Eval (BackendSyntax f) where
       in
         evalApp env (eval hdEnv hd) evaledArgs
     Syn.TypeApp hd ty ->
-      evalTypeApp env (eval env hd) ty
+      let
+        ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substitute e.typeSubst ty
+      in
+        evalTypeApp env (eval env hd) ty'
     UncurriedApp hd tl ->
       let
         evaledArgs = eval env <$> tl
@@ -485,9 +525,82 @@ instance Eval f => Eval (BackendSyntax f) where
     CtorSaturated qual ct ty tag fields ->
       guardFailOver snd (map (eval env) <$> fields) $ NeutData qual ct ty tag
     Typed t a ->
-      SemTyped t (eval env a)
+      case t of
+        ForAll vars bodyTy
+          | hasFreeTypeVars vars a ->
+              let
+                peel (ForAll vs inner) acc
+                  | Array.all (\v -> not (Array.elem v acc)) vs
+                  , hasFreeTypeVars vs a = peel inner (acc <> vs)
+                peel inner acc = Tuple acc inner
+                Tuple allVars rawBodyTy = peel bodyTy vars
+              in
+                if Map.isEmpty e.typeSubst then
+                  SemForAll allVars rawBodyTy \argSub ->
+                    eval (if Map.isEmpty argSub then env else Env e { typeSubst = argSub }) a
+                else
+                  let
+                    scoped = foldl (flip Map.delete) e.typeSubst allVars
+                    scope = TypeSubstitution.underForAll e.typeSubst allVars rawBodyTy
+                    bodyTy' = TypeSubstitution.substitute scope.substitution scope.body
+                  in
+                    SemForAll scope.vars bodyTy' \argSub ->
+                      eval (Env e { typeSubst = applyScopeSubst scoped allVars scope.vars argSub }) a
+          | otherwise ->
+              if Map.isEmpty e.typeSubst then
+                SemTyped t (eval env a)
+              else
+                let
+                  t' = TypeSubstitution.substitute e.typeSubst t
+                  scoped = foldl (flip Map.delete) e.typeSubst vars
+                in
+                  SemTyped t' (eval (Env e { typeSubst = scoped }) a)
+        _ ->
+          let
+            t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substitute e.typeSubst t
+          in
+            SemTyped t' (eval env a)
 
 instance Eval BackendExpr where
+  hasFreeTypeVars targets
+    | Array.null targets = const false
+    | otherwise = case _ of
+        ExprSyntax _ syn ->
+          hasFreeTypeVars targets syn
+        ExprRewrite _ rw -> case rw of
+          RewriteInline _ _ binding body ->
+            hasFreeTypeVars targets binding || hasFreeTypeVars targets body
+          RewriteUncurry _ _ _ binding body ->
+            hasFreeTypeVars targets binding || hasFreeTypeVars targets body
+          RewriteStop _ ->
+            false
+          RewriteUnpackOp _ _ op body ->
+            hasFreeTypeVars targets body || case op of
+              UnpackRecord props -> Array.any (\(Prop _ v) -> hasFreeTypeVars targets v) props
+              UnpackUpdate hd props -> hasFreeTypeVars targets hd || Array.any (\(Prop _ v) -> hasFreeTypeVars targets v) props
+              UnpackArray exprs -> Array.any (hasFreeTypeVars targets) exprs
+              UnpackData _ _ _ _ fields -> Array.any (hasFreeTypeVars targets <<< snd) fields
+          RewriteDistBranchesLet _ _ branches def body ->
+            Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
+              || hasFreeTypeVars targets def
+              || hasFreeTypeVars targets body
+          RewriteDistBranchesLetBinding _ _ branches def tys _ _ binding2 rest ->
+            Array.any (TypeSubstitution.hasFreeTypeVars targets) tys
+              || Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
+              || hasFreeTypeVars targets def
+              || hasFreeTypeVars targets binding2
+              || hasFreeTypeVars targets rest
+          RewriteDistBranchesOp branches def op ->
+            Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
+              || hasFreeTypeVars targets def
+              || case op of
+                DistApp spine -> Foldable.any (hasFreeTypeVars targets) spine
+                DistUncurriedApp spine -> Array.any (hasFreeTypeVars targets) spine
+                DistAccessor _ -> false
+                DistPrimOp1 _ -> false
+                DistPrimOp2L _ rhs -> hasFreeTypeVars targets rhs
+                DistPrimOp2R lhs _ -> hasFreeTypeVars targets lhs
+
   eval = go
     where
     go env = case _ of
@@ -543,14 +656,18 @@ instance Eval BackendExpr where
             rewriteBranches (\val -> makeLet ident val (flip eval body <<< bindLocal env <<< One))
               $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
           RewriteDistBranchesLetBinding ident _ branches def tys ident2 _ binding2 rest ->
-            foldr SemTyped
-              ( makeLet ident2
-                  ( rewriteBranches (\val -> makeLet ident val (flip eval binding2 <<< bindLocal env <<< One))
-                      $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
-                  )
-                  (\val2 -> eval (bindLocal (bindLocal env (One NeutPrimUndefined)) (One val2)) rest)
-              )
-              tys
+            let
+              e = unwrap env
+              tys' = if Map.isEmpty e.typeSubst then tys else map (TypeSubstitution.substitute e.typeSubst) tys
+            in
+              foldr SemTyped
+                ( makeLet ident2
+                    ( rewriteBranches (\val -> makeLet ident val (flip eval binding2 <<< bindLocal env <<< One))
+                        $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
+                    )
+                    (\val2 -> eval (bindLocal (bindLocal env (One NeutPrimUndefined)) (One val2)) rest)
+                )
+                tys'
           RewriteDistBranchesOp branches def op ->
             rewriteBranches dist $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
             where
@@ -582,6 +699,7 @@ instance Eval BackendExpr where
             eval env expr
 
 instance Eval NeutralExpr where
+  hasFreeTypeVars targets (NeutralExpr a) = hasFreeTypeVars targets a
   eval env (NeutralExpr a) = eval env a
 
 -- | Ajoute un argument supplémentaire à la fin (snoc) de l'épine (spine) d'application d'une fonction externe.
@@ -633,6 +751,15 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
   go mbTy env' = case _, _ of
     SemTyped ty fn, args ->
       go (Just ty) env' fn args
+    SemForAll vars bodyTy run, args@(List.Cons _ _) ->
+      let
+        eraseSub = eraseTypeVars vars
+        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        nextMbTy = case mbTy of
+          Just _ -> mbTy
+          Nothing -> Just erasedTy
+      in
+        go nextMbTy env' (run eraseSub) args
     _, List.Cons (NeutFail err) _ ->
       NeutFail err
     NeutFail err, _ ->
@@ -737,6 +864,15 @@ evalUncurriedApp env hd spine = go Nothing hd
   go mbTy = case _ of
     SemTyped ty a ->
       go (Just ty) a
+    SemForAll vars bodyTy run ->
+      let
+        eraseSub = eraseTypeVars vars
+        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        nextMbTy = case mbTy of
+          Just _ -> mbTy
+          Nothing -> Just erasedTy
+      in
+        go nextMbTy (run eraseSub)
     SemMkFn mk ->
       evalUncurriedBeta NeutUncurriedApp mk spine
     SemRef ref sp sem ->
@@ -763,6 +899,15 @@ evalUncurriedEffectApp env hd spine = go Nothing hd
   go mbTy = case _ of
     SemTyped ty a ->
       go (Just ty) a
+    SemForAll vars bodyTy run ->
+      let
+        eraseSub = eraseTypeVars vars
+        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        nextMbTy = case mbTy of
+          Just _ -> mbTy
+          Nothing -> Just erasedTy
+      in
+        go nextMbTy (run eraseSub)
     SemMkEffectFn mk ->
       evalUncurriedBeta NeutUncurriedEffectApp mk spine
     SemLet ident w val k ->
@@ -818,6 +963,24 @@ evalSpine env = foldl go
 -- | Its syntax is instantiated before value arguments enter the callee's scope.
 evalTypeApp :: Env -> BackendSemantics -> ExprType -> BackendSemantics
 evalTypeApp env = case _, _ of
+  SemForAll vars bodyTy run, ty ->
+    case Array.uncons vars of
+      Just { head: name, tail: remaining }
+        | Array.null remaining ->
+            let
+              sub = Map.singleton name ty
+            in
+              SemTyped (TypeSubstitution.substitute sub bodyTy) (run sub)
+        | otherwise ->
+            let
+              sub0 = Map.singleton name ty
+              scope = TypeSubstitution.underForAll sub0 remaining bodyTy
+              bodyTy' = TypeSubstitution.substitute scope.substitution scope.body
+            in
+              SemForAll scope.vars bodyTy' \moreSub ->
+                run (applyScopeSubst sub0 remaining scope.vars moreSub)
+      Nothing ->
+        evalTypeApp env (SemTyped bodyTy (run Map.empty)) ty
   SemTyped (ForAll vars bodyTy) fn, ty
     | Just { head: name, tail: remaining } <- Array.uncons vars ->
         let
@@ -909,6 +1072,7 @@ isAliasNeutral _ = false
 isSemLambdaArg :: BackendSemantics -> Boolean
 isSemLambdaArg = case _ of
   SemTyped _ inner -> isSemLambdaArg inner
+  SemForAll vars _ run -> isSemLambdaArg (run (eraseTypeVars vars))
   SemTypeApp _ inner -> isSemLambdaArg inner
   SemLam _ _ _ -> true
   SemMkFn _ -> true
@@ -983,6 +1147,7 @@ inferDictVarsFromCall dictVars body args =
 semType :: BackendSemantics -> Maybe ExprType
 semType = case _ of
   SemTyped ty _ -> Just ty
+  SemForAll vars bodyTy _ -> Just (ForAll vars bodyTy)
   NeutLit (LitInt _) -> Just Int
   NeutLit (LitNumber _) -> Just Number
   NeutLit (LitString _) -> Just String
@@ -1243,6 +1408,8 @@ evalAccessor env lhs accessor = floatLet lhs case _ of
         evalRef env ref (Array.snoc spine (ExternDictType ty)) (ExternAccessor accessor) sem
   SemTyped _ a ->
     evalAccessor env a accessor
+  SemForAll vars _ run ->
+    evalAccessor env (run (eraseTypeVars vars)) accessor
   SemTypeApp _ a ->
     evalAccessor env a accessor
   SemRef ref spine sem ->
@@ -1281,6 +1448,8 @@ evalUpdate :: BackendSemantics -> Array (Prop BackendSemantics) -> BackendSemant
 evalUpdate lhs props = floatLet lhs case _ of
   SemTyped _ a ->
     evalUpdate a props
+  SemForAll vars _ run ->
+    evalUpdate (run (eraseTypeVars vars)) props
   SemTypeApp _ a ->
     evalUpdate a props
   NeutLit (LitRecord props') ->
@@ -1439,6 +1608,8 @@ deref :: BackendSemantics -> BackendSemantics
 deref = case _ of
   SemTyped _ a ->
     deref a
+  SemForAll vars _ run ->
+    deref (run (eraseTypeVars vars))
   SemRef _ _ sem ->
     force sem
   sem ->
@@ -1702,6 +1873,10 @@ evalAssocOp env op1 = case _, _ of
     evalAssocOp env op1 a b
   a, SemTyped _ b ->
     evalAssocOp env op1 a b
+  SemForAll vars _ run, b ->
+    evalAssocOp env op1 (run (eraseTypeVars vars)) b
+  a, SemForAll vars _ run ->
+    evalAssocOp env op1 a (run (eraseTypeVars vars))
   SemAssocOp op2 as, SemAssocOp op3 bs
     | op1 == op2
     , op2 == op3 ->
@@ -2690,6 +2865,8 @@ quote = go
   go ctx@(Ctx { currentModule }) = case _ of
     SemTyped ty a ->
       build ctx $ Typed ty (go ctx a)
+    SemForAll vars bodyTy run ->
+      build ctx $ Typed (ForAll vars bodyTy) (go ctx (run Map.empty))
     SemTypeApp ty a ->
       build ctx $ Syn.TypeApp (go ctx a) ty
     -- Block constructors
@@ -2823,7 +3000,7 @@ build ctx = case _ of
   Abs ids1 (ExprSyntax _ (Abs ids2 body)) ->
     build ctx $ Abs (ids1 <> ids2) body
   Let ident level binding body
-    | shouldInlineLet level binding body ->
+    | shouldInlineLet ctx level binding body ->
         rewriteInline ident level binding body
     | Just expr <- shouldUncurryAbs ident level binding body ->
         expr
@@ -3169,9 +3346,62 @@ unsafePerformEffectQual :: Qualified Ident
 unsafePerformEffectQual =
   Qualified (Just (ModuleName "Effect.Unsafe")) (Ident "unsafePerformEffect")
 
-hasEagerUnsafeEffect :: BackendExpr -> Boolean
-hasEagerUnsafeEffect = go
+isUnsafeEffectQual :: Qualified Ident -> Boolean
+isUnsafeEffectQual = case _ of
+  Qualified (Just (ModuleName "Effect.Unsafe")) (Ident "unsafePerformEffect") -> true
+  Qualified (Just (ModuleName "Debug")) _ -> true
+  _ -> false
+
+qualReachesUnsafeEffect :: (Qualified Ident -> Maybe String -> Maybe BackendAnalysis) -> Qualified Ident -> Boolean
+qualReachesUnsafeEffect lookupExtern root =
+  if isUnsafeEffectQual root then true
+  else go 0 Set.empty (List.singleton root)
   where
+  go steps visited = case _ of
+    List.Nil -> false
+    List.Cons qual rest
+      | isUnsafeEffectQual qual -> true
+      | steps >= 64 -> false
+      | Set.member qual visited -> go steps visited rest
+      | otherwise ->
+          let
+            visited' = Set.insert qual visited
+          in
+            case lookupExtern qual Nothing of
+              Just (BackendAnalysis ext)
+                | Set.member unsafePerformEffectQual ext.deps -> true
+                | otherwise ->
+                    let
+                      queue' = Foldable.foldr
+                        (\q acc -> if Set.member q visited' then acc else List.Cons q acc)
+                        rest
+                        ext.deps
+                    in
+                      go (steps + 1) visited' queue'
+              Nothing -> go (steps + 1) visited' rest
+
+hasEagerUnsafeEffect :: (Qualified Ident -> Maybe String -> Maybe BackendAnalysis) -> BackendExpr -> Boolean
+hasEagerUnsafeEffect lookupExtern = go
+  where
+  peelHead = case _ of
+    ExprSyntax _ (Typed _ inner) -> peelHead inner
+    ExprSyntax _ (Syn.TypeApp inner _) -> peelHead inner
+    other -> other
+
+  headReachesUnsafe hd = case peelHead hd of
+    ExprSyntax _ (Var qual) ->
+      qualReachesUnsafeEffect lookupExtern qual
+    ExprRewrite _ (RewriteStop qual) ->
+      qualReachesUnsafeEffect lookupExtern qual
+    ExprSyntax _ (Accessor base (GetProp prop)) -> case peelHead base of
+      ExprSyntax _ (Var qual) -> case lookupExtern qual (Just prop) of
+        Just (BackendAnalysis ext) ->
+          Set.member unsafePerformEffectQual ext.deps
+            || Foldable.any (qualReachesUnsafeEffect lookupExtern) ext.deps
+        Nothing -> false
+      _ -> false
+    _ -> false
+
   go = case _ of
     ExprSyntax _ syn -> goSyntax syn
     ExprRewrite _ rw -> case rw of
@@ -3187,16 +3417,16 @@ hasEagerUnsafeEffect = go
         Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def
 
   goSyntax = case _ of
-    Var qual -> eqQualifiedIdent qual unsafePerformEffectQual
-    App hd tl -> go hd || Foldable.any go tl
-    UncurriedApp hd tl -> go hd || Foldable.any go tl
+    Var qual -> isUnsafeEffectQual qual
+    App hd tl -> headReachesUnsafe hd || go hd || Foldable.any go tl
+    UncurriedApp hd tl -> headReachesUnsafe hd || go hd || Foldable.any go tl
     Let _ _ binding body -> go binding || go body
     LetRec _ bs body -> Foldable.any (go <<< snd) bs || go body
     Branch branches def ->
       Foldable.any (\(Pair cond br) -> go cond || go br) branches || go def
     Typed _ inner -> go inner
     Syn.TypeApp inner _ -> go inner
-    UncurriedEffectApp hd tl -> go hd || Foldable.any go tl
+    UncurriedEffectApp hd tl -> headReachesUnsafe hd || go hd || Foldable.any go tl
     Accessor inner _ -> go inner
     Update inner props -> go inner || Foldable.any (\(Prop _ v) -> go v) props
     CtorSaturated _ _ _ _ fields -> Foldable.any (go <<< snd) fields
@@ -3211,13 +3441,13 @@ hasEagerUnsafeEffect = go
     _ -> false
 
 -- | Décide s'il est bénéfique d'inliner complètement le contenu d'un bloc 'let' à ses points d'utilisation.
-shouldInlineLet :: Level -> BackendExpr -> BackendExpr -> Boolean
-shouldInlineLet level a b = do
+shouldInlineLet :: Ctx -> Level -> BackendExpr -> BackendExpr -> Boolean
+shouldInlineLet (Ctx { lookupExtern }) level a b = do
   let BackendAnalysis s1 = analysisOf a
   let BackendAnalysis s2 = analysisOf b
   case Map.lookup level s2.usages of
     Nothing ->
-      not (Set.member unsafePerformEffectQual s1.deps && hasEagerUnsafeEffect a)
+      not (not (Set.isEmpty s1.deps) && hasEagerUnsafeEffect lookupExtern a)
     Just (Usage { captured, total, call }) ->
       (s1.complexity == Trivial)
         || (captured == CaptureNone && total == 1)
@@ -3477,6 +3707,8 @@ isEffectSemantics :: BackendSemantics -> Boolean
 isEffectSemantics = case _ of
   SemTyped _ a ->
     isEffectSemantics a
+  SemForAll vars _ run ->
+    isEffectSemantics (run (eraseTypeVars vars))
   SemMkEffectFn _ ->
     true
   SemEffectBind _ _ _ ->
@@ -3493,6 +3725,8 @@ isPartialAssocOp :: BackendSemantics -> Boolean
 isPartialAssocOp = case _ of
   SemTyped _ a ->
     isPartialAssocOp a
+  SemForAll vars _ run ->
+    isPartialAssocOp (run (eraseTypeVars vars))
   SemAssocOp _ _ ->
     true
   _ ->
@@ -3828,6 +4062,7 @@ guardFailOver f as k =
 unwrapSemTyped :: BackendSemantics -> BackendSemantics
 unwrapSemTyped = case _ of
   SemTyped _ a -> unwrapSemTyped a
+  SemForAll vars _ run -> unwrapSemTyped (run (eraseTypeVars vars))
   a -> a
 
 isDeadEliminableSem :: BackendSemantics -> Boolean

@@ -10,7 +10,7 @@ fn purust_directive_ident(name: &str, upper: bool) -> bool {
 }
 
 fn purust_directive_box<T: std::any::Any + 'static>(value: T) -> Value {
-    Value::Class(std::rc::Rc::new(std::rc::Rc::new(value)))
+    Value::box_shared(std::rc::Rc::new(value))
 }
 
 fn purust_directive_ascii(line: &str) -> Option<std::rc::Rc<Purs_Data_Either::Either>> {
@@ -36,7 +36,7 @@ fn purust_directive_ascii(line: &str) -> Option<std::rc::Rc<Purs_Data_Either::Ei
     let accessor = if let Some(label) = segments.get(modules + 1) {
         // These two unqualified spellings have special CST token constructors.
         if !purust_directive_ident(label, false) || matches!(*label, "_" | "forall") { return None; }
-        InlineAccessor::InlineProp((*label).to_owned())
+        InlineAccessor::InlineProp(purust_core::PursString::from_str_slice(label))
     } else { InlineAccessor::InlineRef };
     let directive = match instruction {
         "always" => InlineDirective::InlineAlways,

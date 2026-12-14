@@ -258,7 +258,7 @@ const extern = (body, directive = Sem.InlineAlways.value) => {
   const env = {
     instantiateNeutral: cachedInstantiate,
     lookupDirective: Sem.lookupDirective,
-    currentModule: "Fixture", locals: Map.empty, localsSize: 0, inlineWeight: 0,
+    currentModule: "Fixture", locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty,
     evalExternRef: () => () => nothing,
     evalExternSpine: () => () => () => nothing,
     directives: Map.singleton(new Sem.EvalExtern(name))(
@@ -425,7 +425,7 @@ test("imported constructors retain their module through quotation and later satu
   const env = {
     instantiateNeutral: cachedInstantiate,
     lookupDirective: Sem.lookupDirective,
-    currentModule: module, locals: Map.empty, localsSize: 0, inlineWeight: 0, directives: Map.empty,
+    currentModule: module, locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty, directives: Map.empty,
     evalExternRef: () => () => nothing,
     evalExternSpine: () => name => spine => name === imported && spine.length === 0
       ? new Maybe.Just(constructor) : nothing,

@@ -75,7 +75,7 @@ function getScanDirs(mbFfiDir, extraSpagoDirs) {
     }
     
     if (mbFfiDir) {
-        scanDirs.push(path.join(rootDir, mbFfiDir));
+        scanDirs.push(path.resolve(rootDir, mbFfiDir));
     }
     
     // Always search local dir
@@ -104,6 +104,7 @@ export const findFfiFileImpl = function(extension) {
                         for (const dir of scanDirs) {
                             const searchPaths = [
                                 path.join(dir, 'src', ...modNameStr.split('.')) + extension,
+                                path.join(dir, ...modNameStr.split('.')) + extension,
                                 path.join(dir, 'src', modNameStr + extension),
                                 path.join(dir, modNameStr + extension)
                             ];

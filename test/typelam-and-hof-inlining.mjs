@@ -586,5 +586,157 @@ test("ExternDict value-call instantiation unifies curried (a -> b) against flatt
   assert.equal(badRecordOrObjOnAbs, false, "flattened multi-arg Func must unify to trailing Func type, not return type");
 });
 
+test("SemForAll prevents nested record-field ForAll type variable capture when instantiated or value-applied", () => {
+  // Models `bindExceptT monadIdentity` (an ExternExpr returning a LitRecord whose `.bind`
+  // field has `ForAll ["a", "b"]` and mentions `TypeVar "a"` inside its lambda body).
+  // When projected inside a polymorphic caller `readTagged :: forall a. ...` and later
+  // instantiated with `a = Int` or `a = MyTheme`, the inner `.bind`'s `"a"` must NEVER
+  // leak unbound and be captured by the caller's `"a"`.
+  const exceptOf = (e, a) => adt("Control.Monad.Except.Trans.ExceptT", ["Control", "Monad", "Except", "Trans", "ExceptT"], [e, a]);
+  const bindOf = (m) => adt("Control.Bind.Bind", ["Control", "Bind", "Bind"], [m]);
+  const monadOf = (m) => adt("Control.Monad.Monad", ["Control", "Monad", "Monad"], [m]);
+  const idTy = adt("Data.Identity.Identity", ["Data", "Identity", "Identity"], []);
+  const myThemeTy = adt("Fixture.MyTheme", ["Fixture", "MyTheme"], []);
+
+  // Callee: `bindExceptT :: forall e m. Monad m => Bind (ExceptT e m)`
+  const bindMethodTy = new C.ForAll(
+    ["a", "b"],
+    func([exceptOf(tvar("e"), tvar("a")), func([tvar("a")], exceptOf(tvar("e"), tvar("b")))], exceptOf(tvar("e"), tvar("b"))),
+  );
+  const bindBody = new C.ExprAbs(
+    ann(just(func([exceptOf(tvar("e"), tvar("a")), func([tvar("a")], exceptOf(tvar("e"), tvar("b")))], exceptOf(tvar("e"), tvar("b"))))),
+    "ma",
+    new C.ExprAbs(
+      ann(),
+      "k",
+      // Bind `val = ma` annotated with inner `TypeVar "a"` and pass to `k`
+      new C.ExprLet(
+        ann(),
+        [new C.NonRec(new C.Binding(ann(just(tvar("a"))), "val", new C.ExprVar(ann(just(tvar("a"))), new C.Qualified(nothing, "ma"))))],
+        app(new C.ExprVar(ann(), new C.Qualified(nothing, "k")), new C.ExprVar(ann(just(tvar("a"))), new C.Qualified(nothing, "val"))),
+      ),
+    ),
+  );
+  const dictRecTy = new C.Record(new C.Row([new TupleMod.Tuple("bind", bindMethodTy)], nothing));
+  const bindExceptTDeclTy = new C.ForAll(["e", "m"], new C.ConstrainedType([new TupleMod.Tuple(["Control", "Monad", "Monad"], [tvar("m")])], bindOf(exceptOf(tvar("e"), tvar("m")))));
+  const bindExceptTBody = new C.ExprAbs(
+    ann(just(func([monadOf(tvar("m"))], dictRecTy))),
+    "monadDict",
+    new C.ExprLit(ann(just(dictRecTy)), new C.LitRecord([new C.Prop("bind", bindBody)])),
+  );
+  const calleeMod = Convert.toBackendModule(
+    moduleOf("ExceptDict", [new C.NonRec(new C.Binding(ann(just(bindExceptTDeclTy)), "bindExceptT", bindExceptTBody))], ["bindExceptT"]),
+  )({ ...baseOptions, currentModule: "ExceptDict" }).value1;
+
+  // Caller 1: polymorphic `readTagged :: forall a. a -> String` calling `(bindExceptT monadId).bind (readStr x) (\s -> s)` WITHOUT TypeApp on `.bind`.
+  const readTaggedTy = new C.ForAll(["a"], func([tvar("a")], str));
+  const bindDictCall = app(ref("bindExceptT", "ExceptDict"), new C.ExprVar(ann(just(monadOf(idTy))), new C.Qualified(just("Data.Identity"), "monadIdentity")));
+  const readStrCall = app(new C.ExprVar(ann(just(func([C.Any.value], str))), new C.Qualified(just("Foreign"), "readStringImpl")), new C.ExprVar(ann(just(tvar("a"))), new C.Qualified(nothing, "x")));
+  const readTaggedBody = new C.ExprAbs(
+    ann(just(func([tvar("a")], str))),
+    "x",
+    app(
+      app(new C.ExprAccessor(ann(), bindDictCall, "bind"), readStrCall),
+      new C.ExprAbs(ann(just(func([str], str))), "s", new C.ExprVar(ann(just(str)), new C.Qualified(nothing, "s"))),
+    ),
+  );
+  const midMod = Convert.toBackendModule(
+    moduleOf("TaggedReader", [new C.NonRec(new C.Binding(ann(just(readTaggedTy)), "readTagged", readTaggedBody))], ["readTagged"]),
+  )({ ...baseOptions, currentModule: "TaggedReader", implementations: calleeMod.implementations }).value1;
+
+  // Caller 2: instantiates `readTagged @MyTheme` and `readTagged @Int`.
+  const callTheme = app(new C.ExprTypeApp(ann(), ref("readTagged", "TaggedReader"), myThemeTy), new C.ExprVar(ann(just(myThemeTy)), new C.Qualified(just("Fixture"), "themeVal")));
+  const callInt = app(new C.ExprTypeApp(ann(), ref("readTagged", "TaggedReader"), int), new C.ExprLit(ann(just(int)), new C.LitInt(7)));
+  const useMod = Convert.toBackendModule(
+    moduleOf("UseTagged", [binding("useTheme", callTheme), binding("useInt", callInt)], ["useTheme", "useInt"]),
+  )({
+    ...baseOptions,
+    currentModule: "UseTagged",
+    implementations: Map.union(C.ordQualified(Ord.ordString))(calleeMod.implementations)(midMod.implementations),
+  }).value1;
+
+  const hasCapturedReadStr = (expr, forbiddenTyName) => {
+    let bad = false;
+    const containsReadStr = (n) => {
+      if (!n || typeof n !== "object") return false;
+      if (n instanceof Syntax.Var && n.value0.value1 === "readStringImpl") return true;
+      return Object.values(n).some((v) => (Array.isArray(v) ? v.some(containsReadStr) : containsReadStr(v)));
+    };
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n instanceof Syntax.Typed && containsReadStr(n.value1)) {
+        if ((forbiddenTyName === "Int" && n.value0 === int) || (n.value0 instanceof C.ADT && n.value0.value0 === forbiddenTyName)) {
+          bad = true;
+        }
+      }
+      for (const v of Object.values(n)) {
+        if (Array.isArray(v)) v.forEach(walk);
+        else walk(v);
+      }
+    };
+    walk(expr);
+    return bad;
+  };
+  const useThemeExpr = useMod.bindings.flatMap((g) => g.bindings).find((p) => p.value0 === "useTheme").value1;
+  const useIntExpr = useMod.bindings.flatMap((g) => g.bindings).find((p) => p.value0 === "useInt").value1;
+  assert.equal(hasCapturedReadStr(useThemeExpr, "Fixture.MyTheme"), false, "readStringImpl must never be typed as MyTheme");
+  assert.equal(hasCapturedReadStr(useIntExpr, "Int"), false, "readStringImpl must never be typed as Int");
+});
+
+test("shouldInlineLet preserves unused calls to non-inlined wrappers that transitively call unsafePerformEffect", () => {
+  // Wrapper `bump :: String -> Unit` is marked InlineNever and calls `Effect.Unsafe.unsafePerformEffect`.
+  // Pure `pureHelper :: String -> Unit` is marked InlineNever and does NOT call `unsafePerformEffect`.
+  const bumpBody = new C.ExprAbs(
+    ann(just(func([str], C.Unit.value))),
+    "k",
+    app(ref("unsafePerformEffect", "Effect.Unsafe"), app(ref("modifyRef", "Effect.Ref"), new C.ExprVar(ann(just(str)), new C.Qualified(nothing, "k")))),
+  );
+  const pureBody = new C.ExprAbs(
+    ann(just(func([str], C.Unit.value))),
+    "k",
+    app(ref("noopPure", "External"), new C.ExprVar(ann(just(str)), new C.Qualified(nothing, "k"))),
+  );
+  const helperMod = Convert.toBackendModule(
+    moduleOf("UnsafeHelpers", [binding("bump", bumpBody), binding("pureHelper", pureBody)], ["bump", "pureHelper"]),
+  )({ ...baseOptions, currentModule: "UnsafeHelpers" }).value1;
+
+  // Caller discards both results: `let _ = bump "x" in let _ = pureHelper "y" in 42`
+  const callerBody = new C.ExprLet(
+    ann(),
+    [
+      new C.NonRec(new C.Binding(ann(just(C.Unit.value)), "u1", app(ref("bump", "UnsafeHelpers"), new C.ExprLit(ann(just(str)), new C.LitString("x"))))),
+      new C.NonRec(new C.Binding(ann(just(C.Unit.value)), "u2", app(ref("pureHelper", "UnsafeHelpers"), new C.ExprLit(ann(just(str)), new C.LitString("y"))))),
+    ],
+    new C.ExprLit(ann(just(int)), new C.LitInt(42)),
+  );
+  const noInlineDirs = Map.insert(Sem.ordEvalRef)(
+    new Sem.EvalExtern(new C.Qualified(just("UnsafeHelpers"), "bump")),
+  )(Map.singleton(Sem.InlineRef.value)(Sem.InlineNever.value))(
+    Map.singleton(new Sem.EvalExtern(new C.Qualified(just("UnsafeHelpers"), "pureHelper")))(
+      Map.singleton(Sem.InlineRef.value)(Sem.InlineNever.value),
+    ),
+  );
+  const callerMod = Convert.toBackendModule(
+    moduleOf("UseHelpers", [binding("run", callerBody)], ["run"]),
+  )({ ...baseOptions, currentModule: "UseHelpers", implementations: helperMod.implementations, directives: noInlineDirs }).value1;
+
+  const runExpr = callerMod.bindings.flatMap((g) => g.bindings).find((p) => p.value0 === "run").value1;
+  const mentions = (expr, ident) => {
+    let found = false;
+    const walk = (n) => {
+      if (!n || typeof n !== "object") return;
+      if (n instanceof Syntax.Var && n.value0.value1 === ident) found = true;
+      for (const v of Object.values(n)) {
+        if (Array.isArray(v)) v.forEach(walk);
+        else walk(v);
+      }
+    };
+    walk(expr);
+    return found;
+  };
+  assert.equal(mentions(runExpr, "bump"), true, "unused call to wrapper reaching unsafePerformEffect must be preserved");
+  assert.equal(mentions(runExpr, "pureHelper"), false, "unused call to pure wrapper should still be dead-code eliminated");
+});
+
 console.log(`TypeLam & HOF inlining regression tests: ${passed} passed, ${failed} failed (${output})`);
 if (failed) process.exitCode = 1;

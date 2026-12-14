@@ -5,6 +5,7 @@ module PureScript.Backend.Optimizer.TypeSubstitution
   , underForAllAvoid
   , underForAllAvoidLazy
   , typeVariables
+  , hasFreeTypeVars
   ) where
 
 import Prelude
@@ -255,52 +256,57 @@ applyTypeApp head args
 anyBoundCaptured :: Array String -> Map String ExprType -> Boolean
 anyBoundCaptured vars scoped
   | Array.null vars || Map.isEmpty scoped = false
-  | otherwise = any (hasFreeIn vars) scoped
+  | otherwise = any (hasFreeTypeVars vars) scoped
+
+-- | Check whether any variable in `targets` occurs free in an `ExprType`,
+-- | respecting nested `ForAll` and `TypeLam` binders.
+hasFreeTypeVars :: Array String -> ExprType -> Boolean
+hasFreeTypeVars targets
+  | Array.null targets = const false
+  | otherwise = go
       where
-      hasFreeIn targets = go
+      anyType xs = loop 0
         where
-        anyType xs = loop 0
-          where
-          loop i = case Array.index xs i of
-            Nothing -> false
-            Just x -> go x || loop (i + 1)
+        loop i = case Array.index xs i of
+          Nothing -> false
+          Just x -> go x || loop (i + 1)
 
-        anyRowField fields = loop 0
-          where
-          loop i = case Array.index fields i of
-            Nothing -> false
-            Just (Tuple _ v) -> go v || loop (i + 1)
+      anyRowField fields = loop 0
+        where
+        loop i = case Array.index fields i of
+          Nothing -> false
+          Just (Tuple _ v) -> go v || loop (i + 1)
 
-        anyConstraint constraints = loop 0
-          where
-          loop i = case Array.index constraints i of
-            Nothing -> false
-            Just (Tuple _ args) -> anyType args || loop (i + 1)
+      anyConstraint constraints = loop 0
+        where
+        loop i = case Array.index constraints i of
+          Nothing -> false
+          Just (Tuple _ args) -> anyType args || loop (i + 1)
 
-        go = case _ of
-          TypeVar name -> Array.elem name targets
-          Array item -> go item
-          ADT _ _ args -> anyType args
-          TypeApp fn args -> go fn || anyType args
-          Func args result -> anyType args || go result
-          Row fields tail ->
-            anyRowField fields || case tail of
-              Nothing -> false
-              Just t -> go t
-          Record row -> go row
-          ForAll bound body ->
-            let
-              remaining = Array.filter (\v -> not (Array.elem v bound)) targets
-            in
-              not (Array.null remaining) && hasFreeIn remaining body
-          TypeLam bound body ->
-            let
-              remaining = Array.filter (\v -> not (Array.elem v bound)) targets
-            in
-              not (Array.null remaining) && hasFreeIn remaining body
-          ConstrainedType constraints body ->
-            anyConstraint constraints || go body
-          _ -> false
+      go = case _ of
+        TypeVar name -> Array.elem name targets
+        Array item -> go item
+        ADT _ _ args -> anyType args
+        TypeApp fn args -> go fn || anyType args
+        Func args result -> anyType args || go result
+        Row fields tail ->
+          anyRowField fields || case tail of
+            Nothing -> false
+            Just t -> go t
+        Record row -> go row
+        ForAll bound body ->
+          let
+            remaining = Array.filter (\v -> not (Array.elem v bound)) targets
+          in
+            not (Array.null remaining) && hasFreeTypeVars remaining body
+        TypeLam bound body ->
+          let
+            remaining = Array.filter (\v -> not (Array.elem v bound)) targets
+          in
+            not (Array.null remaining) && hasFreeTypeVars remaining body
+        ConstrainedType constraints body ->
+          anyConstraint constraints || go body
+        _ -> false
 
 -- | Return the scope for both the quantified type and its expression annotations.
 -- | The body is unchanged; the effective substitution also performs alpha-renaming.

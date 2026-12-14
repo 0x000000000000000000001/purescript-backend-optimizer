@@ -397,7 +397,7 @@ mod purust_text {
             })?;
             let tag_cow = match f_type.and_then(|v| v.as_str_cow()) {
                 Some(t) => t,
-                None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_type_var?)?)))),
+                None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_type_var?)?.into())))),
             };
             let tag = tag_cow.as_ref();
             if let Some(ty) = scalars.lookup(tag) { return Some(Ref::Ready(ty)); }
@@ -419,8 +419,8 @@ mod purust_text {
                 "Func" => Ref::Func(index_array(f_args?)?, as_index(f_ret?)?),
                 "Array" => Ref::Array(as_index(f_element?)?),
                 "Record" => Ref::Record(as_index(f_row?)?),
-                "TypeVar" => Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_name?)?))),
-                "TypeLevelString" => Ref::Ready(Rc::new(Ty::TypeLevelString(as_text(f_value?)?))),
+                "TypeVar" => Ref::Ready(Rc::new(Ty::TypeVar(as_text(f_name?)?.into()))),
+                "TypeLevelString" => Ref::Ready(Rc::new(Ty::TypeLevelString(as_text(f_value?)?.into()))),
                 "Row" => {
                     let items = f_fields?.array()?;
                     let mut fields = Vec::with_capacity(items.len());
@@ -497,7 +497,7 @@ mod purust_text {
                 Ref::Ready(ty) => ty,
                 Ref::Adt(name, fqn, indices) => {
                     let resolved_args = resolve_args(&indices, next_depth, scalars, refs, rows, state)?;
-                    Rc::new(Ty::ADT(name, fqn, resolved_args))
+                    Rc::new(Ty::ADT(name.into(), fqn, resolved_args))
                 }
                 Ref::App(constructor, indices) => {
                     let c = resolve_at(constructor, next_depth, scalars, refs, rows, state)?;
@@ -855,7 +855,7 @@ mod purust_text {
             let node = match tag_cow.as_ref() {
                 "IntLiteral" => Literal::LitInt(as_integer(val)?),
                 "NumberLiteral" => Literal::LitNumber(as_number(val)?),
-                "StringLiteral" => Literal::LitString(as_text(val)?),
+                "StringLiteral" => Literal::LitString(as_text(val)?.into()),
                 "CharLiteral" => {
                     let text = val.as_str_cow()?;
                     let mut units = text.chars();
@@ -880,7 +880,7 @@ mod purust_text {
                 let key = as_text(pair.next()?)?;
                 let value = decode(ctx, pair.next()?)?;
                 if pair.next().is_some() { return None; }
-                props.push(box_prop(Prop::Prop(key, value)));
+                props.push(box_prop(Prop::Prop(key.into(), value)));
             }
             Some(mk_array(props))
         }
@@ -911,7 +911,7 @@ mod purust_text {
             let tag_cow = f_tag?.as_str_cow()?;
             let node = match tag_cow.as_ref() {
                 "NullBinder" => Binder::BinderNull(annotation),
-                "VarBinder" => Binder::BinderVar(annotation, as_text(f_ident?)?),
+                "VarBinder" => Binder::BinderVar(annotation, as_text(f_ident?)?.into()),
                 "LiteralBinder" => {
                     let literal = literal(ctx, f_lit?, boxed_binder)?;
                     Binder::BinderLit(annotation, literal)
@@ -931,7 +931,7 @@ mod purust_text {
                 "NamedBinder" => {
                     let identifier = as_text(f_ident?)?;
                     let inner = binder(ctx, f_binder?)?;
-                    Binder::BinderNamed(annotation, identifier, inner)
+                    Binder::BinderNamed(annotation, identifier.into(), inner)
                 }
                 _ => return None,
             };
@@ -1002,7 +1002,7 @@ mod purust_text {
                 "Abs" => {
                     let argument = as_text(f_argument?)?;
                     let body = expr(ctx, f_body?)?;
-                    Expr::ExprAbs(annotation, argument, body)
+                    Expr::ExprAbs(annotation, argument.into(), body)
                 }
                 "Literal" => {
                     let literal = literal(ctx, f_value?, boxed_expr)?;
@@ -1011,7 +1011,7 @@ mod purust_text {
                 "Accessor" => {
                     let expression = expr(ctx, f_expression?)?;
                     let field = as_text(f_field_name?)?;
-                    Expr::ExprAccessor(annotation, expression, field)
+                    Expr::ExprAccessor(annotation, expression, field.into())
                 }
                 "Case" => {
                     let expressions = array_of_ctx(ctx, f_case_exprs?, boxed_expr)?;
@@ -1039,7 +1039,7 @@ mod purust_text {
                         },
                         None => strings_value(f_field_names?)?,
                     };
-                    Expr::ExprConstructor(annotation, type_name, constructor, fields)
+                    Expr::ExprConstructor(annotation, type_name.into(), constructor.into(), fields)
                 }
                 "ObjectUpdate" => {
                     let expression = expr(ctx, f_expression?)?;
@@ -1122,7 +1122,7 @@ mod purust_text {
                     let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
                     let identifier = as_text(f_ident?)?;
                     let expression = expr(ctx, f_expr?)?;
-                    Bind::NonRec(Rc::new(Binding::Binding(annotation, identifier, expression)))
+                    Bind::NonRec(Rc::new(Binding::Binding(annotation, identifier.into(), expression)))
                 }
                 "Rec" => {
                     let items = f_binds?.array()?;
@@ -1155,7 +1155,7 @@ mod purust_text {
             let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
             let identifier = as_text(f_ident?)?;
             let expression = expr(ctx, f_expr?)?;
-            Some(Rc::new(Binding::Binding(annotation, identifier, expression)))
+            Some(Rc::new(Binding::Binding(annotation, identifier.into(), expression)))
         }
 
         fn import<'a>(ctx: &mut DecodeCtx<'a>, input: TC<'a>) -> Option<Value> {
@@ -1168,7 +1168,7 @@ mod purust_text {
             })?;
             let annotation = super::purust_text_ann::decode(ctx, f_ann?)?;
             let name = module_name(f_mod?)?;
-            Some(box_import(Import::Import(annotation, name)))
+            Some(box_import(Import::Import(annotation, name.into())))
         }
 
         fn cold(value: Rc<Purs_Data_Either::Either>) -> Option<Value> {
@@ -1200,7 +1200,7 @@ mod purust_text {
 
         fn source_span(path: &str, input: TC) -> Option<Value> {
             let json = input.materialize()?;
-            let decoded = Purs_PureScript_Backend_Optimizer_CoreFn_Json::PureScript_Backend_Optimizer_CoreFn_Json_decodeSourceSpan(path.to_owned(), json);
+            let decoded = Purs_PureScript_Backend_Optimizer_CoreFn_Json::PureScript_Backend_Optimizer_CoreFn_Json_decodeSourceSpan(purust_core::PursString::from_str_slice(path), json);
             match decoded.as_ref() {
                 Purs_Data_Either::Either::Right(span) => Some(span.clone()),
                 Purs_Data_Either::Either::Left(_) => None,

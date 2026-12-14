@@ -345,7 +345,7 @@ type OptimizationSteps = Array (Tuple (Qualified Ident) (NonEmptyArray BackendEx
 
 toTopLevelBackendBinding :: Set Ident -> Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
 toTopLevelBackendBinding singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
-  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, directives: env.directives, lookupDirective: env.lookupDirective }
+  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty, directives: env.directives, lookupDirective: env.lookupDirective }
   let qualifiedIdent = Qualified (Just env.currentModule) ident
   let backendExpr = toBackendExpr cfn env
   let enableTracing = Set.member qualifiedIdent env.traceIdents
@@ -954,7 +954,7 @@ toExternImpl env group isDict expr = case unwrapTyped expr of
     other -> other
 
 topEnv :: Env -> Env
-topEnv (Env env) = Env env { locals = Map.empty, localsSize = 0 }
+topEnv (Env env) = Env env { locals = Map.empty, localsSize = 0, typeSubst = Map.empty }
 
 unwrapNonCallbackSemTyped :: BackendSemantics -> BackendSemantics
 unwrapNonCallbackSemTyped sem = case unwrapSemTyped sem of
@@ -1050,7 +1050,7 @@ makeExternEvalRef group conv env qual =
   if Array.elem qual group || isCrossModuleDevOpaque conv env qual then
     Nothing
   else
-    evalExternRefFromImpl env qual <$> lookupImplementation conv qual
+    evalExternRefFromImpl (topEnv env) qual <$> lookupImplementation conv qual
 
 buildM :: BackendSyntax BackendExpr -> ConvertM BackendExpr
 buildM a env = build (getCtx env) a

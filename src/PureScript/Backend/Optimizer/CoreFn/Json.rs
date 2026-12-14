@@ -1,32 +1,47 @@
 use std::rc::Rc;
 
-// Resolve ordinary, well-formed acyclic tables without the generic ST,
-// Maybe/Either and dictionary plumbing. Anything requiring error precedence
-// or cycle forcing is delegated to the validated PureScript implementation.
+// Resolve type tables natively with exact TypeTable.purs error precedence and
+// cycle-forcing semantics, without referencing an unimported PureScript module.
 mod purust_type_table {
     use super::*;
     use std::rc::Rc;
+    use Purs_Data_Argonaut_Decode_Error::JsonDecodeError;
     use Purs_PureScript_Backend_Optimizer_CoreFn::ExprType as Ty;
     use Purs_Foreign_Object::Object;
 
+    type DecodeRes<T> = Result<T, Rc<JsonDecodeError>>;
+
     enum Ref {
         Ready(Rc<Ty>),
-        Adt(String, Value, Vec<usize>),
-        App(usize, Vec<usize>),
-        Func(Vec<usize>, usize),
-        Array(usize),
-        Record(usize),
-        Row(Vec<(String, usize)>, Option<usize>),
-        ForAll(Value, usize),
-        TypeLam(Value, usize),
-        Constrained(Vec<(Value, Vec<usize>)>, usize),
+        Adt(purust_core::PursString, Value, Vec<i64>),
+        App(i64, DecodeRes<Vec<i64>>),
+        Func(Vec<i64>, i64),
+        Array(i64),
+        Record(i64),
+        Row(Vec<(String, i64)>, DecodeRes<Option<i64>>),
+        ForAll(Value, i64),
+        TypeLam(Value, i64),
+        Constrained(Vec<(Value, Vec<i64>)>, DecodeRes<i64>),
     }
 
-    pub(super) fn object(value: &Value) -> Option<&Rc<Object>> {
-        match value.resolve() {
-            Value::Class(native) => native.downcast_ref::<Rc<Object>>(),
-            _ => None,
-        }
+    fn type_mismatch(msg: &str) -> Rc<JsonDecodeError> {
+        Rc::new(JsonDecodeError::TypeMismatch(purust_core::PursString::from_str_slice(msg)))
+    }
+
+    fn failed_decode() -> Rc<JsonDecodeError> {
+        type_mismatch("Failed decode")
+    }
+
+    fn at_key(prop: &str, err: Rc<JsonDecodeError>) -> Rc<JsonDecodeError> {
+        Rc::new(JsonDecodeError::AtKey(purust_core::PursString::from_str_slice(prop), err))
+    }
+
+    fn missing_value() -> Rc<JsonDecodeError> {
+        Rc::new(JsonDecodeError::MissingValue)
+    }
+
+    pub(super) fn object(value: &Value) -> Option<&Object> {
+        value.try_unwrap_class::<Object>()
     }
 
     // Exactly Data.Int.fromNumber: finite, integral and within the Int range.
@@ -41,24 +56,76 @@ mod purust_type_table {
             && (-2147483648.0..=2147483647.0).contains(&number)).then_some(number as i64)
     }
 
-    fn index(value: &Value) -> Option<usize> {
-        usize::try_from(integer(value)?).ok()
+    fn decode_int(value: &Value) -> DecodeRes<i64> {
+        let number = match value.resolve() {
+            Value::Int(n) => *n as f64,
+            Value::Number(n) => *n,
+            _ => return Err(failed_decode()),
+        };
+        if number.is_finite() && number.fract() == 0.0
+            && (-2147483648.0..=2147483647.0).contains(&number)
+        {
+            Ok(number as i64)
+        } else {
+            Err(type_mismatch("Int"))
+        }
     }
 
-    fn array<T>(value: &Value, decode: impl Fn(&Value) -> Option<T>) -> Option<Vec<T>> {
-        if !value.is_array() { return None; }
+    fn decode_array<T>(value: &Value, decode: impl Fn(&Value) -> DecodeRes<T>) -> DecodeRes<Vec<T>> {
+        if !value.is_array() {
+            return Err(failed_decode());
+        }
         value.array_iter().map(|item| decode(&item)).collect()
     }
 
-    fn string(value: &Value) -> Option<String> {
-        if let Some(text) = value.as_str() { return Some(text.to_owned()); }
-        // PSString uses code-unit arrays for strings containing lone surrogates.
-        let units = array(value, |unit| u16::try_from(integer(unit)?).ok())?;
-        Some(units.into_iter().map(purust_char_from_code_unit).collect())
+    fn decode_plain_string(value: &Value) -> Option<String> {
+        match value.resolve() {
+            Value::String(s) => Some(s.clone()),
+            Value::SharedString(s) => Some(s.as_str().to_owned()),
+            Value::Char(c) => Some(c.to_string()),
+            _ => None,
+        }
     }
 
-    fn strings(value: &Value) -> Option<Value> {
-        Some(mk_array(array(value, string)?.into_iter().map(Value::String).collect()))
+    fn decode_string(value: &Value) -> DecodeRes<String> {
+        if let Some(text) = decode_plain_string(value) {
+            return Ok(text);
+        }
+        // PSString uses code-unit arrays for strings containing lone surrogates.
+        let units = decode_array(value, |unit| {
+            let code = decode_int(unit)?;
+            let unit = u16::try_from(code).map_err(|_| failed_decode())?;
+            Ok(purust_char_from_code_unit(unit))
+        }).map_err(|_| failed_decode())?;
+        Ok(units.into_iter().collect())
+    }
+
+    fn get_field<T>(
+        obj: &Object,
+        prop: &str,
+        decode: impl Fn(&Value) -> DecodeRes<T>,
+    ) -> DecodeRes<T> {
+        match obj.get(prop) {
+            None => Err(at_key(prop, missing_value())),
+            Some(json) => decode(&json).map_err(|e| at_key(prop, e)),
+        }
+    }
+
+    fn get_field_optional<T>(
+        obj: &Object,
+        prop: &str,
+        decode: impl Fn(&Value) -> DecodeRes<T>,
+    ) -> DecodeRes<Option<T>> {
+        match obj.get(prop) {
+            None => Ok(None),
+            Some(json) if matches!(json.resolve(), Value::Null) => Ok(None),
+            Some(json) => decode(&json).map(Some),
+        }
+    }
+
+    fn decode_strings(value: &Value) -> DecodeRes<Value> {
+        let items = decode_array(value, decode_string)?;
+        Ok(mk_array(items.into_iter().map(Value::String).collect()))
     }
 
     fn scalar(tag: &str) -> Option<Ty> {
@@ -69,106 +136,289 @@ mod purust_type_table {
         })
     }
 
-    fn decode_ref(value: &Value) -> Option<Ref> {
-        if let Some(tag) = string(value) { return scalar(&tag).map(|t| Ref::Ready(Rc::new(t))); }
-        let obj = object(value)?;
-        let tag = match obj.get("type").and_then(|v| string(&v)) {
-            Some(tag) => tag,
-            None => return Some(Ref::Ready(Rc::new(Ty::TypeVar(string(&obj.get("TypeVar")?)?)))),
+    fn decode_ref(value: &Value) -> DecodeRes<Ref> {
+        if let Ok(tag) = decode_string(value) {
+            return scalar(&tag)
+                .map(|t| Ref::Ready(Rc::new(t)))
+                .ok_or_else(|| type_mismatch("ExprType"));
+        }
+        let obj = object(value).ok_or_else(|| type_mismatch("ExprType"))?;
+        let tag = match get_field(obj, "type", decode_string) {
+            Ok(tag) => tag,
+            Err(err) => {
+                return match obj.get("TypeVar") {
+                    Some(tv_json) => {
+                        let name = decode_string(&tv_json)?;
+                        Ok(Ref::Ready(Rc::new(Ty::TypeVar(name.into()))))
+                    }
+                    None => Err(err),
+                };
+            }
         };
-        if let Some(ty) = scalar(&tag) { return Some(Ref::Ready(Rc::new(ty))); }
-        Some(match tag.as_str() {
+        if let Some(ty) = scalar(&tag) {
+            return Ok(Ref::Ready(Rc::new(ty)));
+        }
+        match tag.as_str() {
             "Adt" => {
-                let names = array(&obj.get("fqn")?, string)?;
-                let name = names.join(".");
+                let names = get_field(obj, "fqn", |v| decode_array(v, decode_string))?;
+                let args = get_field(obj, "args", |v| decode_array(v, decode_int))?;
+                let name = names.join(".").into();
                 let fqn = mk_array(names.into_iter().map(Value::String).collect());
-                Ref::Adt(name, fqn, array(&obj.get("args")?, index)?)
+                Ok(Ref::Adt(name, fqn, args))
             }
-            "TypeApp" => Ref::App(index(&obj.get("constructor")?)?, array(&obj.get("args")?, index)?),
-            "Func" => Ref::Func(array(&obj.get("args")?, index)?, index(&obj.get("ret")?)?),
-            "Array" => Ref::Array(index(&obj.get("element")?)?),
-            "Record" => Ref::Record(index(&obj.get("row")?)?),
-            "TypeVar" => Ref::Ready(Rc::new(Ty::TypeVar(string(&obj.get("name")?)?))),
-            "TypeLevelString" => Ref::Ready(Rc::new(Ty::TypeLevelString(string(&obj.get("value")?)?))),
+            "TypeApp" => {
+                let constructor = get_field(obj, "constructor", decode_int)?;
+                let args = get_field(obj, "args", |v| decode_array(v, decode_int));
+                Ok(Ref::App(constructor, args))
+            }
+            "Func" => {
+                let args = get_field(obj, "args", |v| decode_array(v, decode_int))?;
+                let ret = get_field(obj, "ret", decode_int)?;
+                Ok(Ref::Func(args, ret))
+            }
+            "Array" => Ok(Ref::Array(get_field(obj, "element", decode_int)?)),
+            "Record" => Ok(Ref::Record(get_field(obj, "row", decode_int)?)),
+            "TypeVar" => {
+                let name = get_field(obj, "name", decode_string)?;
+                Ok(Ref::Ready(Rc::new(Ty::TypeVar(name.into()))))
+            }
+            "TypeLevelString" => {
+                let val = get_field(obj, "value", decode_string)?;
+                Ok(Ref::Ready(Rc::new(Ty::TypeLevelString(val.into()))))
+            }
             "Row" => {
-                let fields = array(&obj.get("fields")?, |field| {
-                    let field = object(field)?;
-                    Some((string(&field.get("label")?)?, index(&field.get("type")?)?))
+                let fields = get_field(obj, "fields", |v| {
+                    decode_array(v, |field| {
+                        let field = object(field).ok_or_else(failed_decode)?;
+                        let label = get_field(field, "label", decode_string)?;
+                        let ty_id = get_field(field, "type", decode_int)?;
+                        Ok((label, ty_id))
+                    })
                 })?;
-                let tail = match obj.get("tail") {
-                    None => None,
-                    Some(value) if matches!(value.resolve(), Value::Null) => None,
-                    Some(value) => Some(index(&value)?),
-                };
-                Ref::Row(fields, tail)
+                let tail = get_field_optional(obj, "tail", decode_int);
+                Ok(Ref::Row(fields, tail))
             }
-            "ForAll" => Ref::ForAll(strings(&obj.get("vars")?)?, index(&obj.get("body")?)?),
-            "TypeLam" => Ref::TypeLam(strings(&obj.get("vars")?)?, index(&obj.get("body")?)?),
+            "ForAll" => {
+                let vars = get_field(obj, "vars", decode_strings)?;
+                let body = get_field(obj, "body", decode_int)?;
+                Ok(Ref::ForAll(vars, body))
+            }
+            "TypeLam" => {
+                let vars = get_field(obj, "vars", decode_strings)?;
+                let body = get_field(obj, "body", decode_int)?;
+                Ok(Ref::TypeLam(vars, body))
+            }
             "ConstrainedType" => {
-                let constraints = array(&obj.get("constraints")?, |constraint| {
-                    let constraint = object(constraint)?;
-                    Some((strings(&constraint.get("fqn")?)?, array(&constraint.get("args")?, index)?))
+                let constraints = get_field(obj, "constraints", |v| {
+                    decode_array(v, |constraint| {
+                        let constraint = object(constraint).ok_or_else(failed_decode)?;
+                        let fqn = get_field(constraint, "fqn", decode_strings)?;
+                        let args = get_field(constraint, "args", |a| decode_array(a, decode_int))?;
+                        Ok((fqn, args))
+                    })
                 })?;
-                Ref::Constrained(constraints, index(&obj.get("body")?)?)
+                let body = get_field(obj, "body", decode_int);
+                Ok(Ref::Constrained(constraints, body))
             }
-            _ => return None,
-        })
+            _ => Err(type_mismatch("ExprType")),
+        }
     }
 
-    fn boxed(ty: Rc<Ty>) -> Value { Value::Class(Rc::new(ty)) }
+    fn boxed(ty: Rc<Ty>) -> Value { Value::box_shared(ty) }
     fn tuple(first: Value, second: Value) -> Value {
-        Value::Class(Rc::new(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second))))
-    }
-    fn get(rows: &[Option<Rc<Ty>>], index: usize) -> Option<Rc<Ty>> { rows.get(index)?.clone() }
-    fn args(rows: &[Option<Rc<Ty>>], indices: &[usize]) -> Option<Value> {
-        Some(mk_array(indices.iter().map(|i| get(rows, *i).map(boxed)).collect::<Option<Vec<_>>>()?))
+        Value::box_shared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second)))
     }
 
-    fn resolve(reference: &Ref, rows: &[Option<Rc<Ty>>]) -> Option<Rc<Ty>> {
-        Some(Rc::new(match reference {
-            Ref::Ready(ty) => return Some(ty.clone()),
-            Ref::Adt(name, fqn, indices) => {
-                let args = args(rows, indices)?;
-                Ty::ADT(name.clone(), fqn.clone(), args)
+    fn resolve_id(rows: &[Option<DecodeRes<Rc<Ty>>>], force: bool, id: i64) -> Option<DecodeRes<Rc<Ty>>> {
+        if id >= 0 {
+            if let Some(Some(val)) = rows.get(id as usize) {
+                return Some(val.clone());
             }
-            Ref::App(constructor, indices) => Ty::TypeApp(get(rows, *constructor)?, args(rows, indices)?),
-            Ref::Func(indices, ret) => Ty::Func(args(rows, indices)?, get(rows, *ret)?),
-            Ref::Array(element) => Ty::Array(get(rows, *element)?),
-            Ref::Record(row) => Ty::Record(get(rows, *row)?),
-            Ref::Row(fields, tail) => {
-                let fields = fields.iter().map(|(name, i)| Some(tuple(Value::String(name.clone()), boxed(get(rows, *i)?))))
-                    .collect::<Option<Vec<_>>>()?;
-                let tail = match tail {
-                    None => Purs_Data_Maybe::Maybe::Nothing,
-                    Some(i) => Purs_Data_Maybe::Maybe::Just(boxed(get(rows, *i)?)),
+        }
+        if force { Some(Ok(Rc::new(Ty::Any))) } else { None }
+    }
+
+    fn resolve_args(rows: &[Option<DecodeRes<Rc<Ty>>>], force: bool, ids: &[i64]) -> Option<DecodeRes<Value>> {
+        let mut values = Vec::with_capacity(ids.len());
+        let mut waiting = false;
+        let mut first_err: Option<Rc<JsonDecodeError>> = None;
+        for &id in ids {
+            match resolve_id(rows, force, id) {
+                None => waiting = true,
+                Some(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Some(Ok(ty)) => values.push(boxed(ty)),
+            }
+        }
+        if waiting {
+            None
+        } else if let Some(err) = first_err {
+            Some(Err(err))
+        } else {
+            Some(Ok(mk_array(values)))
+        }
+    }
+
+    fn resolve(
+        reference: &DecodeRes<Ref>,
+        rows: &[Option<DecodeRes<Rc<Ty>>>],
+        force: bool,
+    ) -> Option<DecodeRes<Rc<Ty>>> {
+        let reference = match reference {
+            Err(err) => return Some(Err(err.clone())),
+            Ok(r) => r,
+        };
+        match reference {
+            Ref::Ready(ty) => Some(Ok(ty.clone())),
+            Ref::Adt(name, fqn, indices) => match resolve_args(rows, force, indices)? {
+                Err(err) => Some(Err(err)),
+                Ok(args) => Some(Ok(Rc::new(Ty::ADT(name.clone(), fqn.clone(), args)))),
+            },
+            Ref::App(constructor, args_res) => {
+                let ctor = match resolve_id(rows, force, *constructor)? {
+                    Err(err) => return Some(Err(err)),
+                    Ok(c) => c,
                 };
-                Ty::Row(mk_array(fields), Rc::new(tail))
+                let indices = match args_res {
+                    Err(err) => return Some(Err(err.clone())),
+                    Ok(ids) => ids,
+                };
+                match resolve_args(rows, force, indices)? {
+                    Err(err) => Some(Err(err)),
+                    Ok(args) => Some(Ok(Rc::new(Ty::TypeApp(ctor, args)))),
+                }
             }
-            Ref::ForAll(vars, body) => Ty::ForAll(vars.clone(), get(rows, *body)?),
-            Ref::TypeLam(vars, body) => Ty::TypeLam(vars.clone(), get(rows, *body)?),
-            Ref::Constrained(constraints, body) => {
-                let constraints = constraints.iter().map(|(fqn, indices)| Some(tuple(fqn.clone(), args(rows, indices)?)))
-                    .collect::<Option<Vec<_>>>()?;
-                Ty::ConstrainedType(mk_array(constraints), get(rows, *body)?)
+            Ref::Func(indices, ret) => {
+                let a = resolve_args(rows, force, indices);
+                let r = resolve_id(rows, force, *ret);
+                match (a, r) {
+                    (Some(Err(err)), _) => Some(Err(err)),
+                    (_, Some(Err(err))) => Some(Err(err)),
+                    (Some(Ok(args)), Some(Ok(ret_ty))) => Some(Ok(Rc::new(Ty::Func(args, ret_ty)))),
+                    _ => None,
+                }
             }
-        }))
+            Ref::Array(element) => match resolve_id(rows, force, *element)? {
+                Err(err) => Some(Err(err)),
+                Ok(el) => Some(Ok(Rc::new(Ty::Array(el)))),
+            },
+            Ref::Record(row) => match resolve_id(rows, force, *row)? {
+                Err(err) => Some(Err(err)),
+                Ok(r) => Some(Ok(Rc::new(Ty::Record(r)))),
+            },
+            Ref::Row(fields, tail_res) => {
+                let mut resolved_fields: Vec<DecodeRes<Value>> = Vec::with_capacity(fields.len());
+                for (name, id) in fields {
+                    match resolve_id(rows, force, *id)? {
+                        Err(err) => resolved_fields.push(Err(err)),
+                        Ok(ty) => resolved_fields.push(Ok(tuple(Value::String(name.clone()), boxed(ty)))),
+                    }
+                }
+                let mut field_vals = Vec::with_capacity(resolved_fields.len());
+                for item in resolved_fields {
+                    match item {
+                        Err(err) => return Some(Err(err)),
+                        Ok(v) => field_vals.push(v),
+                    }
+                }
+                let tail_id = match tail_res {
+                    Err(err) => return Some(Err(err.clone())),
+                    Ok(t) => *t,
+                };
+                let tail = match tail_id {
+                    None => Purs_Data_Maybe::Maybe::Nothing,
+                    Some(id) => match resolve_id(rows, force, id)? {
+                        Err(err) => return Some(Err(err)),
+                        Ok(ty) => Purs_Data_Maybe::Maybe::Just(boxed(ty)),
+                    },
+                };
+                Some(Ok(Rc::new(Ty::Row(mk_array(field_vals), Rc::new(tail)))))
+            }
+            Ref::ForAll(vars, body) => match resolve_id(rows, force, *body)? {
+                Err(err) => Some(Err(err)),
+                Ok(b) => Some(Ok(Rc::new(Ty::ForAll(vars.clone(), b)))),
+            },
+            Ref::TypeLam(vars, body) => match resolve_id(rows, force, *body)? {
+                Err(err) => Some(Err(err)),
+                Ok(b) => Some(Ok(Rc::new(Ty::TypeLam(vars.clone(), b)))),
+            },
+            Ref::Constrained(constraints, body_res) => {
+                let mut resolved_consts: Vec<DecodeRes<Value>> = Vec::with_capacity(constraints.len());
+                for (fqn, indices) in constraints {
+                    match resolve_args(rows, force, indices)? {
+                        Err(err) => resolved_consts.push(Err(err)),
+                        Ok(args) => resolved_consts.push(Ok(tuple(fqn.clone(), args))),
+                    }
+                }
+                let mut const_vals = Vec::with_capacity(resolved_consts.len());
+                for item in resolved_consts {
+                    match item {
+                        Err(err) => return Some(Err(err)),
+                        Ok(v) => const_vals.push(v),
+                    }
+                }
+                let body_id = match body_res {
+                    Err(err) => return Some(Err(err.clone())),
+                    Ok(id) => *id,
+                };
+                match resolve_id(rows, force, body_id)? {
+                    Err(err) => Some(Err(err)),
+                    Ok(body_ty) => Some(Ok(Rc::new(Ty::ConstrainedType(mk_array(const_vals), body_ty)))),
+                }
+            }
+        }
     }
 
-    pub(super) fn decode(input: &Value) -> Option<Rc<Purs_Data_Either::Either>> {
-        let refs = array(input, decode_ref)?;
-        let mut rows = vec![None; refs.len()];
-        let mut pending: Vec<usize> = (0..refs.len()).collect();
+    fn settle(refs: &[DecodeRes<Ref>], rows: &mut [Option<DecodeRes<Rc<Ty>>>], pending: &mut Vec<usize>) {
         while !pending.is_empty() {
             let before = pending.len();
-            // Match the reference's ascending settlement order; future IDs may
-            // settle on a later pass. Cycles and missing references fall back.
-            pending.retain(|i| match resolve(&refs[*i], &rows) {
-                Some(ty) => { rows[*i] = Some(ty); false }
+            pending.retain(|&i| match resolve(&refs[i], rows, false) {
+                Some(val) => {
+                    rows[i] = Some(val);
+                    false
+                }
                 None => true,
             });
-            if pending.len() == before { return None; }
+            if pending.len() == before {
+                break;
+            }
         }
-        Some(Rc::new(Purs_Data_Either::Either::Right(mk_array(rows.into_iter().map(|ty| boxed(ty.unwrap())).collect()))))
+    }
+
+    pub(super) fn decode(input: &Value) -> Rc<Purs_Data_Either::Either> {
+        let refs: Vec<DecodeRes<Ref>> = if input.is_array() {
+            input.array_iter().map(|item| decode_ref(&item)).collect()
+        } else {
+            return Rc::new(Purs_Data_Either::Either::Left(Value::box_shared(failed_decode())));
+        };
+        let mut rows: Vec<Option<DecodeRes<Rc<Ty>>>> = vec![None; refs.len()];
+        let mut pending: Vec<usize> = (0..refs.len()).collect();
+        settle(&refs, &mut rows, &mut pending);
+        while !pending.is_empty() {
+            let ix = pending.remove(0);
+            let forced = resolve(&refs[ix], &rows, true)
+                .unwrap_or_else(|| Err(type_mismatch("Cycle")));
+            rows[ix] = Some(forced);
+            settle(&refs, &mut rows, &mut pending);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for entry in rows {
+            match entry {
+                Some(Ok(ty)) => out.push(boxed(ty)),
+                Some(Err(err)) => {
+                    return Rc::new(Purs_Data_Either::Either::Left(Value::box_shared(err)));
+                }
+                None => {
+                    return Rc::new(Purs_Data_Either::Either::Left(Value::box_shared(
+                        type_mismatch("Unresolved Type (Cycle Deadlock)"),
+                    )));
+                }
+            }
+        }
+        Rc::new(Purs_Data_Either::Either::Right(mk_array(out)))
     }
 }
 
@@ -220,10 +470,10 @@ mod purust_ann {
             Some(value) => Maybe::Just(value),
             None => Maybe::Nothing,
         };
-        Value::Class(Rc::new(Rc::new(payload)))
+        Value::box_shared(Rc::new(payload))
     }
 
-    fn meta(meta: Meta) -> Value { Value::Class(Rc::new(Rc::new(meta))) }
+    fn meta(meta: Meta) -> Value { Value::box_shared(Rc::new(meta)) }
 
     fn constructor_type(value: &Value) -> Option<ConstructorType> {
         match string(value)?.as_str() {
@@ -479,7 +729,7 @@ mod purust_module {
         Some(string_array(value)?.join("."))
     }
 
-    fn required_string(obj: &Rc<Object>, key: &str) -> Option<String> {
+    fn required_string(obj: &Object, key: &str) -> Option<String> {
         string(&obj.get(key)?)
     }
 
@@ -492,7 +742,7 @@ mod purust_module {
         Some(mk_array(decoded))
     }
 
-    fn optional_array(obj: &Rc<Object>, key: &str, decode: &dyn Fn(&Value) -> Option<Value>) -> Option<Value> {
+    fn optional_array(obj: &Object, key: &str, decode: &dyn Fn(&Value) -> Option<Value>) -> Option<Value> {
         match obj.get(key) {
             None => Some(mk_array(Vec::new())),
             Some(value) if is_null(&value) => Some(mk_array(Vec::new())),
@@ -500,16 +750,16 @@ mod purust_module {
         }
     }
 
-    fn box_expr(node: Rc<Expr>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_binder(node: Rc<Binder>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_bind(node: Rc<Bind>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_binding(node: Rc<Binding>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_guard(node: Rc<Guard>) -> Value { Value::Class(Rc::new(node)) }
-    fn box_prop(node: Prop) -> Value { Value::Class(Rc::new(Rc::new(node))) }
-    fn box_import(node: Import) -> Value { Value::Class(Rc::new(Rc::new(node))) }
+    fn box_expr(node: Rc<Expr>) -> Value { Value::box_shared(node) }
+    fn box_binder(node: Rc<Binder>) -> Value { Value::box_shared(node) }
+    fn box_bind(node: Rc<Bind>) -> Value { Value::box_shared(node) }
+    fn box_binding(node: Rc<Binding>) -> Value { Value::box_shared(node) }
+    fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::box_shared(node) }
+    fn box_guard(node: Rc<Guard>) -> Value { Value::box_shared(node) }
+    fn box_prop(node: Prop) -> Value { Value::box_shared(Rc::new(node)) }
+    fn box_import(node: Import) -> Value { Value::box_shared(Rc::new(node)) }
 
-    fn maybe_nothing() -> Value { Value::Class(Rc::new(Rc::new(Maybe::Nothing))) }
+    fn maybe_nothing() -> Value { Value::box_shared(Rc::new(Maybe::Nothing)) }
 
     fn table_entry(table: &Value, id: i64) -> Option<Value> {
         if id < 0 { return None; }
@@ -518,7 +768,7 @@ mod purust_module {
         Some(table.array_get(index))
     }
 
-    fn ann(module: &str, table: &Value, obj: &Rc<Object>) -> Option<Value> {
+    fn ann(module: &str, table: &Value, obj: &Object) -> Option<Value> {
         purust_ann::decode(module, table, &obj.get("annotation")?)
     }
 
@@ -543,7 +793,7 @@ mod purust_module {
         let node = match kind.as_str() {
             "IntLiteral" => Literal::LitInt(int(&obj.get("value")?)?),
             "NumberLiteral" => Literal::LitNumber(number(&obj.get("value")?)?),
-            "StringLiteral" => Literal::LitString(string_literal(&obj.get("value")?)?),
+            "StringLiteral" => Literal::LitString(string_literal(&obj.get("value")?)?.into()),
             "CharLiteral" => {
                 let text = string(&obj.get("value")?)?;
                 let mut units = text.chars();
@@ -567,7 +817,7 @@ mod purust_module {
             if pair.len() != 2 { return None; }
             let key = string_literal(&pair[0])?;
             let value = decode(&pair[1])?;
-            props.push(box_prop(Prop::Prop(key, value)));
+            props.push(box_prop(Prop::Prop(key.into(), value)));
         }
         Some(mk_array(props))
     }
@@ -578,7 +828,7 @@ mod purust_module {
         let kind = required_string(obj, "binderType")?;
         let node = match kind.as_str() {
             "NullBinder" => Binder::BinderNull(annotation),
-            "VarBinder" => Binder::BinderVar(annotation, required_string(obj, "identifier")?),
+            "VarBinder" => Binder::BinderVar(annotation, required_string(obj, "identifier")?.into()),
             "LiteralBinder" => {
                 let literal = literal(&obj.get("literal")?, &|inner| boxed_binder(module, table, inner))?;
                 Binder::BinderLit(annotation, literal)
@@ -598,7 +848,7 @@ mod purust_module {
             "NamedBinder" => {
                 let identifier = required_string(obj, "identifier")?;
                 let binder = binder(module, table, &obj.get("binder")?)?;
-                Binder::BinderNamed(annotation, identifier, binder)
+                Binder::BinderNamed(annotation, identifier.into(), binder)
             }
             _ => return None,
         };
@@ -638,12 +888,12 @@ mod purust_module {
                     },
                     None => mk_strings(string_array(&obj.get("fieldNames")?)?),
                 };
-                Expr::ExprConstructor(annotation, type_name, constructor, fields)
+                Expr::ExprConstructor(annotation, type_name.into(), constructor.into(), fields)
             }
             "Accessor" => {
                 let expression = expr(module, table, &obj.get("expression")?)?;
                 let field = string_literal(&obj.get("fieldName")?)?;
-                Expr::ExprAccessor(annotation, expression, field)
+                Expr::ExprAccessor(annotation, expression, field.into())
             }
             "ObjectUpdate" => {
                 let expression = expr(module, table, &obj.get("expression")?)?;
@@ -653,7 +903,7 @@ mod purust_module {
             "Abs" => {
                 let argument = required_string(obj, "argument")?;
                 let body = expr(module, table, &obj.get("body")?)?;
-                Expr::ExprAbs(annotation, argument, body)
+                Expr::ExprAbs(annotation, argument.into(), body)
             }
             "App" => {
                 let abstraction = expr(module, table, &obj.get("abstraction")?)?;
@@ -739,18 +989,18 @@ mod purust_module {
         Some(box_bind(bind(module, table, value)?))
     }
 
-    fn binding(module: &str, table: &Value, obj: &Rc<Object>) -> Option<Rc<Binding>> {
+    fn binding(module: &str, table: &Value, obj: &Object) -> Option<Rc<Binding>> {
         let annotation = ann(module, table, obj)?;
         let identifier = required_string(obj, "identifier")?;
         let expression = expr(module, table, &obj.get("expression")?)?;
-        Some(Rc::new(Binding::Binding(annotation, identifier, expression)))
+        Some(Rc::new(Binding::Binding(annotation, identifier.into(), expression)))
     }
 
     fn import(module: &str, table: &Value, value: &Value) -> Option<Value> {
         let obj = object(value)?;
         let annotation = ann(module, table, obj)?;
         let name = module_name(&obj.get("moduleName")?)?;
-        Some(box_import(Import::Import(annotation, name)))
+        Some(box_import(Import::Import(annotation, name.into())))
     }
 
     // Cold structures (re-exports, comments, data and class declarations) have
@@ -784,23 +1034,23 @@ mod purust_module {
         // Cold coupling: two positions per module, and the Argonaut Tuple Int Int
         // instance has subtle acceptance rules. Keep its generated decoder and
         // decline so the fallback owns every span error.
-        let decoded = PureScript_Backend_Optimizer_CoreFn_Json_decodeSourceSpan(path.to_owned(), value.clone());
+        let decoded = PureScript_Backend_Optimizer_CoreFn_Json_decodeSourceSpan(
+            purust_core::PursString::from_str_slice(path),
+            value.clone(),
+        );
         match decoded.as_ref() {
             Purs_Data_Either::Either::Right(span) => Some(span.clone()),
             Purs_Data_Either::Either::Left(_) => None,
         }
     }
 
-    fn module_prime(name: &str, root: &Rc<Object>) -> Option<Value> {
+    fn module_prime(name: &str, root: &Object) -> Option<Value> {
         let table = match root.get("typeTable") {
             None => mk_array(Vec::new()),
             Some(value) if is_null(&value) => mk_array(Vec::new()),
-            Some(value) => match decode_table(&value) {
-                Some(decoded) => match decoded.as_ref() {
-                    Purs_Data_Either::Either::Left(_) => return None,
-                    Purs_Data_Either::Either::Right(rows) => rows.clone(),
-                },
-                None => return None,
+            Some(value) => match decode_table(&value).as_ref() {
+                Purs_Data_Either::Either::Left(_) => return None,
+                Purs_Data_Either::Either::Right(rows) => rows.clone(),
             },
         };
         let path = required_string(root, "modulePath")?;
@@ -815,7 +1065,10 @@ mod purust_module {
         let foreign_annotations = match root.get("foreignAnnotations") {
             None => None,
             Some(value) if is_null(&value) => None,
-            Some(value) => Some(object(&value)?.clone()),
+            Some(value) => {
+                object(&value)?;
+                Some(value.unwrap_class_shared::<Object>())
+            }
         };
         let mut foreign_list = Vec::with_capacity(foreign_idents.len());
         for ident in foreign_idents {
@@ -823,8 +1076,8 @@ mod purust_module {
                 Some(annotation) => purust_ann::decode_plain(&table, &annotation)?.get_type_kw(),
                 None => maybe_nothing(),
             };
-            foreign_list.push(Value::Class(Rc::new(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
-                Value::String(ident), type_value)))));
+            foreign_list.push(Value::box_shared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
+                Value::String(ident), type_value))));
         }
         let foreign = Purs_Data_Map_Internal::Data_Map_Internal_fromFoldable(
             Purs_Data_Ord::Data_Ord_ordString(),
@@ -844,7 +1097,7 @@ mod purust_module {
                     dataDecls: Some(data_decls),
                     classDecls: Some(class_decls),
                     decls: Some(decls),
-                    foreign: Some(Value::Class(Rc::new(foreign))),
+                    foreign: Some(Value::box_shared(foreign)),
                     comments: Some(comments),
                     ..Default::default()
                 })))
@@ -858,8 +1111,7 @@ mod purust_module {
 }
 
 pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeTypeTableImpl(input: Value) -> std::rc::Rc<Purs_Data_Either::Either> {
-    purust_type_table::decode(&input).unwrap_or_else(||
-        Purs_PureScript_Backend_Optimizer_CoreFn_TypeTable::PureScript_Backend_Optimizer_CoreFn_TypeTable_decodeTypeTablePS(input))
+    purust_type_table::decode(&input)
 }
 
 pub fn PureScript_Backend_Optimizer_CoreFn_Json_isNonNegativeInteger(input: f64) -> bool {
@@ -885,7 +1137,7 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeArrayImpl(
             // or effectful and every element is decoded at most once.
             Purs_Data_Either::Either::Left(error) => {
                 let error = error.unwrap_class_shared::<Purs_Data_Argonaut_Decode_Error::JsonDecodeError>();
-                let at_index = Value::ClassShared(Rc::new(
+                let at_index = Value::box_shared(Rc::new(
                     Purs_Data_Argonaut_Decode_Error::JsonDecodeError::AtIndex(index as i64, error)));
                 return Rc::new(Purs_Data_Either::Either::Left(at_index));
             }

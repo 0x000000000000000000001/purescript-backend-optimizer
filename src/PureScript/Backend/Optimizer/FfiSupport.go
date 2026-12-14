@@ -255,7 +255,11 @@ func ffiScanDirs(root string, ffiDir string, extra []string) []string {
 		}
 	}
 	if ffiDir != "" {
-		dirs = append(dirs, filepath.Join(root, ffiDir))
+		if filepath.IsAbs(ffiDir) {
+			dirs = append(dirs, ffiDir)
+		} else {
+			dirs = append(dirs, filepath.Join(root, ffiDir))
+		}
 	}
 	return append(dirs, root)
 }
@@ -277,6 +281,7 @@ func FindFfiFileImpl(extension string, extraSpagoDirs []string, ffiDir gopurs_ru
 	for _, dir := range ffiScanDirs(root, nullablePath(ffiDir), extraSpagoDirs) {
 		for _, candidate := range []string{
 			filepath.Join(dir, "src", filepath.FromSlash(strings.ReplaceAll(moduleName, ".", "/"))) + extension,
+			filepath.Join(dir, filepath.FromSlash(strings.ReplaceAll(moduleName, ".", "/"))) + extension,
 			filepath.Join(dir, "src", moduleName) + extension,
 			filepath.Join(dir, moduleName) + extension,
 		} {
