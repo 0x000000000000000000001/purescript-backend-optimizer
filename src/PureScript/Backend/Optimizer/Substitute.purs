@@ -24,26 +24,37 @@ unify (ForAll _ t1) t2 subst = unify t1 t2 subst
 unify t1 (ForAll _ t2) subst = unify t1 t2 subst
 unify (ConstrainedType cs1 t1) (ConstrainedType cs2 t2) subst =
   let
-    s1 = foldl
-      ( \acc (Tuple (Tuple p1 a1) (Tuple p2 a2)) ->
-          if p1 == p2 then foldl (\a (Tuple x y) -> unify x y a) acc (Array.zip a1 a2)
-          else acc
-      )
-      subst
-      (Array.zip cs1 cs2)
+    acc' =
+      if Array.length cs1 == Array.length cs2 then
+        foldl
+          ( \acc (Tuple (Tuple c1 a1) (Tuple c2 a2)) ->
+              if c1 == c2 then
+                foldl (\a (Tuple x y) -> unify x y a) acc (Array.zip a1 a2)
+              else
+                acc
+          )
+          subst
+          (Array.zip cs1 cs2)
+      else
+        subst
   in
-    unify t1 t2 s1
+    unify t1 t2 acc'
 unify (ConstrainedType _ t1) t2 subst = unify t1 t2 subst
 unify t1 (ConstrainedType _ t2) subst = unify t1 t2 subst
+unify (Func [] ret1) t2 subst = unify ret1 t2 subst
+unify t1 (Func [] ret2) subst = unify t1 ret2 subst
 unify (Func args1 ret1) (Func args2 ret2) subst =
   let
     len1 = Array.length args1
     len2 = Array.length args2
-    args1' = if len1 > len2 then Array.drop (len1 - len2) args1 else args1
-    args2' = if len2 > len1 then Array.drop (len2 - len1) args2 else args2
-    acc' = foldl (\acc'' (Tuple t1 t2) -> unify t1 t2 acc'') subst (Array.zip args1' args2')
+    acc' = foldl (\acc'' (Tuple t1 t2) -> unify t1 t2 acc'') subst (Array.zip args1 args2)
   in
-    unify ret1 ret2 acc'
+    if len1 == len2 then
+      unify ret1 ret2 acc'
+    else if len1 < len2 then
+      unify ret1 (Func (Array.drop len1 args2) ret2) acc'
+    else
+      unify (Func (Array.drop len2 args1) ret1) ret2 acc'
 unify (TypeVar a) concrete acc =
   case Map.lookup a acc of
     Just existing | existing /= Any -> acc

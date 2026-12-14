@@ -12,6 +12,8 @@
     "test:branch-dist": "node test/branch-distribution.mjs",
     "test:branch-let-binding": "node test/branch-let-binding-and-dict-passes.mjs",
     "test:typelam": "node test/typelam-and-hof-inlining.mjs",
+    "test:freeze-deps": "node --test test/freeze-pending-rewrite-deps.mjs",
+    "test:unify-curried-func": "node --test test/unify-curried-func.mjs",
     "format": "purs-tidy format-in-place src backend-es/src backend-es/test/*.purs",
     "format:check": "purs-tidy check src backend-es/src backend-es/test/*.purs"
   },
