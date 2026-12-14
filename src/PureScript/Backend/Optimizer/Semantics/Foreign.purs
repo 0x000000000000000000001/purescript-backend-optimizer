@@ -4,6 +4,7 @@
 module PureScript.Backend.Optimizer.Semantics.Foreign
   ( ForeignEval
   , ForeignSemantics
+  , coreForeignArity
   , coreForeignSemantics
   , qualified
   ) where
@@ -157,7 +158,7 @@ data_array_unsafeIndexImpl = Tuple (qualified "Data.Array" "unsafeIndexImpl") go
           evalPrimOp env (Op2 OpArrayIndex a' b')
     [ ExternApp [ a ] ] ->
       Just $ makeLet Nothing a \a' ->
-        SemLam Nothing \b' ->
+        SemLam Nothing 0 \b' ->
           evalPrimOp env (Op2 OpArrayIndex a' b')
     _ ->
       Nothing
@@ -233,7 +234,7 @@ data_ring_negate = Tuple (qualified "Data.Ring" "negate") go
   go env _ = case _ of
     [ ExternApp [ dict ] ]
       | Just op <- ringNegation dict ->
-          Just $ SemLam Nothing \a -> evalPrimOp env (Op1 op a)
+          Just $ SemLam Nothing 0 \a -> evalPrimOp env (Op1 op a)
     _ -> Nothing
 
   ringNegation = case _ of
@@ -305,7 +306,7 @@ data_function_uncurried_runFn n = Tuple (qualified "Data.Function.Uncurried" ("r
     | n' <= 0 =
         evalUncurriedApp env head tail
     | otherwise =
-        SemLam Nothing \val ->
+        SemLam Nothing 0 \val ->
           goRunFn env (n' - 1) head (Array.snoc tail val)
 
 mkEffectFn :: String -> String -> Int -> ForeignSemantics
@@ -393,7 +394,7 @@ primBinaryOperator :: BackendOperator2 -> ForeignEval
 primBinaryOperator op env _ = case _ of
   [ ExternApp [ a ] ] ->
     Just $ makeLet Nothing a \a' ->
-      SemLam Nothing \b' ->
+      SemLam Nothing 0 \b' ->
         evalPrimOp env (Op2 op a' b')
   _ ->
     Nothing
@@ -431,7 +432,7 @@ primOrdImplOperator op env _ = case _ of
 
 effectBind :: ForeignEval
 effectBind env _ = case _ of
-  [ ExternApp [ eff, SemLam ident next ] ] ->
+  [ ExternApp [ eff, SemLam ident _ next ] ] ->
     Just $ makeLet Nothing eff \nextEff ->
       makeEffectBind ident nextEff next
   [ ExternApp [ eff, k ] ] ->
@@ -445,7 +446,7 @@ effectMap :: ForeignEval
 effectMap env _ = case _ of
   [ ExternApp [ fn ] ] ->
     Just $ makeLet Nothing fn \fn' ->
-      SemLam Nothing \val ->
+      SemLam Nothing 0 \val ->
         makeEffectBind Nothing val \nextVal ->
           SemEffectPure (evalApp env fn' [ nextVal ])
   _ -> Nothing
@@ -520,7 +521,7 @@ partial_unsafe_unsafePartial :: ForeignSemantics
 partial_unsafe_unsafePartial = Tuple (qualified "Partial.Unsafe" "_unsafePartial") go
   where
   go _ _ = case _ of
-    [ ExternApp [ SemLam _ k ] ] ->
+    [ ExternApp [ SemLam _ _ k ] ] ->
       Just $ k (NeutLit (LitRecord []))
     _ ->
       Nothing
@@ -613,7 +614,7 @@ record_unsafe_unsafeGet = Tuple (qualified "Record.Unsafe" "unsafeGet") go
   where
   go env _ = case _ of
     [ ExternApp [ NeutLit (LitString prop) ] ] ->
-      Just $ SemLam Nothing \r ->
+      Just $ SemLam Nothing 0 \r ->
         evalAccessor env r $ GetProp prop
     [ ExternApp [ NeutLit (LitString prop), r ] ] ->
       Just $ evalAccessor env r $ GetProp prop
@@ -655,5 +656,62 @@ record_unsafe_union_unsafeUnionFn = Tuple (qualified "Record.Unsafe.Union" "unsa
       Just $ NeutLit (LitRecord (NonEmptyArray.head <$> Array.groupAllBy (comparing propKey) (props1 <> props2)))
     _ ->
       Nothing
+
+-- | Arity of pure curried multi-argument standard-library foreign imports that
+-- | perform no work on partial application until all arguments are supplied.
+coreForeignArity :: Qualified Ident -> Maybe Int
+coreForeignArity (Qualified (Just (ModuleName modName)) (Ident name)) = case modName of
+  "Control.Apply" -> case name of
+    "arrayApply" -> Just 2
+    _ -> Nothing
+  "Control.Bind" -> case name of
+    "arrayBind" -> Just 2
+    _ -> Nothing
+  "Data.Eq" -> case name of
+    "eqArrayImpl" -> Just 3
+    _ -> Nothing
+  "Data.Foldable" -> case name of
+    "foldlArray" -> Just 3
+    "foldrArray" -> Just 3
+    _ -> Nothing
+  "Data.Functor" -> case name of
+    "arrayMap" -> Just 2
+    _ -> Nothing
+  "Data.FunctorWithIndex" -> case name of
+    "mapWithIndexArray" -> Just 2
+    _ -> Nothing
+  "Data.Ord" -> case name of
+    "ordArrayImpl" -> Just 3
+    _ -> Nothing
+  "Data.Semigroup" -> case name of
+    "concatArray" -> Just 2
+    "concatString" -> Just 2
+    _ -> Nothing
+  "Data.Show" -> case name of
+    "showArrayImpl" -> Just 2
+    _ -> Nothing
+  "Data.Show.Generic" -> case name of
+    "intercalate" -> Just 2
+    _ -> Nothing
+  "Data.String.CodeUnits" -> case name of
+    "countPrefix" -> Just 2
+    "drop" -> Just 2
+    "slice" -> Just 3
+    "splitAt" -> Just 2
+    "take" -> Just 2
+    _ -> Nothing
+  "Data.String.Common" -> case name of
+    "joinWith" -> Just 2
+    "replace" -> Just 3
+    "replaceAll" -> Just 3
+    "split" -> Just 2
+    _ -> Nothing
+  "Data.String.Regex" -> case name of
+    "replace" -> Just 3
+    "split" -> Just 2
+    "test" -> Just 2
+    _ -> Nothing
+  _ -> Nothing
+coreForeignArity _ = Nothing
 
 

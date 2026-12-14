@@ -4,6 +4,13 @@
 module PureScript.Backend.Optimizer.FfiSupport
   ( findFfiFile
   , hashString
+  , hashStringWithSuffix
+  , StringBuilder
+  , newStringBuilderImpl
+  , newCompactBuilderImpl
+  , pushStringBuilderImpl
+  , finishStringBuilderImpl
+  , finishCompactSpecKeyImpl
   , compareStringImpl
   , compareIntImpl
   ) where
@@ -16,6 +23,13 @@ import Data.Nullable (Nullable, toNullable, toMaybe)
 
 foreign import findFfiFileImpl :: String -> Array String -> Nullable String -> String -> Nullable String -> Effect (Nullable String)
 foreign import hashString :: String -> String
+foreign import hashStringWithSuffix :: String -> String -> String
+foreign import data StringBuilder :: Type
+foreign import newStringBuilderImpl :: Effect StringBuilder
+foreign import newCompactBuilderImpl :: Effect StringBuilder
+foreign import pushStringBuilderImpl :: StringBuilder -> String -> StringBuilder
+foreign import finishStringBuilderImpl :: StringBuilder -> String
+foreign import finishCompactSpecKeyImpl :: StringBuilder -> String
 
 -- | Comparaison native de chaînes : rend l'un des trois ordres fournis.
 -- | Les dictionnaires `Ord String`/`Ord Int` boxent leurs arguments à chaque

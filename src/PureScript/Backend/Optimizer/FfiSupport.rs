@@ -6,6 +6,53 @@ pub fn PureScript_Backend_Optimizer_FfiSupport_hashString(input: String) -> Stri
     hash.to_string()
 }
 
+pub fn PureScript_Backend_Optimizer_FfiSupport_hashStringWithSuffix(input: String, suffix: String) -> String {
+    let mut combined = String::with_capacity(input.len() + suffix.len());
+    combined.push_str(&input);
+    combined.push_str(&suffix);
+    PureScript_Backend_Optimizer_FfiSupport_hashString(combined)
+}
+
+pub fn PureScript_Backend_Optimizer_FfiSupport_newStringBuilderImpl() -> Value {
+    Value::Func1(Func1::Shared(std::rc::Rc::new(move |_| {
+        Value::Class(std::rc::Rc::new(std::cell::RefCell::new(String::with_capacity(128))))
+    })))
+}
+
+pub fn PureScript_Backend_Optimizer_FfiSupport_newCompactBuilderImpl() -> Value {
+    PureScript_Backend_Optimizer_FfiSupport_newStringBuilderImpl()
+}
+
+pub fn PureScript_Backend_Optimizer_FfiSupport_pushStringBuilderImpl(builder: Value, chunk: String) -> Value {
+    if let Value::Class(ref rc) = builder {
+        if let Some(cell) = rc.downcast_ref::<std::cell::RefCell<String>>() {
+            cell.borrow_mut().push_str(&chunk);
+        }
+    }
+    builder
+}
+
+pub fn PureScript_Backend_Optimizer_FfiSupport_finishStringBuilderImpl(builder: Value) -> String {
+    if let Value::Class(ref rc) = builder {
+        if let Some(cell) = rc.downcast_ref::<std::cell::RefCell<String>>() {
+            return cell.borrow().clone();
+        }
+    }
+    String::new()
+}
+
+pub fn PureScript_Backend_Optimizer_FfiSupport_finishCompactSpecKeyImpl(builder: Value) -> String {
+    let raw = PureScript_Backend_Optimizer_FfiSupport_finishStringBuilderImpl(builder);
+    if raw.encode_utf16().count() <= 192 {
+        raw
+    } else {
+        let h1 = PureScript_Backend_Optimizer_FfiSupport_hashString(raw.clone());
+        let h2 = PureScript_Backend_Optimizer_FfiSupport_hashStringWithSuffix(raw.clone(), "#2".to_string());
+        let h3 = PureScript_Backend_Optimizer_FfiSupport_hashStringWithSuffix(raw, "#3".to_string());
+        format!("#k_{}_{}_{}", h1, h2, h3)
+    }
+}
+
 pub fn PureScript_Backend_Optimizer_FfiSupport_compareStringImpl(lt: Value, eq: Value, gt: Value, x: String, y: String) -> Value {
     if x < y { lt } else if x > y { gt } else { eq }
 }

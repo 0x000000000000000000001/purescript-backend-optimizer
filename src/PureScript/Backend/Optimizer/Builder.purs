@@ -137,6 +137,7 @@ type ParallelStats =
   , waitingPeak :: Int
   , attemptMillis :: Number
   , attemptMaxMillis :: Number
+  , attemptMaxModule :: String
   , coordinatorMillis :: Number
   , awaitMillis :: Number
   , emitMillis :: Number
@@ -561,6 +562,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
         , waitingPeak: 0
         , attemptMillis: 0.0
         , attemptMaxMillis: 0.0
+        , attemptMaxModule: ""
         , coordinatorMillis: 0.0
         , awaitMillis: 0.0
         , emitMillis: 0.0
@@ -743,9 +745,10 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
         _ | not (Map.isEmpty baseUnqualifiedDirectives) -> Semantics.lookupDirective ref baseUnqualifiedDirectives
         _ -> Nothing
       combinedDirectiveLookup ref actual =
-        case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
-          Just dirs -> Just dirs
-          Nothing -> lookupExternalDirective ref
+        case (if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual), lookupExternalDirective ref of
+          Just dirs, Just extDirs -> Just (Map.union dirs extDirs)
+          Just dirs, Nothing -> Just dirs
+          Nothing, ext -> ext
     let buildEnv = { implementations: Map.empty, moduleCount, moduleIndex: i }
     let awaitModule (ModuleName name) = case Map.lookup name indexByName of
           Just other | other < i && not (Map.member other st.finalized) -> Ref.modify_ (Set.insert other) pendingRef
@@ -826,6 +829,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
           , waitingPeak = max st.stats.waitingPeak (Map.size st.waiting + 1)
           , attemptMillis = st.stats.attemptMillis + result.attemptMillis
           , attemptMaxMillis = max st.stats.attemptMaxMillis result.attemptMillis
+          , attemptMaxModule = if result.attemptMillis > st.stats.attemptMaxMillis then unwrap m.name else st.stats.attemptMaxModule
           }
       if Set.isEmpty fresh then
         pure (st { ready = Set.insert result.index st.ready, waiting = Map.delete result.index st.waiting, stats = stats' })
@@ -872,6 +876,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
             { wakeups = st.stats.wakeups + Set.size woken.ready
             , attemptMillis = st.stats.attemptMillis + result.attemptMillis
             , attemptMaxMillis = max st.stats.attemptMaxMillis result.attemptMillis
+            , attemptMaxModule = if result.attemptMillis > st.stats.attemptMaxMillis then unwrap m.name else st.stats.attemptMaxModule
             }
         }
 

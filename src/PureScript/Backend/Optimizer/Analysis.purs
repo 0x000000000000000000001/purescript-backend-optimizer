@@ -14,6 +14,7 @@ module PureScript.Backend.Optimizer.Analysis
   , complex
   , resultOf
   , updated
+  , withArgs
   , withResult
   , withRewrite
   ) where

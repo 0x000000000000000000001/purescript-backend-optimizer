@@ -67,11 +67,19 @@ createWithDirectiveLookup availableOwner current raw lookupExternal awaitModule 
       case ref of
         EvalExtern qual@(Qualified (Just owner) _) | owner /= current -> do
           previous <- Ref.read reads
-          unless (Map.member qual previous.directives) do
-            let value = initial qual
-            Ref.modify_ (\state -> state { directives = Map.insert qual value state.directives }) reads
-        _ -> pure unit
-      pure case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
-        Just dirs -> Just dirs
-        Nothing -> lookupExternal ref
+          ext <- case Map.lookup qual previous.directives of
+            Just cached -> pure cached
+            Nothing -> do
+              let value = initial qual
+              Ref.modify_ (\state -> state { directives = Map.insert qual value state.directives }) reads
+              pure value
+          pure case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
+            Just dirs -> Just (case ext of
+              Just extDirs -> Map.union dirs extDirs
+              Nothing -> dirs)
+            Nothing -> ext
+        _ ->
+          pure case if Map.isEmpty actual then Nothing else Semantics.lookupDirective ref actual of
+            Just dirs -> Just dirs
+            Nothing -> lookupExternal ref
   pure { view: { implementation: raw, availableOwner, directive: initial, pending }, implementation, directive, read: Ref.read reads }

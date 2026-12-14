@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -14,6 +15,149 @@ import (
 // Match JavaScript charCodeAt (UTF-16 code units), reverse traversal and uint32
 // overflow exactly: these hashes are also emitted as constructor tags.
 func HashString(value string) string {
+	hash := uint32(5381)
+	for i := len(value) - 1; i >= 0; i-- {
+		b := value[i]
+		if b >= 0x80 {
+			return hashStringSlow(value)
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	return strconv.FormatUint(uint64(hash), 10)
+}
+
+func HashStringWithSuffix(value string, suffix string) string {
+	hash := uint32(5381)
+	for i := len(suffix) - 1; i >= 0; i-- {
+		b := suffix[i]
+		if b >= 0x80 {
+			return hashStringSlow(value + suffix)
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	for i := len(value) - 1; i >= 0; i-- {
+		b := value[i]
+		if b >= 0x80 {
+			return hashStringSlow(value + suffix)
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	return strconv.FormatUint(uint64(hash), 10)
+}
+
+func hashBytes(value []byte) string {
+	hash := uint32(5381)
+	for i := len(value) - 1; i >= 0; i-- {
+		b := value[i]
+		if b >= 0x80 {
+			return hashStringSlow(string(value))
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	return strconv.FormatUint(uint64(hash), 10)
+}
+
+func hashBytesWithSuffix(value []byte, suffix string) string {
+	hash := uint32(5381)
+	for i := len(suffix) - 1; i >= 0; i-- {
+		b := suffix[i]
+		if b >= 0x80 {
+			return hashStringSlow(string(value) + suffix)
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	for i := len(value) - 1; i >= 0; i-- {
+		b := value[i]
+		if b >= 0x80 {
+			return hashStringSlow(string(value) + suffix)
+		}
+		hash = hash*33 ^ uint32(b)
+	}
+	return strconv.FormatUint(uint64(hash), 10)
+}
+
+// Reusable byte buffer for specialization keys and mangled type names.
+// Unlike strings.Builder.Reset (which drops the backing slice), resetting
+// buf = buf[:0] preserves capacity across sync.Pool reuses.
+type stringBuf struct {
+	buf []byte
+}
+
+var compactBuilderPool = sync.Pool{
+	New: func() any {
+		return &stringBuf{buf: make([]byte, 0, 512)}
+	},
+}
+
+func NewStringBuilderImpl() *stringBuf {
+	return &stringBuf{buf: make([]byte, 0, 128)}
+}
+
+func NewCompactBuilderImpl() *stringBuf {
+	b := compactBuilderPool.Get().(*stringBuf)
+	b.buf = b.buf[:0]
+	return b
+}
+
+func PushStringBuilderImpl(builder *stringBuf, chunk string) *stringBuf {
+	builder.buf = append(builder.buf, chunk...)
+	return builder
+}
+
+func FinishStringBuilderImpl(builder *stringBuf) string {
+	return string(builder.buf)
+}
+
+// FinishCompactSpecKeyImpl computes compactSpecKey directly from the pooled
+// buffer without letting large (>192 UTF-16 code units) buffers escape to the
+// heap, then returns the buffer to compactBuilderPool for capacity reuse.
+func FinishCompactSpecKeyImpl(builder *stringBuf) string {
+	raw := builder.buf
+	// Check PureScript String.length (UTF-16 code units): ASCII fast path first.
+	isShort := false
+	if len(raw) <= 192 {
+		isShort = true
+	} else {
+		// PureScript String.length is UTF-16 code units, which is <= len(raw)
+		// for UTF-8 bytes (each non-ASCII rune is 2-4 bytes and 1-2 UTF-16 units).
+		units := 0
+		for i := 0; i < len(raw); {
+			if raw[i] < 0x80 {
+				units++
+				i++
+			} else {
+				r, sz := utf8.DecodeRune(raw[i:])
+				if sz == 1 && i+3 <= len(raw) && raw[i] == 0xed && raw[i+1] >= 0xa0 && raw[i+1] <= 0xbf && raw[i+2]&0xc0 == 0x80 {
+					units++
+					i += 3
+				} else if r <= 0xffff {
+					units++
+					i += sz
+				} else {
+					units += 2
+					i += sz
+				}
+			}
+			if units > 192 {
+				break
+			}
+		}
+		isShort = units <= 192
+	}
+	var out string
+	if isShort {
+		out = string(raw)
+	} else {
+		out = "#k_" + hashBytes(raw) + "_" + hashBytesWithSuffix(raw, "#2") + "_" + hashBytesWithSuffix(raw, "#3")
+	}
+	if cap(builder.buf) <= 1048576 {
+		builder.buf = builder.buf[:0]
+		compactBuilderPool.Put(builder)
+	}
+	return out
+}
+
+func hashStringSlow(value string) string {
 	units := make([]uint16, 0, len(value))
 	for len(value) > 0 {
 		codepoint, size := utf8.DecodeRuneInString(value)

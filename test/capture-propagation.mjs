@@ -220,3 +220,76 @@ test("Branch application distribution does not duplicate outer Let argument into
   const counts = countVarCalls(inner.value1, "mkArg");
   assert.equal(counts.outside + counts.insideAbs, 1, "mkArg must be evaluated once, not duplicated into both branch arms");
 });
+
+test("isCheapPartialApp inlines single-use unsaturated pure stdlib foreign partial apps while keeping expensive args hoisted", async () => {
+  const Mono = await import(pathToFileURL(resolve(output, "PureScript.Backend.Optimizer.Monomorphize", "index.js")));
+  const stepFnTy = new C.Func([C.Int.value, C.Int.value], C.Int.value);
+  const foldlTy = new C.Func([stepFnTy, C.Int.value, new C.Array(C.Int.value)], C.Int.value);
+  const partialTy = new C.Func([new C.Array(C.Int.value)], C.Int.value);
+  const stepLam = new C.ExprAbs(
+    ann(stepFnTy),
+    "acc",
+    new C.ExprAbs(ann(new C.Func([C.Int.value], C.Int.value)), "x", v(C.Int.value, null, "acc")),
+  );
+  const cheapPartial = app(
+    partialTy,
+    app(new C.Func([C.Int.value, new C.Array(C.Int.value)], C.Int.value), v(foldlTy, "Data.Foldable", "foldlArray"), stepLam),
+    new C.ExprLit(ann(C.Int.value), new C.LitInt(0)),
+  );
+  const expensiveInit = app(
+    C.Int.value,
+    v(new C.Func([C.Int.value], C.Int.value), "Test.CapturePropagation", "mkSeed"),
+    new C.ExprLit(ann(C.Int.value), new C.LitInt(1)),
+  );
+  const expensivePartial = app(
+    partialTy,
+    app(new C.Func([C.Int.value, new C.Array(C.Int.value)], C.Int.value), v(foldlTy, "Data.Foldable", "foldlArray"), stepLam),
+    expensiveInit,
+  );
+  const useCheap = letBind(
+    partialTy,
+    "sumArr",
+    cheapPartial,
+    new C.ExprAbs(
+      ann(partialTy),
+      "xs",
+      app(C.Int.value, v(partialTy, null, "sumArr"), v(new C.Array(C.Int.value), null, "xs")),
+    ),
+  );
+  const useExpensive = letBind(
+    partialTy,
+    "sumArrExp",
+    expensivePartial,
+    new C.ExprAbs(
+      ann(partialTy),
+      "xs",
+      app(C.Int.value, v(partialTy, null, "sumArrExp"), v(new C.Array(C.Int.value), null, "xs")),
+    ),
+  );
+  const result = optimizeModule(
+    [
+      new C.NonRec(new C.Binding(ann(partialTy), "cheapFold", useCheap)),
+      new C.NonRec(new C.Binding(ann(partialTy), "expensiveFold", useExpensive)),
+    ],
+    ["mkSeed"],
+  );
+  const cheapCounts = countVarCalls(result.get("cheapFold"), "foldlArray");
+  assert.equal(cheapCounts.outside, 0, "cheap partial app should sink into single-use lambda");
+  assert.equal(cheapCounts.insideAbs, 1, "cheap partial app should appear inside lambda");
+
+  const expSeedCounts = countVarCalls(result.get("expensiveFold"), "mkSeed");
+  assert.equal(expSeedCounts.outside, 1, "expensive argument to partial app must stay hoisted outside lambda");
+  assert.equal(expSeedCounts.insideAbs, 0, "expensive argument must not sink inside lambda");
+
+  // Also verify isPureConstructorOrNewtype distinguishes constructors/newtypes from user identity.
+  const ctorBind = new C.Binding(ann(C.Int.value), "Just", new C.ExprConstructor(ann(C.Int.value), "Maybe", "Just", ["value0"]));
+  const ntAnn = { span: C.emptySpan, type: just(C.Int.value), meta: just(C.IsNewtype.value), sourceUsage: nothing };
+  const ntBind = new C.Binding(ntAnn, "Wrap", new C.ExprAbs(ntAnn, "x", v(C.Int.value, null, "x")));
+  const tcAnn = { span: C.emptySpan, type: just(C.Int.value), meta: just(C.IsTypeClassConstructor.value), sourceUsage: nothing };
+  const tcBind = new C.Binding(tcAnn, "Dict", new C.ExprAbs(tcAnn, "x", v(C.Int.value, null, "x")));
+  const userIdBind = new C.Binding(ann(C.Int.value), "myId", new C.ExprAbs(ann(C.Int.value), "x", v(C.Int.value, null, "x")));
+  assert.equal(Mono.isPureConstructorOrNewtype(ctorBind), true);
+  assert.equal(Mono.isPureConstructorOrNewtype(ntBind), true);
+  assert.equal(Mono.isPureConstructorOrNewtype(tcBind), true);
+  assert.equal(Mono.isPureConstructorOrNewtype(userIdBind), false);
+});

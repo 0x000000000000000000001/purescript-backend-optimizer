@@ -186,8 +186,8 @@ test("floatLetWith floats nested lets through multiple SemTyped wrappers and pre
     C.Int.value,
     new Sem.SemTyped(
       C.Int.value,
-      new Sem.SemLet(just("a"), call("fa"), (a) =>
-        new Sem.SemLet(just("b"), call("fb"), (b) =>
+      new Sem.SemLet(just("a"), 0, call("fa"), (a) =>
+        new Sem.SemLet(just("b"), 0, call("fb"), (b) =>
           new Sem.NeutApp(new Sem.NeutVar(qual("Fixture", "combine")), [a, b]),
         ),
       ),
@@ -197,12 +197,12 @@ test("floatLetWith floats nested lets through multiple SemTyped wrappers and pre
     new Sem.NeutApp(new Sem.NeutVar(qual("Fixture", "use")), [c, c]),
   );
   assert.ok(result instanceof Sem.SemLet && result.value0.value0 === "a", "outermost let must be a");
-  const afterA = result.value2(result.value1);
+  const afterA = result.value3(result.value2);
   assert.ok(afterA instanceof Sem.SemLet && afterA.value0.value0 === "b", "second let must be b");
-  const afterB = afterA.value2(afterA.value1);
+  const afterB = afterA.value3(afterA.value2);
   assert.ok(afterB instanceof Sem.SemLet && afterB.value0.value0 === "c", "third let must be c");
   assert.ok(
-    afterB.value1 instanceof Sem.SemTyped && !(afterB.value1.value1 instanceof Sem.SemLet),
+    afterB.value2 instanceof Sem.SemTyped && !(afterB.value2.value1 instanceof Sem.SemLet),
     "outer SemTyped annotation must remain on c's binding with no nested SemLet",
   );
 });

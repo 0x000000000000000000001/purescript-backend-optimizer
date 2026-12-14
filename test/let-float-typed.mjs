@@ -25,32 +25,32 @@ const g = (x) => new Sem.NeutApp(new Sem.NeutVar(qualified("Fixture", "g")), [x,
 const h = (y) => new Sem.NeutApp(new Sem.NeutVar(qualified("Fixture", "h")), [y, y]);
 
 test("a bare inner let is floated before its consumer", () => {
-  const result = Sem.makeLet(identY)(new Sem.SemLet(identX, call(), g))(h);
+  const result = Sem.makeLet(identY)(new Sem.SemLet(identX, 0, call(), g))(h);
   assert.ok(result instanceof Sem.SemLet, "the inner binding must become the outer let");
   assert.deepStrictEqual(result.value0, identX);
-  const body = result.value2(result.value1);
+  const body = result.value3(result.value2);
   assert.ok(body instanceof Sem.SemLet, "the consumer still binds its own value");
   assert.deepStrictEqual(body.value0, identY);
-  assert.ok(!(body.value1 instanceof Sem.SemLet), "the inner let must not remain nested");
+  assert.ok(!(body.value2 instanceof Sem.SemLet), "the inner let must not remain nested");
 });
 
 test("a typed inner let is floated and keeps its annotation on the body", () => {
-  const typed = new Sem.SemTyped(C.Int.value, new Sem.SemLet(identX, call(), g));
+  const typed = new Sem.SemTyped(C.Int.value, new Sem.SemLet(identX, 0, call(), g));
   const result = Sem.makeLet(identY)(typed)(h);
   assert.ok(result instanceof Sem.SemLet, "the typed inner binding must become the outer let");
   assert.deepStrictEqual(result.value0, identX);
-  const body = result.value2(result.value1);
+  const body = result.value3(result.value2);
   assert.ok(body instanceof Sem.SemLet, "the consumer still binds its own value");
   assert.deepStrictEqual(body.value0, identY);
-  assert.ok(body.value1 instanceof Sem.SemTyped, "the annotation must describe the producing body");
-  assert.ok(!(body.value1.value1 instanceof Sem.SemLet), "the typed wrapper must no longer hide a nested let");
+  assert.ok(body.value2 instanceof Sem.SemTyped, "the annotation must describe the producing body");
+  assert.ok(!(body.value2.value1 instanceof Sem.SemLet), "the typed wrapper must no longer hide a nested let");
 });
 
 test("a typed binding without an inner let keeps its own let", () => {
   const result = Sem.makeLet(identY)(new Sem.SemTyped(C.Int.value, call()))(h);
   assert.ok(result instanceof Sem.SemLet);
   assert.deepStrictEqual(result.value0, identY);
-  assert.ok(result.value1 instanceof Sem.SemTyped, "an opaque typed binding is not flattened");
+  assert.ok(result.value2 instanceof Sem.SemTyped, "an opaque typed binding is not flattened");
 });
 
 test("record and constructor literals with non-trivial fields keep their let binding", () => {
@@ -73,17 +73,17 @@ test("nested SemTyped and chained SemLet wrappers float cleanly without leaking 
     C.Int.value,
     new Sem.SemTyped(
       C.Int.value,
-      new Sem.SemLet(identX, call(), (x) => new Sem.SemLet(identZ, g(x), (z) => new Sem.NeutApp(new Sem.NeutVar(qualified("Fixture", "k")), [z]))),
+      new Sem.SemLet(identX, 0, call(), (x) => new Sem.SemLet(identZ, 0, g(x), (z) => new Sem.NeutApp(new Sem.NeutVar(qualified("Fixture", "k")), [z]))),
     ),
   );
   const result = Sem.makeLet(identY)(chained)(h);
   assert.ok(result instanceof Sem.SemLet, "outermost let is x");
   assert.deepStrictEqual(result.value0, identX);
-  const mid = result.value2(result.value1);
+  const mid = result.value3(result.value2);
   assert.ok(mid instanceof Sem.SemLet, "second let is z");
   assert.deepStrictEqual(mid.value0, identZ);
-  const inner = mid.value2(mid.value1);
+  const inner = mid.value3(mid.value2);
   assert.ok(inner instanceof Sem.SemLet, "third let is y");
   assert.deepStrictEqual(inner.value0, identY);
-  assert.ok(!(inner.value1 instanceof Sem.SemLet), "no nested SemLet remains inside y");
+  assert.ok(!(inner.value2 instanceof Sem.SemLet), "no nested SemLet remains inside y");
 });

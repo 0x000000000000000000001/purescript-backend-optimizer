@@ -33,6 +33,7 @@ module PureScript.Backend.Optimizer.Monomorphize
   , applyStaticArgs
   , normalizeInstantiation
   , isStatic
+  , isPureConstructorOrNewtype
   , mangleExpr
   ) where
 
@@ -56,10 +57,10 @@ import Data.Tuple (Tuple(..))
 import Effect (Effect)
 import Effect.Ref as Ref
 import Effect.Unsafe (unsafePerformEffect)
-import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), CaseAlternative(..), CaseGuard(..), Expr(..), ExprType(..), Guard(..), Ident(..), Literal(..), Module(..), ModuleName(..), Prop(..), Qualified(..), emptySpan)
+import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), CaseAlternative(..), CaseGuard(..), Expr(..), ExprType(..), Guard(..), Ident(..), Literal(..), Meta(..), Module(..), ModuleName(..), Prop(..), Qualified(..), emptySpan)
 import PureScript.Backend.Optimizer.CoreFn.BindingGroups (sortBindingGroups)
 import PureScript.Backend.Optimizer.CoreFn.Usage (invalidateSourceUsageModule)
-import PureScript.Backend.Optimizer.FfiSupport (hashString)
+import PureScript.Backend.Optimizer.FfiSupport (StringBuilder, finishCompactSpecKeyImpl, finishStringBuilderImpl, hashString, newCompactBuilderImpl, newStringBuilderImpl, pushStringBuilderImpl)
 import PureScript.Backend.Optimizer.NativeMaps (insertWithStringImpl, stringCompare, unionStringImpl, unionWithStringImpl)
 import PureScript.Backend.Optimizer.Substitute (substituteExprType, substituteExprTypeScoped, unify)
 
@@ -162,127 +163,495 @@ normalizeInstantiation info = info
     ExprTypeApp ann e t -> ExprTypeApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) (erasePhantomRows t)
     other -> other
 
+anyRowProp :: (ExprType -> Boolean) -> Array (Tuple String ExprType) -> Boolean
+anyRowProp pred xs = loop 0
+  where
+  n = Array.length xs
+  loop i
+    | i >= n = false
+    | otherwise = case Array.index xs i of
+        Nothing -> false
+        Just (Tuple _ v) -> if pred v then true else loop (i + 1)
+
 hasPhantomRows :: ExprType -> Boolean
 hasPhantomRows = go false
   where
   go inRecord = case _ of
     Record row -> go true row
     Row props tail
-      | inRecord -> Array.any (\(Tuple _ v) -> go false v) props || maybe false (go true) tail
+      | inRecord -> anyProp props || maybe false (go true) tail
       | otherwise -> true
     Array t -> go false t
-    Func args ret -> Array.any (go false) args || go false ret
-    TypeApp c args -> go false c || Array.any (go false) args
+    Func args ret -> anyTy args || go false ret
+    TypeApp c args -> go false c || anyTy args
     ForAll _ body -> go false body
     TypeLam _ body -> go false body
     ConstrainedType constraints body ->
-      Array.any (\(Tuple _ a) -> Array.any (go false) a) constraints || go false body
-    ADT _ _ args -> Array.any (go false) args
+      anyCon constraints || go false body
+    ADT _ _ args -> anyTy args
     _ -> false
+
+  anyTy xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just x -> if go false x then true else loop (i + 1)
+
+  anyProp xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just (Tuple _ v) -> if go false v then true else loop (i + 1)
+
+  anyCon xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just (Tuple _ a) -> if anyTy a then true else loop (i + 1)
+
+mapMaybeRowProps :: (ExprType -> Maybe ExprType) -> Array (Tuple String ExprType) -> Maybe (Array (Tuple String ExprType))
+mapMaybeRowProps f xs = scan 0
+  where
+  n = Array.length xs
+  scan i
+    | i >= n = Nothing
+    | otherwise = case Array.index xs i of
+        Nothing -> Nothing
+        Just (Tuple k v) -> case f v of
+          Nothing -> scan (i + 1)
+          Just v' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple k v')))
+  build i acc
+    | i >= n = acc
+    | otherwise = case Array.index xs i of
+        Nothing -> acc
+        Just kv@(Tuple k v) -> case f v of
+          Nothing -> build (i + 1) (Array.snoc acc kv)
+          Just v' -> build (i + 1) (Array.snoc acc (Tuple k v'))
 
 -- | Non-Record Rows (e.g. inside Variant, VariantF, Run, HalogenM, Proxy) are
 -- | phantom for memory layout and codegen. Preserve every Record's Row (and
 -- | nested Row tails inside it) intact while collapsing phantom Rows to empty.
+-- | Single-pass copy-on-write: allocates nothing on unchanged subtrees.
 erasePhantomRows :: ExprType -> ExprType
-erasePhantomRows = go false
+erasePhantomRows ty = fromMaybe ty (erasePhantomRowsMaybe false ty)
+
+erasePhantomRowsMaybe :: Boolean -> ExprType -> Maybe ExprType
+erasePhantomRowsMaybe = go
   where
   go inRecord = case _ of
-    Record row -> Record (go true row)
+    Record row -> map Record (go true row)
     row@(Row props tail)
-      | inRecord -> Row (map (\(Tuple k v) -> Tuple k (go false v)) props) (map (go true) tail)
-      | hasTypeVariables row -> Row [] (Just Any)
-      | otherwise -> Row [] Nothing
-    Array t -> Array (go false t)
-    Func args ret -> Func (map (go false) args) (go false ret)
-    TypeApp c args -> TypeApp (go false c) (map (go false) args)
-    ForAll vars body -> ForAll vars (go false body)
-    TypeLam vars body -> TypeLam vars (go false body)
+      | inRecord ->
+          let
+            props' = mapProps props
+            tail' = tail >>= go true
+          in case props', tail' of
+            Nothing, Nothing -> Nothing
+            _, _ -> Just (Row (fromMaybe props props') (maybe tail Just tail'))
+      | hasTypeVariables row -> Just (Row [] (Just Any))
+      | otherwise -> Just (Row [] Nothing)
+    Array t -> map Array (go false t)
+    Func args ret ->
+      let
+        args' = mapTypes args
+        ret' = go false ret
+      in case args', ret' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Func (fromMaybe args args') (fromMaybe ret ret'))
+    TypeApp c args ->
+      let
+        c' = go false c
+        args' = mapTypes args
+      in case c', args' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (TypeApp (fromMaybe c c') (fromMaybe args args'))
+    ForAll vars body -> map (ForAll vars) (go false body)
+    TypeLam vars body -> map (TypeLam vars) (go false body)
     ConstrainedType constraints body ->
-      ConstrainedType
-        (map (\(Tuple c a) -> Tuple c (map (go false) a)) constraints)
-        (go false body)
-    ADT fn names args -> ADT fn names (map (go false) args)
-    t -> t
+      let
+        constraints' = mapCons constraints
+        body' = go false body
+      in case constraints', body' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
+    ADT fn names args -> map (ADT fn names) (mapTypes args)
+    _ -> Nothing
+
+  mapTypes xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case go false x of
+            Nothing -> scan (i + 1)
+            Just x' -> Just (build (i + 1) (Array.snoc (Array.take i xs) x'))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> build (i + 1) (Array.snoc acc (fromMaybe x (go false x)))
+
+  mapProps xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just (Tuple k v) -> case go false v of
+            Nothing -> scan (i + 1)
+            Just v' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple k v')))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just kv@(Tuple k v) -> case go false v of
+            Nothing -> build (i + 1) (Array.snoc acc kv)
+            Just v' -> build (i + 1) (Array.snoc acc (Tuple k v'))
+
+  mapCons xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just (Tuple c a) -> case mapTypes a of
+            Nothing -> scan (i + 1)
+            Just a' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple c a')))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just ca@(Tuple c a) -> case mapTypes a of
+            Nothing -> build (i + 1) (Array.snoc acc ca)
+            Just a' -> build (i + 1) (Array.snoc acc (Tuple c a'))
 
 -- | Keep top-level Row substitutions intact because a row-kinded type variable
 -- | can be substituted into `Record (TypeVar "r")`, while erasing nested
 -- | phantom Rows inside its field types and all non-Row substitutions.
 erasePhantomRowsInSubst :: Map String ExprType -> Map String ExprType
-erasePhantomRowsInSubst = map goTop
+erasePhantomRowsInSubst subst =
+  if Map.isEmpty subst || not (anyTopPhantom subst) then subst
+  else map goTop subst
   where
-  goTop = case _ of
-    Row props tail -> Row (map (\(Tuple k v) -> Tuple k (erasePhantomRows v)) props) (map goTop tail)
-    other -> erasePhantomRows other
+  hasTopPhantom = case _ of
+    Row props tail -> anyRowProp hasPhantomRows props || maybe false hasTopPhantom tail
+    other -> hasPhantomRows other
+  anyTopPhantom = foldl (\acc v -> acc || hasTopPhantom v) false
+  goTop row = fromMaybe row (goTopMaybe row)
+  goTopMaybe = case _ of
+    Row props tail ->
+      let
+        props' = mapMaybeRowProps (erasePhantomRowsMaybe false) props
+        tail' = tail >>= goTopMaybe
+      in case props', tail' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Row (fromMaybe props props') (maybe tail Just tail'))
+    other -> erasePhantomRowsMaybe false other
 
 defaultToAny :: ExprType -> ExprType
-defaultToAny = go Set.empty
+defaultToAny ty = fromMaybe ty (go Set.empty ty)
   where
   go bound = case _ of
-    TypeVar v -> if Set.member v bound then TypeVar v else Any
-    Array t -> Array (go bound t)
-    Func args ret -> Func (map (go bound) args) (go bound ret)
-    Record row -> Record (go bound row)
-    Row props tail -> Row (map (\(Tuple k v) -> Tuple k (go bound v)) props) (map (go bound) tail)
-    TypeApp c args -> TypeApp (go bound c) (map (go bound) args)
-    ForAll vars body -> ForAll vars (go bound body)
-    TypeLam vars body -> TypeLam vars (go (foldl (flip Set.insert) bound vars) body)
-    ConstrainedType constraints body -> ConstrainedType (map (\(Tuple c a) -> Tuple c (map (go bound) a)) constraints) (go bound body)
-    ADT fn names args -> ADT fn names (map (go bound) args)
-    t -> t
+    TypeVar v -> if not (Set.isEmpty bound) && Set.member v bound then Nothing else Just Any
+    Array t -> map Array (go bound t)
+    Func args ret ->
+      let
+        args' = mapTypes bound args
+        ret' = go bound ret
+      in case args', ret' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Func (fromMaybe args args') (fromMaybe ret ret'))
+    Record row -> map Record (go bound row)
+    Row props tail ->
+      let
+        props' = mapProps bound props
+        tail' = tail >>= go bound
+      in case props', tail' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (Row (fromMaybe props props') (maybe tail Just tail'))
+    TypeApp c args ->
+      let
+        c' = go bound c
+        args' = mapTypes bound args
+      in case c', args' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (TypeApp (fromMaybe c c') (fromMaybe args args'))
+    ForAll vars body -> map (ForAll vars) (go bound body)
+    TypeLam vars body -> map (TypeLam vars) (go (foldl (flip Set.insert) bound vars) body)
+    ConstrainedType constraints body ->
+      let
+        constraints' = mapCons bound constraints
+        body' = go bound body
+      in case constraints', body' of
+        Nothing, Nothing -> Nothing
+        _, _ -> Just (ConstrainedType (fromMaybe constraints constraints') (fromMaybe body body'))
+    ADT fn names args -> map (ADT fn names) (mapTypes bound args)
+    _ -> Nothing
+
+  mapTypes bound xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case go bound x of
+            Nothing -> scan (i + 1)
+            Just x' -> Just (build (i + 1) (Array.snoc (Array.take i xs) x'))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> build (i + 1) (Array.snoc acc (fromMaybe x (go bound x)))
+
+  mapProps bound xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just (Tuple k v) -> case go bound v of
+            Nothing -> scan (i + 1)
+            Just v' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple k v')))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just kv@(Tuple k v) -> case go bound v of
+            Nothing -> build (i + 1) (Array.snoc acc kv)
+            Just v' -> build (i + 1) (Array.snoc acc (Tuple k v'))
+
+  mapCons bound xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just (Tuple c a) -> case mapTypes bound a of
+            Nothing -> scan (i + 1)
+            Just a' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple c a')))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just ca@(Tuple c a) -> case mapTypes bound a of
+            Nothing -> build (i + 1) (Array.snoc acc ca)
+            Just a' -> build (i + 1) (Array.snoc acc (Tuple c a'))
+
+withStringBuf :: (StringBuilder -> StringBuilder) -> String
+withStringBuf write = unsafePerformEffect do
+  sb <- newStringBuilderImpl
+  pure (finishStringBuilderImpl (write sb))
+
+withCompactSpecKey :: (StringBuilder -> StringBuilder) -> String
+withCompactSpecKey write = unsafePerformEffect do
+  sb <- newCompactBuilderImpl
+  pure (finishCompactSpecKeyImpl (write sb))
+
+writeJoinedStrings :: StringBuilder -> Array String -> StringBuilder
+writeJoinedStrings sb0 xs = loop 0 sb0
+  where
+  n = Array.length xs
+  loop i sb
+    | i >= n = sb
+    | otherwise = case Array.index xs i of
+        Nothing -> sb
+        Just x ->
+          let sb1 = if i == 0 then sb else pushStringBuilderImpl sb "_"
+          in loop (i + 1) (pushStringBuilderImpl sb1 x)
+
+writeJoinedExprTypes :: (StringBuilder -> ExprType -> StringBuilder) -> StringBuilder -> Array ExprType -> StringBuilder
+writeJoinedExprTypes writeItem sb0 xs = loop 0 sb0
+  where
+  n = Array.length xs
+  loop i sb
+    | i >= n = sb
+    | otherwise = case Array.index xs i of
+        Nothing -> sb
+        Just x ->
+          let sb1 = if i == 0 then sb else pushStringBuilderImpl sb "_"
+          in loop (i + 1) (writeItem sb1 x)
+
+writeJoinedRowProps :: (StringBuilder -> ExprType -> StringBuilder) -> StringBuilder -> Array (Tuple String ExprType) -> StringBuilder
+writeJoinedRowProps writeVal sb0 xs = loop 0 sb0
+  where
+  n = Array.length xs
+  loop i sb
+    | i >= n = sb
+    | otherwise = case Array.index xs i of
+        Nothing -> sb
+        Just (Tuple k v) ->
+          let sb1 = if i == 0 then sb else pushStringBuilderImpl sb "_"
+          in loop (i + 1) (writeVal (pushStringBuilderImpl (pushStringBuilderImpl sb1 k) "_") v)
+
+writeJoinedConstraints :: (StringBuilder -> ExprType -> StringBuilder) -> StringBuilder -> Array (Tuple (Array String) (Array ExprType)) -> StringBuilder
+writeJoinedConstraints writeVal sb0 xs = loop 0 sb0
+  where
+  n = Array.length xs
+  loop i sb
+    | i >= n = sb
+    | otherwise = case Array.index xs i of
+        Nothing -> sb
+        Just (Tuple c a) ->
+          let sb1 = if i == 0 then sb else pushStringBuilderImpl sb "_"
+              sb2 = pushStringBuilderImpl (writeJoinedStrings sb1 c) "_"
+          in loop (i + 1) (writeJoinedExprTypes writeVal sb2 a)
 
 mangleType :: ExprType -> String
-mangleType Int = "Int"
-mangleType Number = "Number"
-mangleType String = "String"
-mangleType Char = "Char"
-mangleType Boolean = "Boolean"
-mangleType Unit = "Unit"
-mangleType Any = "Any"
-mangleType (TypeLevelString s) = "TypeLevelString_" <> s
-mangleType (Array t) = "Array_" <> mangleType t
-mangleType (Func args ret) = "Func_" <> String.joinWith "_" (map mangleType args) <> "_" <> mangleType ret
-mangleType (Record row) = "Record_" <> mangleType row
-mangleType (Row props tail) = "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> mangleType v) props) <> "_" <> maybe "Empty" mangleType tail
-mangleType (TypeApp c args) = "TypeApp_" <> mangleType c <> "_" <> String.joinWith "_" (map mangleType args)
-mangleType (ForAll vars body) = "ForAll_" <> String.joinWith "_" vars <> "_" <> mangleType body
-mangleType (TypeLam vars body) = "TypeLam_" <> String.joinWith "_" vars <> "_" <> mangleType body
-mangleType (ConstrainedType constraints body) = "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map mangleType a)) constraints) <> "_" <> mangleType body
-mangleType (ADT _ names args) = "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map mangleType args))
-mangleType (TypeVar name) = "Var_" <> name
+mangleType ty = withStringBuf (\sb -> writeMangleType sb ty)
 
-
-mangleTypeDefault :: ExprType -> String
-mangleTypeDefault = go false Set.empty
+writeMangleType :: StringBuilder -> ExprType -> StringBuilder
+writeMangleType sb0 = go sb0
   where
-  go inRecord bound = case _ of
-    Int -> "Int"
-    Number -> "Number"
-    String -> "String"
-    Char -> "Char"
-    Boolean -> "Boolean"
-    Unit -> "Unit"
-    Any -> "Any"
-    TypeVar v -> if Set.member v bound then "Var_" <> v else "Any"
-    TypeLevelString s -> "TypeLevelString_" <> s
-    Array t -> "Array_" <> go false bound t
-    Func args ret -> "Func_" <> String.joinWith "_" (map (go false bound) args) <> "_" <> go false bound ret
-    Record row -> "Record_" <> go true bound row
-    Row props tail
-      | inRecord -> "Row_" <> String.joinWith "_" (map (\(Tuple k v) -> k <> "_" <> go false bound v) props) <> "_" <> maybe "Empty" (go true bound) tail
-      | otherwise -> "Row_Phantom"
-    TypeApp c args -> "TypeApp_" <> go false bound c <> "_" <> String.joinWith "_" (map (go false bound) args)
-    ForAll vars body -> "ForAll_" <> String.joinWith "_" vars <> "_" <> go false bound body
-    TypeLam vars body -> "TypeLam_" <> String.joinWith "_" vars <> "_" <> go false (foldl (flip Set.insert) bound vars) body
-    ConstrainedType constraints body -> "ConstrainedType_" <> String.joinWith "_" (map (\(Tuple c a) -> String.joinWith "_" c <> "_" <> String.joinWith "_" (map (go false bound) a)) constraints) <> "_" <> go false bound body
-    ADT _ names args -> "ADT_" <> String.joinWith "_" names <> (if Array.length args == 0 then "" else "_" <> String.joinWith "_" (map (go false bound) args))
+  push = pushStringBuilderImpl
+  go sb = case _ of
+    Int -> push sb "Int"
+    Number -> push sb "Number"
+    String -> push sb "String"
+    Char -> push sb "Char"
+    Boolean -> push sb "Boolean"
+    Unit -> push sb "Unit"
+    Any -> push sb "Any"
+    TypeLevelString s -> push (push sb "TypeLevelString_") s
+    Array t -> go (push sb "Array_") t
+    Func args ret ->
+      let
+        sb1 = writeJoinedExprTypes go (push sb "Func_") args
+      in go (push sb1 "_") ret
+    Record row -> go (push sb "Record_") row
+    Row props tail ->
+      let
+        sb1 = writeJoinedRowProps go (push sb "Row_") props
+        sb2 = push sb1 "_"
+      in case tail of
+        Nothing -> push sb2 "Empty"
+        Just t -> go sb2 t
+    TypeApp c args ->
+      let
+        sb1 = go (push sb "TypeApp_") c
+      in writeJoinedExprTypes go (push sb1 "_") args
+    ForAll vars body ->
+      let
+        sb1 = writeJoinedStrings (push sb "ForAll_") vars
+      in go (push sb1 "_") body
+    TypeLam vars body ->
+      let
+        sb1 = writeJoinedStrings (push sb "TypeLam_") vars
+      in go (push sb1 "_") body
+    ConstrainedType constraints body ->
+      let
+        sb1 = writeJoinedConstraints go (push sb "ConstrainedType_") constraints
+      in go (push sb1 "_") body
+    ADT _ names args ->
+      let
+        sb1 = writeJoinedStrings (push sb "ADT_") names
+      in if Array.null args then sb1 else writeJoinedExprTypes go (push sb1 "_") args
+    TypeVar name -> push (push sb "Var_") name
 
--- | Bound map/cache specialization key length to avoid multi-hundred-KB strings
--- | in InstantiationMap, GW2 serialization, and incremental proof indices.
--- | Suffix salts perturb the reverse-order DJB2 hash from step 0 (96-bit key).
-compactSpecKey :: String -> String
-compactSpecKey raw
-  | String.length raw <= 192 = raw
-  | otherwise = "#k_" <> hashString raw <> "_" <> hashString (raw <> "#2") <> "_" <> hashString (raw <> "#3")
+compactMangleTypeDefault :: ExprType -> String
+compactMangleTypeDefault ty = withCompactSpecKey (\sb -> writeMangleTypeDefault false Set.empty sb ty)
+
+writeMangleTypeDefault :: Boolean -> Set String -> StringBuilder -> ExprType -> StringBuilder
+writeMangleTypeDefault = go
+  where
+  push = pushStringBuilderImpl
+  go inRecord bound sb = case _ of
+    Int -> push sb "Int"
+    Number -> push sb "Number"
+    String -> push sb "String"
+    Char -> push sb "Char"
+    Boolean -> push sb "Boolean"
+    Unit -> push sb "Unit"
+    Any -> push sb "Any"
+    TypeVar v ->
+      if not (Set.isEmpty bound) && Set.member v bound then push (push sb "Var_") v
+      else push sb "Any"
+    TypeLevelString s -> push (push sb "TypeLevelString_") s
+    Array t -> go false bound (push sb "Array_") t
+    Func args ret ->
+      let
+        sb1 = writeTypes bound (push sb "Func_") args
+      in go false bound (push sb1 "_") ret
+    Record row -> go true bound (push sb "Record_") row
+    Row props tail
+      | inRecord ->
+          let
+            sb1 = writeProps bound (push sb "Row_") props
+            sb2 = push sb1 "_"
+          in case tail of
+            Nothing -> push sb2 "Empty"
+            Just t -> go true bound sb2 t
+      | otherwise -> push sb "Row_Phantom"
+    TypeApp c args ->
+      let
+        sb1 = go false bound (push sb "TypeApp_") c
+      in writeTypes bound (push sb1 "_") args
+    ForAll vars body ->
+      let
+        sb1 = writeJoinedStrings (push sb "ForAll_") vars
+      in go false bound (push sb1 "_") body
+    TypeLam vars body ->
+      let
+        sb1 = writeJoinedStrings (push sb "TypeLam_") vars
+        bound' = foldl (flip Set.insert) bound vars
+      in go false bound' (push sb1 "_") body
+    ConstrainedType constraints body ->
+      let
+        sb1 = writeCons bound (push sb "ConstrainedType_") constraints
+      in go false bound (push sb1 "_") body
+    ADT _ names args ->
+      let
+        sb1 = writeJoinedStrings (push sb "ADT_") names
+      in if Array.null args then sb1 else writeTypes bound (push sb1 "_") args
+
+  writeTypes bound sb0 xs = loop 0 sb0
+    where
+    n = Array.length xs
+    loop i sb
+      | i >= n = sb
+      | otherwise = case Array.index xs i of
+          Nothing -> sb
+          Just x ->
+            let sb1 = if i == 0 then sb else push sb "_"
+            in loop (i + 1) (go false bound sb1 x)
+
+  writeProps bound sb0 xs = loop 0 sb0
+    where
+    n = Array.length xs
+    loop i sb
+      | i >= n = sb
+      | otherwise = case Array.index xs i of
+          Nothing -> sb
+          Just (Tuple k v) ->
+            let sb1 = if i == 0 then sb else push sb "_"
+            in loop (i + 1) (go false bound (push (push sb1 k) "_") v)
+
+  writeCons bound sb0 xs = loop 0 sb0
+    where
+    n = Array.length xs
+    loop i sb
+      | i >= n = sb
+      | otherwise = case Array.index xs i of
+          Nothing -> sb
+          Just (Tuple c a) ->
+            let sb1 = if i == 0 then sb else push sb "_"
+                sb2 = push (writeJoinedStrings sb1 c) "_"
+            in loop (i + 1) (writeTypes bound sb2 a)
 
 -- | Recover the canonical 32-bit specialization suffix from either a raw or
 -- | compacted key so compacted map keys preserve identical Go symbol hashes.
@@ -299,53 +668,91 @@ definerModuleOf qualName = case String.lastIndexOf (Pattern ".") qualName of
   Nothing -> ""
 
 mangleExpr :: forall a. Expr a -> String
-mangleExpr = case _ of
-  ExprVar _ (Qualified mbMod (Ident name)) ->
-    "Var_" <> maybe "" (\(ModuleName mn) -> mn <> "_") mbMod <> name
-  ExprLit _ (LitInt i) -> "LitInt_" <> show i
-  ExprLit _ (LitNumber n) -> "LitNum_" <> show n
-  ExprLit _ (LitString s) -> "LitStr_" <> s
-  ExprLit _ (LitChar _) -> "LitChar"
-  ExprLit _ (LitBoolean b) -> "LitBool_" <> show b
-  ExprLit _ _ -> "LitUnk"
-  ExprApp _ f arg -> "App_" <> mangleExpr f <> "_" <> mangleExpr arg
-  ExprAccessor _ e prop -> "Acc_" <> prop <> "_" <> mangleExpr e
-  ExprTypeApp _ e _ -> mangleExpr e
-  ExprConstructor _ _ (Ident c) _ -> "Ctor_" <> c
-  _ -> "Unk"
+mangleExpr expr = withStringBuf (\sb -> writeMangleExpr sb expr)
+
+writeMangleExpr :: forall a. StringBuilder -> Expr a -> StringBuilder
+writeMangleExpr = go
+  where
+  push = pushStringBuilderImpl
+  go sb = case _ of
+    ExprVar _ (Qualified mbMod (Ident name)) ->
+      let sb1 = push sb "Var_"
+          sb2 = case mbMod of
+            Nothing -> sb1
+            Just (ModuleName mn) -> push (push sb1 mn) "_"
+      in push sb2 name
+    ExprLit _ (LitInt i) -> push (push sb "LitInt_") (show i)
+    ExprLit _ (LitNumber n) -> push (push sb "LitNum_") (show n)
+    ExprLit _ (LitString s) -> push (push sb "LitStr_") s
+    ExprLit _ (LitChar _) -> push sb "LitChar"
+    ExprLit _ (LitBoolean b) -> push (push sb "LitBool_") (show b)
+    ExprLit _ _ -> push sb "LitUnk"
+    ExprApp _ f arg ->
+      let sb1 = go (push sb "App_") f
+      in go (push sb1 "_") arg
+    ExprAccessor _ e prop ->
+      go (push (push (push sb "Acc_") prop) "_") e
+    ExprTypeApp _ e _ -> go sb e
+    ExprConstructor _ _ (Ident c) _ -> push (push sb "Ctor_") c
+    _ -> push sb "Unk"
 
 specializationKey :: ExprType -> Array (Expr Ann) -> Array (Expr Ann) -> String
 specializationKey instType dictArgs normalArgs =
-  compactSpecKey $
-    mangleTypeDefault instType
-      <> "_dict_" <> mangleArgs dictArgs
-      <> "_args_" <> mangleArgs normalArgs
+  withCompactSpecKey \sb0 ->
+    let
+      sb1 = writeMangleTypeDefault false Set.empty sb0 instType
+      sb2 = pushStringBuilderImpl sb1 "_dict_"
+      sb3 = writeMangleArgs sb2 dictArgs
+      sb4 = pushStringBuilderImpl sb3 "_args_"
+    in writeMangleArgs sb4 normalArgs
   where
   -- The static values, their positions, and the supplied arity all determine
   -- the specialized body. Dynamic arguments retain their own placeholders.
-  mangleArgs args =
-    show (Array.length args) <> ":"
-      <> show (map (\arg -> if isStatic arg then Just (mangleExpr arg) else Nothing) args)
+  writeMangleArgs sb args
+    | Array.null args = pushStringBuilderImpl sb "0:[]"
+    | otherwise =
+        let
+          n = Array.length args
+          sb1 = pushStringBuilderImpl (pushStringBuilderImpl sb (show n)) ":["
+          loop i acc
+            | i >= n = pushStringBuilderImpl acc "]"
+            | otherwise = case Array.index args i of
+                Nothing -> pushStringBuilderImpl acc "]"
+                Just arg ->
+                  let
+                    acc1 = if i == 0 then acc else pushStringBuilderImpl acc ","
+                    acc2 =
+                      if isStatic arg then
+                        pushStringBuilderImpl (pushStringBuilderImpl (pushStringBuilderImpl acc1 "(Just ") (show (mangleExpr arg))) ")"
+                      else
+                        pushStringBuilderImpl acc1 "Nothing"
+                  in loop (i + 1) acc2
+        in loop 0 sb1
+
+type CollectState =
+  { insts :: InstantiationMap
+  , seenGlobals :: Set String
+  }
 
 collectInstantiations :: Map String (Binding Ann) -> InstantiationMap -> Module Ann -> InstantiationMap
 collectInstantiations globalAstMap acc (Module m) =
-  foldl collectTopBind acc m.decls
+  (foldl collectTopBind { insts: acc, seenGlobals: Set.empty } m.decls).insts
   where
   modNameStr = unwrap m.name
   -- Qualify free globals once at the top-level boundary. References left
   -- unqualified are lexical locals, including nested let and case bindings.
-  collectTopBinding acc1 (Binding _ _ expr) =
-    collectExpr globalAstMap modNameStr acc1 (resolveGlobals modNameStr Set.empty expr)
-  collectTopBind acc1 = case _ of
-    NonRec binding -> collectTopBinding acc1 binding
-    Rec bindings -> foldl collectTopBinding acc1 bindings
+  collectTopBinding st (Binding _ _ expr) =
+    collectExprState globalAstMap modNameStr st (resolveGlobals modNameStr Set.empty expr)
+  collectTopBind st = case _ of
+    NonRec binding -> collectTopBinding st binding
+    Rec bindings -> foldl collectTopBinding st bindings
 
-collectBind :: Map String (Binding Ann) -> String -> InstantiationMap -> Bind Ann -> InstantiationMap
-collectBind globalAstMap modName acc (NonRec binding) = collectBinding globalAstMap modName acc binding
-collectBind globalAstMap modName acc (Rec bindings) = foldl (collectBinding globalAstMap modName) acc bindings
+collectBindState :: Map String (Binding Ann) -> String -> CollectState -> Bind Ann -> CollectState
+collectBindState globalAstMap modName st (NonRec binding) = collectBindingState globalAstMap modName st binding
+collectBindState globalAstMap modName st (Rec bindings) = foldl (collectBindingState globalAstMap modName) st bindings
 
-collectBinding :: Map String (Binding Ann) -> String -> InstantiationMap -> Binding Ann -> InstantiationMap
-collectBinding globalAstMap modName acc (Binding _ _ expr) = collectExpr globalAstMap modName acc expr
+collectBindingState :: Map String (Binding Ann) -> String -> CollectState -> Binding Ann -> CollectState
+collectBindingState globalAstMap modName st (Binding _ _ expr) = collectExprState globalAstMap modName st expr
 
 getExprAnn :: Expr Ann -> Ann
 getExprAnn = case _ of
@@ -461,106 +868,148 @@ stripStaticConstraints dictArgs = case _ of
   ForAll vars body -> ForAll vars (stripStaticConstraints dictArgs body)
   t -> t
 
+-- | True for pure data constructors (`ExprConstructor`), newtype identities
+-- | (`IsNewtype`), and single-field typeclass dictionary identities
+-- | (`IsTypeClassConstructor`). None of these reference callees: PBO already
+-- | saturates `ExprConstructor` via `ExternCtor` using call-site types and
+-- | erases newtype/dict identities via `isIdentityImplementation`.
+isPureConstructorOrNewtype :: Binding Ann -> Boolean
+isPureConstructorOrNewtype (Binding (Ann bAnn) _ expr) = case expr of
+  ExprConstructor _ _ _ _ -> true
+  ExprAbs (Ann eAnn) param (ExprVar _ (Qualified Nothing v)) ->
+    v == param
+      && ( bAnn.meta == Just IsNewtype
+             || bAnn.meta == Just IsTypeClassConstructor
+             || eAnn.meta == Just IsNewtype
+             || eAnn.meta == Just IsTypeClassConstructor
+         )
+  _ -> false
+
 collectExpr :: Map String (Binding Ann) -> String -> InstantiationMap -> Expr Ann -> InstantiationMap
-collectExpr globalAstMap modName acc expr = case expr of
+collectExpr globalAstMap modName acc expr =
+  (collectExprState globalAstMap modName { insts: acc, seenGlobals: Set.empty } expr).insts
+
+collectExprState :: Map String (Binding Ann) -> String -> CollectState -> Expr Ann -> CollectState
+collectExprState globalAstMap modName st expr = case expr of
   ExprVar (Ann ann) (Qualified (Just mod) (Ident name)) ->
     let
       qualName = unwrap mod <> "." <> name
-      trueGenericType = case Map.lookup qualName globalAstMap of
-        Just (Binding (Ann bAnn) _ _) -> bAnn.type
-        Nothing -> ann.type
     in
-      case trueGenericType of
-        Just t ->
+      if Set.member qualName st.seenGlobals then st
+      else case Map.lookup qualName globalAstMap of
+        Just binding@(Binding (Ann bAnn) _ _) ->
           let
-            instTy = erasePhantomRows (if hasTypeVariables t then defaultToAny t else t)
-            key = compactSpecKey (mangleTypeDefault instTy)
+            seen' = Set.insert qualName st.seenGlobals
           in
-            insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton key { instType: instTy, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) acc
-        Nothing -> acc
-  ExprVar _ (Qualified Nothing _) -> acc
+            if isPureConstructorOrNewtype binding then { insts: st.insts, seenGlobals: seen' }
+            else case bAnn.type of
+              Just t ->
+                let
+                  instTy = erasePhantomRows (if hasTypeVariables t then defaultToAny t else t)
+                  key = compactMangleTypeDefault instTy
+                  insts' = insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton key { instType: instTy, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) st.insts
+                in
+                  { insts: insts', seenGlobals: seen' }
+              Nothing -> { insts: st.insts, seenGlobals: seen' }
+        Nothing ->
+          case ann.type of
+            Just t ->
+              let
+                instTy = erasePhantomRows (if hasTypeVariables t then defaultToAny t else t)
+                key = compactMangleTypeDefault instTy
+                insts' = insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton key { instType: instTy, dictArgs: [], normalArgs: [], callers: Set.singleton modName, subst: Map.empty }) st.insts
+              in
+                { insts: insts', seenGlobals: st.seenGlobals }
+            Nothing -> st
+  ExprVar _ (Qualified Nothing _) -> st
   ExprApp _ _ _ ->
     let
       { f_var, spine } = collectSpine expr
       args = getSpineArgs spine
       typeArgs = getSpineTypeArgs spine
-      acc1 = collectExpr globalAstMap modName acc f_var
-      acc2 = foldl (collectExpr globalAstMap modName) acc1 args
+      st1 = collectExprState globalAstMap modName st f_var
+      st2 = foldl (collectExprState globalAstMap modName) st1 args
     in
       case f_var of
         ExprVar (Ann varAnn) (Qualified (Just mod) (Ident name)) ->
           let
              qualName = unwrap mod <> "." <> name
-             genericType = case Map.lookup qualName globalAstMap of
-               Just (Binding (Ann bAnn) _ _) -> case bAnn.type of
-                 Just t -> t
-                 Nothing -> fromMaybe Any varAnn.type
-               Nothing -> fromMaybe Any varAnn.type
           in
-             if not (hasTypeVariables genericType) then acc2
-             else
-               let
-                 substFromTypeArgs = buildSubst genericType typeArgs
-                 unifySpine :: ExprType -> Array (Expr Ann) -> Map String ExprType -> Map String ExprType
-                 unifySpine _ [] s = s
-                 unifySpine (ForAll _ t) args' s = unifySpine t args' s
-                 unifySpine (ConstrainedType constraints t) args' s =
-                   let
-                     numConstraints = Array.length constraints
-                     appliedDicts = Array.take numConstraints args'
-                     s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
-                       let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
-                       in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
-                     ) s (Array.zip constraints appliedDicts)
-                   in unifySpine t (Array.drop numConstraints args') s1
-                 unifySpine (Func paramTypes ret) args' s =
-                   let
-                     numParams = Array.length paramTypes
-                     appliedArgs = Array.take numParams args'
-                     remainingArgs = Array.drop numParams args'
-                     s1 = foldl (\currentSubst (Tuple paramType appliedArg) ->
+            case Map.lookup qualName globalAstMap of
+              Just binding | isPureConstructorOrNewtype binding -> st2
+              mbBinding ->
+                let
+                  genericType = case mbBinding of
+                    Just (Binding (Ann bAnn) _ _) -> case bAnn.type of
+                      Just t -> t
+                      Nothing -> fromMaybe Any varAnn.type
+                    Nothing -> fromMaybe Any varAnn.type
+                in
+                  if not (hasTypeVariables genericType) then st2
+                  else
+                    let
+                      substFromTypeArgs = buildSubst genericType typeArgs
+                      unifySpine :: ExprType -> Array (Expr Ann) -> Map String ExprType -> Map String ExprType
+                      unifySpine _ [] s = s
+                      unifySpine (ForAll _ t) args' s = unifySpine t args' s
+                      unifySpine (ConstrainedType constraints t) args' s =
+                        let
+                          numConstraints = Array.length constraints
+                          appliedDicts = Array.take numConstraints args'
+                          s1 = foldl (\currentSubst (Tuple (Tuple path cArgs) appliedArg) ->
                             let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
-                            in unify paramType actualType currentSubst
-                          ) s (Array.zip paramTypes appliedArgs)
-                   in
-                     unifySpine ret remainingArgs s1
-                 unifySpine _ _ s = s
-                 subst = unifySpine genericType args substFromTypeArgs
-                 stripForAlls = case _ of
-                   ForAll _ b -> stripForAlls b
-                   x -> x
-                 instType = stripQuantifiers (substituteExprType subst (stripForAlls genericType))
-               in
-                 if hasTypeVariables instType then acc2
-                 else
-                   let
-                     cleanInstType = erasePhantomRows instType
-                     cleanSubst = erasePhantomRowsInSubst subst
-                     { dictArgs, normalArgs } = partitionArgs genericType args
-                     specKey = specializationKey cleanInstType dictArgs normalArgs
-                   in
-                     insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType: cleanInstType, dictArgs, normalArgs, callers: Set.singleton modName, subst: cleanSubst }) acc2
-        _ -> acc2
+                            in unify (ADT (String.joinWith "." path) path cArgs) actualType currentSubst
+                          ) s (Array.zip constraints appliedDicts)
+                        in unifySpine t (Array.drop numConstraints args') s1
+                      unifySpine (Func paramTypes ret) args' s =
+                        let
+                          numParams = Array.length paramTypes
+                          appliedArgs = Array.take numParams args'
+                          remainingArgs = Array.drop numParams args'
+                          s1 = foldl (\currentSubst (Tuple paramType appliedArg) ->
+                                 let actualType = case getExprAnn appliedArg of Ann a -> fromMaybe Any a.type
+                                 in unify paramType actualType currentSubst
+                               ) s (Array.zip paramTypes appliedArgs)
+                        in
+                          unifySpine ret remainingArgs s1
+                      unifySpine _ _ s = s
+                      subst = unifySpine genericType args substFromTypeArgs
+                      stripForAlls = case _ of
+                        ForAll _ b -> stripForAlls b
+                        x -> x
+                      instType = stripQuantifiers (substituteExprType subst (stripForAlls genericType))
+                    in
+                      if hasTypeVariables instType then st2
+                      else
+                        let
+                          cleanInstType = erasePhantomRows instType
+                          cleanSubst = erasePhantomRowsInSubst subst
+                          { dictArgs, normalArgs } = partitionArgs genericType args
+                          specKey = specializationKey cleanInstType dictArgs normalArgs
+                          insts' = insertWithStringImpl stringCompare (\new old -> unionWithStringImpl stringCompare mergeInstantiation new old) qualName (Map.singleton specKey { instType: cleanInstType, dictArgs, normalArgs, callers: Set.singleton modName, subst: cleanSubst }) st2.insts
+                        in
+                          { insts: insts', seenGlobals: st2.seenGlobals }
+        _ -> st2
 
-  ExprLit _ lit -> foldl (collectExpr globalAstMap modName) acc lit
-  ExprConstructor _ _ _ _ -> acc
-  ExprAccessor _ e _ -> collectExpr globalAstMap modName acc e
-  ExprUpdate _ e props -> foldl (collectProp globalAstMap modName) (collectExpr globalAstMap modName acc e) props
-  ExprAbs _ _ e -> collectExpr globalAstMap modName acc e
-  ExprTypeApp _ e _ -> collectExpr globalAstMap modName acc e
-  ExprCase _ exprs alts -> foldl (collectAlt globalAstMap modName) (foldl (collectExpr globalAstMap modName) acc exprs) alts
-  ExprLet _ binds e -> foldl (collectBind globalAstMap modName) (collectExpr globalAstMap modName acc e) binds
+  ExprLit _ lit -> foldl (collectExprState globalAstMap modName) st lit
+  ExprConstructor _ _ _ _ -> st
+  ExprAccessor _ e _ -> collectExprState globalAstMap modName st e
+  ExprUpdate _ e props -> foldl (collectPropState globalAstMap modName) (collectExprState globalAstMap modName st e) props
+  ExprAbs _ _ e -> collectExprState globalAstMap modName st e
+  ExprTypeApp _ e _ -> collectExprState globalAstMap modName st e
+  ExprCase _ exprs alts -> foldl (collectAltState globalAstMap modName) (foldl (collectExprState globalAstMap modName) st exprs) alts
+  ExprLet _ binds e -> foldl (collectBindState globalAstMap modName) (collectExprState globalAstMap modName st e) binds
 
-collectProp :: Map String (Binding Ann) -> String -> InstantiationMap -> Prop (Expr Ann) -> InstantiationMap
-collectProp globalAstMap modName acc (Prop _ e) = collectExpr globalAstMap modName acc e
+collectPropState :: Map String (Binding Ann) -> String -> CollectState -> Prop (Expr Ann) -> CollectState
+collectPropState globalAstMap modName st (Prop _ e) = collectExprState globalAstMap modName st e
 
-collectAlt :: Map String (Binding Ann) -> String -> InstantiationMap -> CaseAlternative Ann -> InstantiationMap
-collectAlt globalAstMap modName acc (CaseAlternative _ cg) = case cg of
-  Unconditional e -> collectExpr globalAstMap modName acc e
-  Guarded guards -> foldl (collectGuard globalAstMap modName) acc guards
+collectAltState :: Map String (Binding Ann) -> String -> CollectState -> CaseAlternative Ann -> CollectState
+collectAltState globalAstMap modName st (CaseAlternative _ cg) = case cg of
+  Unconditional e -> collectExprState globalAstMap modName st e
+  Guarded guards -> foldl (collectGuardState globalAstMap modName) st guards
 
-collectGuard :: Map String (Binding Ann) -> String -> InstantiationMap -> Guard Ann -> InstantiationMap
-collectGuard globalAstMap modName acc (Guard e1 e2) = collectExpr globalAstMap modName (collectExpr globalAstMap modName acc e1) e2
+collectGuardState :: Map String (Binding Ann) -> String -> CollectState -> Guard Ann -> CollectState
+collectGuardState globalAstMap modName st (Guard e1 e2) = collectExprState globalAstMap modName (collectExprState globalAstMap modName st e1) e2
 
 collectAllTypes :: Module Ann -> Set ExprType
 collectAllTypes (Module m) = foldl (\a b -> collectTypesFromBind b a) Set.empty m.decls
@@ -1306,7 +1755,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                        specs = Array.mapMaybe (\substType ->
                            let
                              instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                             specKey = compactSpecKey (mangleTypeDefault instType)
+                             specKey = compactMangleTypeDefault instType
                              mangledId = Ident (unwrap id <> "__" <> specKeySuffix specKey)
                              specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                              newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
@@ -1331,7 +1780,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                            s = Array.mapMaybe (\substType ->
                                let
                                  instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                                 specKey = compactSpecKey (mangleTypeDefault instType)
+                                 specKey = compactMangleTypeDefault instType
                                  mangledId = Ident (unwrap id <> "__" <> specKeySuffix specKey)
                                  specExpr = rewriteExpr Map.empty Map.empty Map.empty substType (stripRootQuantifiers fixedExpr)
                                  newBind = Binding (mapAnn (\t -> substituteExprType substType (stripQuantifiers t)) fixedAnn) mangledId specExpr
@@ -1404,7 +1853,7 @@ monomorphizeExprWith modName lookup localDicts rootExpr = case rootExpr of
                     in
                         let
                           instType = stripQuantifiers (substituteExprType substType (stripQuantifiers genericType))
-                          specKey = compactSpecKey (mangleTypeDefault instType)
+                          specKey = compactMangleTypeDefault instType
                         in
                           case Map.lookup specKey insts of
                             Just mangledId ->
@@ -1558,19 +2007,21 @@ hasTypeVariables :: ExprType -> Boolean
 hasTypeVariables = go Set.empty
   where
   go bound = case _ of
-    TypeVar v -> not (Set.member v bound) && String.take 1 v == String.toLower (String.take 1 v) && v /= "gopurs_runtime.Value"
-    Func args ret -> Array.any (go bound) args || go bound ret
+    TypeVar v ->
+      if not (Set.isEmpty bound) && Set.member v bound then false
+      else if v == "gopurs_runtime.Value" then false
+      else
+        let c = String.take 1 v
+        in c == String.toLower c
+    Func args ret -> anyTy bound args || go bound ret
     Array t -> go bound t
     Record row -> go bound row
     Row props tail ->
-      let tailHas = case tail of
-            Nothing -> false
-            Just t -> go bound t
-      in Array.any (\(Tuple _ v) -> go bound v) props || tailHas
-    TypeApp c args -> go bound c || Array.any (go bound) args
+      anyProp bound props || maybe false (go bound) tail
+    TypeApp c args -> go bound c || anyTy bound args
     ForAll _ body -> go bound body
     TypeLam vars body -> go (foldl (flip Set.insert) bound vars) body
-    ConstrainedType constraints body -> Array.any (\(Tuple _ a) -> Array.any (go bound) a) constraints || go bound body
+    ConstrainedType constraints body -> anyCon bound constraints || go bound body
     Int -> false
     String -> false
     Char -> false
@@ -1578,8 +2029,35 @@ hasTypeVariables = go Set.empty
     Boolean -> false
     Unit -> false
     TypeLevelString _ -> false
-    ADT _ _ args -> Array.any (go bound) args
+    ADT _ _ args -> anyTy bound args
     Any -> true
+
+  anyTy bound xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just x -> if go bound x then true else loop (i + 1)
+
+  anyProp bound xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just (Tuple _ v) -> if go bound v then true else loop (i + 1)
+
+  anyCon bound xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just (Tuple _ a) -> if anyTy bound a then true else loop (i + 1)
 
 -- Local specialization keeps dictionary arguments at runtime. Remove only
 -- quantifiers so applying a dictionary still leaves the ordinary function.
@@ -1822,6 +2300,7 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
         ( \(Tuple qualName typeMap) ->
             case Map.lookup qualName globalAstMap of
               Nothing -> []
+              Just binding | isPureConstructorOrNewtype binding -> []
               Just binding ->
                 Array.mapMaybe
                   ( \(Tuple specKey info) ->

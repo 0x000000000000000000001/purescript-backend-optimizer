@@ -85,13 +85,13 @@ import Data.TraversableWithIndex (forWithIndex)
 import Data.Tuple (Tuple(..), fst, snd)
 import Effect.Unsafe (unsafePerformEffect)
 import Partial.Unsafe (unsafeCrashWith)
-import PureScript.Backend.Optimizer.Analysis (BackendAnalysis, analysisOf, analyze, analyzeEffectBlock)
+import PureScript.Backend.Optimizer.Analysis (BackendAnalysis, analysisOf, analyze, analyzeEffectBlock, withArgs)
 import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), CaseAlternative(..), CaseGuard(..), ClassDecl, Comment, ConstructorType(..), DataDecl, Expr(..), ExprType(..), Guard(..), Ident(..), Literal(..), Meta(..), Module(..), ModuleName(..), Prop(..), ProperName(..), Qualified(..), ReExport, binderAnn, exprAnn, findProp, propKey, propValue, qualifiedModuleName, unQualified)
 import PureScript.Backend.Optimizer.Directives (DirectiveHeaderResult, parseDirectiveHeader)
 import PureScript.Backend.Optimizer.CoreFn.Usage (invalidateSourceUsageModule)
 import PureScript.Backend.Optimizer.NativeMaps (insertQualifiedIdentImpl, insertStringImpl, lookupQualifiedIdentImpl, lookupStringImpl, qualifiedIdentCompare, stringCompare)
 import PureScript.Backend.Optimizer.Semantics (BackendExpr(..), BackendSemantics, Ctx(..), DataTypeMeta, Env(..), EvalRef(..), ExternImpl(..), ExternSpine(..), InlineAccessor(..), InlineDirective(..), InlineDirectiveMap, NeutralExpr(..), OptimizationProfile(..), build, evalExternFromImplWithProfile, evalExternRefFromImpl, freeze, isDevOpaqueImpl, optimize, unwrapSemTyped)
-import PureScript.Backend.Optimizer.Semantics.Foreign (ForeignEval)
+import PureScript.Backend.Optimizer.Semantics.Foreign (ForeignEval, coreForeignArity)
 import PureScript.Backend.Optimizer.Semantics as Semantics
 import PureScript.Backend.Optimizer.Substitute (substituteExprType)
 import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, Accessor, Update, CtorDef, LetRec, Let, Branch, PrimOp, PrimUndefined, Fail, Typed), Level(..), Pair(..))
@@ -345,7 +345,7 @@ type OptimizationSteps = Array (Tuple (Qualified Ident) (NonEmptyArray BackendEx
 
 toTopLevelBackendBinding :: Set Ident -> Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
 toTopLevelBackendBinding singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
-  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, directives: env.directives, lookupDirective: env.lookupDirective }
+  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, directives: env.directives, lookupDirective: env.lookupDirective }
   let qualifiedIdent = Qualified (Just env.currentModule) ident
   let backendExpr = toBackendExpr cfn env
   let enableTracing = Set.member qualifiedIdent env.traceIdents
@@ -958,7 +958,7 @@ topEnv (Env env) = Env env { locals = Map.empty, localsSize = 0 }
 
 unwrapNonCallbackSemTyped :: BackendSemantics -> BackendSemantics
 unwrapNonCallbackSemTyped sem = case unwrapSemTyped sem of
-  Semantics.SemLam _ _ -> sem
+  Semantics.SemLam _ _ _ -> sem
   Semantics.SemMkFn _ -> sem
   Semantics.SemMkEffectFn _ -> sem
   Semantics.NeutLit (LitRecord _) -> sem
@@ -1073,9 +1073,8 @@ getCtx env = Ctx
   where
   lookupExtern qual@(Qualified mbMn _) acc = case env.optimizationProfile of
     Dev | mbMn /= Just env.currentModule -> Nothing
-    _ -> do
-      Tuple s impl <- lookupImplementation env qual
-      case impl of
+    _ -> case lookupImplementation env qual of
+      Just (Tuple s impl) -> case impl of
         ExternExpr _ _ ->
           case acc of
             Nothing -> Just s
@@ -1088,6 +1087,19 @@ getCtx env = Ctx
               Just s
         ExternCtor _ _ _ _ _ ->
           Nothing
+      Nothing -> case acc of
+        Nothing -> case coreForeignArity qual of
+          Just 2 -> Just foreignArityAnalysis2
+          Just 3 -> Just foreignArityAnalysis3
+          Just arity -> Just (withArgs (Array.replicate arity mempty) mempty)
+          Nothing -> Nothing
+        _ -> Nothing
+
+foreignArityAnalysis2 :: BackendAnalysis
+foreignArityAnalysis2 = withArgs [ mempty, mempty ] mempty
+
+foreignArityAnalysis3 :: BackendAnalysis
+foreignArityAnalysis3 = withArgs [ mempty, mempty, mempty ] mempty
 
 levelUp :: forall a. ConvertM a -> ConvertM a
 levelUp f env = f (env { currentLevel = env.currentLevel + 1 })

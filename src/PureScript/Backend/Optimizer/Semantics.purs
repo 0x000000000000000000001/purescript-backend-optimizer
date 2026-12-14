@@ -110,10 +110,10 @@ data BackendSemantics
   = SemTyped ExprType BackendSemantics
   | SemTypeApp ExprType BackendSemantics
   | SemRef EvalRef (Array ExternSpine) (Lazy BackendSemantics)
-  | SemLam (Maybe Ident) (BackendSemantics -> BackendSemantics)
+  | SemLam (Maybe Ident) Int (BackendSemantics -> BackendSemantics)
   | SemMkFn (MkFn BackendSemantics)
   | SemMkEffectFn (MkFn BackendSemantics)
-  | SemLet (Maybe Ident) BackendSemantics (BackendSemantics -> BackendSemantics)
+  | SemLet (Maybe Ident) Int BackendSemantics (BackendSemantics -> BackendSemantics)
   | SemLetRec (NonEmptyArray (Tuple Ident (RecSpine BackendSemantics -> BackendSemantics))) (RecSpine BackendSemantics -> BackendSemantics)
   | SemEffectBind (Maybe Ident) BackendSemantics (BackendSemantics -> BackendSemantics)
   | SemEffectPure BackendSemantics
@@ -336,6 +336,7 @@ newtype Env = Env
   , instantiateNeutral :: ExprType -> NeutralExpr -> Maybe NeutralExpr
   , locals :: Map Int (LocalBinding BackendSemantics)
   , localsSize :: Int
+  , inlineWeight :: Int
   , evalExternRef :: Env -> Qualified Ident -> Maybe BackendSemantics
   , evalExternSpine :: Env -> Qualified Ident -> Array ExternSpine -> Maybe BackendSemantics
   , directives :: InlineDirectiveMap
@@ -350,7 +351,17 @@ lookupLocal (Env { locals }) (Level lvl) = Map.lookup lvl locals
 
 -- | Lie une nouvelle variable locale dans l'environnement d'évaluation.
 bindLocal :: Env -> LocalBinding BackendSemantics -> Env
-bindLocal (Env env) sem = Env env { locals = Map.insert env.localsSize sem env.locals, localsSize = env.localsSize + 1 }
+bindLocal (Env env) sem =
+  let
+    nextW =
+      if env.inlineWeight == 0 then 0
+      else case sem of
+        One s ->
+          let added = semInlineWeight (maxHeuristicInlineWeight + 1) 0 s
+          in if added == 0 then env.inlineWeight else max env.inlineWeight added
+        Group _ -> env.inlineWeight
+  in
+    Env env { locals = Map.insert env.localsSize sem env.locals, localsSize = env.localsSize + 1, inlineWeight = nextW }
 
 -- | Insère une directive d'inlining (ex: @inline) pour une référence spécifique dans la map des directives.
 insertDirective :: EvalRef -> InlineAccessor -> InlineDirective -> InlineDirectiveMap -> InlineDirectiveMap
@@ -367,13 +378,9 @@ insertDirective ref acc dir = Map.alter
 addStop :: Env -> EvalRef -> InlineAccessor -> Env
 addStop (Env env) ref acc = Env env
   { directives = Map.alter
-      case _ of
-        Just dirs ->
-          Just $ Map.insert acc InlineNever dirs
-        Nothing ->
-          Just $ case env.lookupDirective ref env.directives of
-            Just baseDirs -> Map.insert acc InlineNever baseDirs
-            Nothing -> Map.singleton acc InlineNever
+      (Just <<< case _ of
+        Just dirs -> Map.insert acc InlineNever dirs
+        Nothing -> Map.singleton acc InlineNever)
       ref
       env.directives
   }
@@ -403,11 +410,19 @@ instance Eval f => Eval (BackendSyntax f) where
         _ ->
           unsafeCrashWith $ "Unbound local at level " <> show (unwrap lvl)
     App hd tl ->
-      evalApp env (eval env hd) (NonEmptyArray.toArray (eval env <$> tl))
+      let
+        evaledArgs = NonEmptyArray.toArray (eval env <$> tl)
+        hdEnv = withArrayArgsWeight env evaledArgs
+      in
+        evalApp env (eval hdEnv hd) evaledArgs
     Syn.TypeApp hd ty ->
       evalTypeApp env (eval env hd) ty
     UncurriedApp hd tl ->
-      evalUncurriedApp env (eval env hd) (eval env <$> tl)
+      let
+        evaledArgs = eval env <$> tl
+        hdEnv = withArrayArgsWeight env evaledArgs
+      in
+        evalUncurriedApp env (eval hdEnv hd) evaledArgs
     UncurriedAbs idents body -> do
       let
         loop env' = case _ of
@@ -430,12 +445,16 @@ instance Eval f => Eval (BackendSyntax f) where
       SemMkEffectFn (loop env (Array.toUnfoldable $ map fst idents))
     Abs idents body ->
       foldr1Array
-        (\(Tuple ident _) next env' -> SemLam ident (next <<< bindLocal env' <<< One))
-        (\(Tuple ident _) env' -> SemLam ident (flip eval body <<< bindLocal env' <<< One))
+        (\(Tuple ident _) next env' -> SemLam ident (unwrap env').inlineWeight (next <<< bindLocal env' <<< One))
+        (\(Tuple ident _) env' -> SemLam ident (unwrap env').inlineWeight (flip eval body <<< bindLocal env' <<< One))
         idents
         env
     Let ident _ binding body ->
-      makeLet ident (eval env binding) (flip eval body <<< bindLocal env <<< One)
+      let
+        evaled = eval env binding
+        w = max (unwrap env).inlineWeight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 evaled)
+      in
+        makeLetWithWeight w ident evaled (flip eval body <<< bindLocal env <<< One)
     LetRec _ bindings body -> do
       let bindGroup sem = flip eval sem <<< bindLocal env <<< Group
       SemLetRec (map bindGroup <$> bindings) (bindGroup body)
@@ -477,7 +496,7 @@ instance Eval BackendExpr where
           RewriteInline _ _ binding body ->
             go (bindLocal env (One (eval env binding))) body
           RewriteUncurry ident _ args binding body ->
-            SemLet ident (mkFnFromArgs env (NonEmptyArray.toArray args) binding) \newFn -> do
+            SemLet ident (unwrap env).inlineWeight (mkFnFromArgs env (NonEmptyArray.toArray args) binding) \newFn -> do
               eval (bindLocal env (One (mkUncurriedAppRewrite env newFn (NonEmptyArray.length args)))) body
           RewriteStop qual ->
             NeutStop qual
@@ -548,8 +567,19 @@ instance Eval BackendExpr where
                 evalPrimOp env <<< flip (Op2 op2) (eval env rhs)
               DistPrimOp2R lhs op2 ->
                 evalPrimOp env <<< Op2 op2 (eval env lhs)
-      ExprSyntax _ expr ->
-        eval env expr
+      ExprSyntax (BackendAnalysis s) expr ->
+        case expr of
+          Abs idents body ->
+            let
+              w = max (unwrap env).inlineWeight s.size
+            in
+              foldr1Array
+                (\(Tuple ident _) next env' -> SemLam ident w (next <<< bindLocal env' <<< One))
+                (\(Tuple ident _) env' -> SemLam ident w (flip eval body <<< bindLocal env' <<< One))
+                idents
+                env
+          _ ->
+            eval env expr
 
 instance Eval NeutralExpr where
   eval env (NeutralExpr a) = eval env a
@@ -567,9 +597,35 @@ snocApp prev next = case Array.last prev of
 -- | `SemRef` arguments so extern-app heuristics see the underlying record/lambda.
 hasLeadingSemLet :: BackendSemantics -> Boolean
 hasLeadingSemLet = case _ of
-  SemLet _ _ _ -> true
+  SemLet _ _ _ _ -> true
   SemTyped _ inner -> hasLeadingSemLet inner
   _ -> false
+
+withArrayArgsWeight :: Env -> Array BackendSemantics -> Env
+withArrayArgsWeight env@(Env e) args =
+  let
+    limit = maxHeuristicInlineWeight + 1
+    extra = argsInlineWeight limit args
+  in
+    if extra <= e.inlineWeight then env
+    else Env (e { inlineWeight = min limit extra })
+
+withListArgsWeight :: Env -> List.List BackendSemantics -> Env
+withListArgsWeight env@(Env e) args = case args of
+  List.Nil -> env
+  _ ->
+    let
+      limit = maxHeuristicInlineWeight + 1
+      extra = goList limit 0 args
+    in
+      if extra <= e.inlineWeight then env
+      else Env (e { inlineWeight = min limit extra })
+  where
+  goList limit acc = case _ of
+    List.Nil -> acc
+    List.Cons x xs
+      | acc > limit -> acc
+      | otherwise -> goList limit (semInlineWeight limit acc x) xs
 
 evalApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
 evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
@@ -581,8 +637,8 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
       NeutFail err
     NeutFail err, _ ->
       NeutFail err
-    SemLam _ k, List.Cons arg args ->
-      makeLet Nothing arg \nextArg ->
+    SemLam _ lamW k, List.Cons arg args ->
+      makeLetWithWeight lamW Nothing arg \nextArg ->
         let
           nextTy = mbTy >>= consumeApplicationType 1
         in
@@ -593,16 +649,18 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
           floatLet arg \arg' ->
             let
               nextTy = mbTy >>= consumeApplicationType 1
+              callEnv = withListArgsWeight env' args
             in
-              go nextTy env' (evalRef env' ref sp (ExternApp [ arg' ]) sem) args
+              go nextTy env' (evalRef callEnv ref sp (ExternApp [ arg' ]) sem) args
     SemRef ref sp sem, List.Cons arg args ->
       let
         nextTy = mbTy >>= consumeApplicationType 1
+        callEnv = withListArgsWeight env' args
       in
-        go nextTy env' (evalRef env' ref sp (ExternApp [ arg ]) sem) args
-    SemLet ident val k, args ->
-      SemLet ident val \nextVal ->
-        makeLet Nothing (k nextVal) \nextFn ->
+        go nextTy env' (evalRef callEnv ref sp (ExternApp [ arg ]) sem) args
+    SemLet ident w val k, args ->
+      SemLet ident w val \nextVal ->
+        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
           go mbTy (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn args
     SemLetRec vals k, args ->
       SemLetRec vals \nextVals ->
@@ -684,9 +742,9 @@ evalUncurriedApp env hd spine = go Nothing hd
     SemRef ref sp sem ->
       guardFailOver identity spine \spine' ->
         evalRef env ref sp (ExternUncurriedApp spine') sem
-    SemLet ident val k ->
-      SemLet ident val \nextVal ->
-        makeLet Nothing (k nextVal) \nextFn ->
+    SemLet ident w val k ->
+      SemLet ident w val \nextVal ->
+        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
           evalUncurriedApp (bindLocal (bindLocal env (One nextVal)) (One nextFn)) nextFn spine
     NeutFail err ->
       NeutFail err
@@ -707,9 +765,9 @@ evalUncurriedEffectApp env hd spine = go Nothing hd
       go (Just ty) a
     SemMkEffectFn mk ->
       evalUncurriedBeta NeutUncurriedEffectApp mk spine
-    SemLet ident val k ->
-      SemLet ident val \nextVal ->
-        makeLet Nothing (k nextVal) \nextFn ->
+    SemLet ident w val k ->
+      SemLet ident w val \nextVal ->
+        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
           evalUncurriedEffectApp (bindLocal (bindLocal env (One nextVal)) (One nextFn)) nextFn spine
     NeutFail err ->
       NeutFail err
@@ -769,13 +827,13 @@ evalTypeApp env = case _, _ of
           SemTyped instantiated (evalTypeApp env fn ty)
   SemTyped _ fn, ty -> evalTypeApp env fn ty
   SemRef ref spine sem, ty -> evalRef env ref spine (ExternTypeApp ty) sem
-  SemLet ident val k, ty ->
-    SemLet ident val \nextVal ->
+  SemLet ident w val k, ty ->
+    SemLet ident w val \nextVal ->
       evalTypeApp (bindLocal env (One nextVal)) (k nextVal) ty
   SemLetRec vals k, ty ->
     SemLetRec vals \nextVals ->
       evalTypeApp (bindLocal env (Group nextVals)) (k nextVals) ty
-  fn@(SemLam _ _), _ -> fn
+  fn@(SemLam _ _ _), _ -> fn
   fn@(SemMkFn _), _ -> fn
   fn@(SemMkEffectFn _), _ -> fn
   fn@(SemEffectBind _ _ _), _ -> fn
@@ -852,7 +910,7 @@ isSemLambdaArg :: BackendSemantics -> Boolean
 isSemLambdaArg = case _ of
   SemTyped _ inner -> isSemLambdaArg inner
   SemTypeApp _ inner -> isSemLambdaArg inner
-  SemLam _ _ -> true
+  SemLam _ _ _ -> true
   SemMkFn _ -> true
   _ -> false
 
@@ -1259,8 +1317,8 @@ rewriteBranches :: (BackendSemantics -> BackendSemantics) -> BackendSemantics ->
 rewriteBranches k = go
   where
   go = case _ of
-    SemLet a b c ->
-      SemLet a b (go <$> c)
+    SemLet a w b c ->
+      SemLet a w b (go <$> c)
     SemLetRec a b ->
       SemLetRec a (go <$> b)
     SemBranch bs def ->
@@ -1277,8 +1335,8 @@ makeEffectBind :: Maybe Ident -> BackendSemantics -> (BackendSemantics -> Backen
 makeEffectBind = go
   where
   go ident1 binding1 k1 = case binding1 of
-    SemLet ident2 binding2 k2 ->
-      makeLet ident2 binding2 \nextBinding2 ->
+    SemLet ident2 w binding2 k2 ->
+      makeLetWithWeight w ident2 binding2 \nextBinding2 ->
         makeEffectBind ident1 (k2 nextBinding2) k1
     SemEffectBind ident2 binding2 k2 ->
       go ident2 binding2 \nextBinding2 ->
@@ -1292,7 +1350,10 @@ makeEffectBind = go
 
 -- | Génère une déclaration locale (let) pour éviter la duplication de code lors de l'inlining.
 makeLet :: Maybe Ident -> BackendSemantics -> (BackendSemantics -> BackendSemantics) -> BackendSemantics
-makeLet = floatLetWith go
+makeLet = makeLetWithWeight 0
+
+makeLetWithWeight :: Int -> Maybe Ident -> BackendSemantics -> (BackendSemantics -> BackendSemantics) -> BackendSemantics
+makeLetWithWeight weight ident0 binding0 k0 = floatLetWithWeight weight go ident0 binding0 k0
   where
   isTrivialSem :: BackendSemantics -> Boolean
   isTrivialSem = case _ of
@@ -1325,7 +1386,10 @@ makeLet = floatLetWith go
     NeutData _ _ _ _ fields | Array.all (isTrivialSem <<< snd) fields ->
       k binding
     _ ->
-      SemLet ident binding k
+      let
+        effW = max weight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 binding)
+      in
+        SemLet ident effW binding k
 
 -- | Fait 'remonter' (float) une déclaration locale pour élargir sa portée si cela est sûr.
 -- | Le type annote la valeur de l'expression ; un 'let' interne peut donc sortir
@@ -1341,11 +1405,20 @@ floatLetWith
   -> BackendSemantics
   -> (BackendSemantics -> BackendSemantics)
   -> BackendSemantics
-floatLetWith = go
+floatLetWith = floatLetWithWeight 0
+
+floatLetWithWeight
+  :: Int
+  -> (Maybe Ident -> BackendSemantics -> (BackendSemantics -> BackendSemantics) -> BackendSemantics)
+  -> Maybe Ident
+  -> BackendSemantics
+  -> (BackendSemantics -> BackendSemantics)
+  -> BackendSemantics
+floatLetWithWeight outerWeight f0 ident0 binding0 k0 = go f0 ident0 binding0 k0
   where
   go f ident1 binding1 k1 = case binding1 of
-    SemLet ident2 binding2 k2 ->
-      go makeLet ident2 binding2 \nextBinding2 ->
+    SemLet ident2 w binding2 k2 ->
+      go (makeLetWithWeight (max outerWeight w)) ident2 binding2 \nextBinding2 ->
         go f ident1 (k2 nextBinding2) k1
     SemLetRec bindings k2 ->
       SemLetRec bindings \nextBindings ->
@@ -1922,10 +1995,10 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
                  && ( (Array.null tail && Array.any isSemLambdaArg args)
                         || (Array.null group && returnsRecord expr)
                     )
-                 && shouldInlineExternApp (Array.null group) qual analysis expr args
+                 && shouldInlineExternApp env (Array.null group) qual analysis expr args
              _ ->
                allowHeuristicInlining Release env qual
-                 && shouldInlineExternApp (Array.null group) qual analysis expr args
+                 && shouldInlineExternApp env (Array.null group) qual analysis expr args
          )
   , Just instantiated <- instantiateForValueCall expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
@@ -2006,6 +2079,9 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
         evalInstantiated body remTys =
           let base = eval (envForGroup env ref (InlineProp prop) group) body
           in foldl (evalTypeApp env) base remTys
+        evalInstantiatedWeighted w body remTys =
+          let base = eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) body
+          in foldl (evalTypeApp env) base remTys
         dir = case e.lookupDirective ref e.directives of
           Just dirs -> case Map.lookup (InlineProp prop) dirs of
             Just propDir -> Just propDir
@@ -2018,8 +2094,10 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
           [] ->
             case dir of
               Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
-              Just InlineAlways ->
-                map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
+              Just InlineAlways | withinDirectedBudget env analysis' [] ->
+                let w = nextInlineWeight env analysis' []
+                in map (\(Tuple b rem) -> evalInstantiatedWeighted w b rem) (instantiateFull Nothing)
+              Just InlineAlways -> Nothing
               Just (InlineArity _) -> Nothing
               _ | shouldInlineExternAccessor qual analysis' rawBody acc ->
                 map (\(Tuple b rem) -> evalInstantiated b rem) (instantiateFull Nothing)
@@ -2027,13 +2105,17 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
           [ ExternApp args ] ->
             case dir of
               Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
-              Just InlineAlways ->
-                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
-              Just (InlineArity n) | Array.length args >= n ->
-                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
+              Just InlineAlways | withinDirectedBudget env analysis' args ->
+                let w = nextInlineWeight env analysis' args
+                in map (\(Tuple b rem) -> evalApp env (evalInstantiatedWeighted w b rem) args) (instantiateFull (Just args))
+              Just InlineAlways -> Nothing
+              Just (InlineArity n) | Array.length args >= n && withinDirectedBudget env analysis' args ->
+                let w = nextInlineWeight env analysis' args
+                in map (\(Tuple b rem) -> evalApp env (evalInstantiatedWeighted w b rem) args) (instantiateFull (Just args))
               Just (InlineArity _) -> Nothing
-              _ | shouldInlineExternApp (Array.null group) qual analysis' rawBody args ->
-                map (\(Tuple b rem) -> evalApp env (evalInstantiated b rem) args) (instantiateFull (Just args))
+              _ | shouldInlineExternApp env (Array.null group) qual analysis' rawBody args ->
+                let w = nextInlineWeight env analysis' args
+                in map (\(Tuple b rem) -> evalApp env (evalInstantiatedWeighted w b rem) args) (instantiateFull (Just args))
               _ -> Nothing
           otherSpine ->
             let
@@ -2044,18 +2126,22 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
             in
               case dir of
                 Just InlineNever -> Just $ neutralSpine (NeutStop qual) spine
-                Just InlineAlways ->
-                  map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
-                Just (InlineArity n) | spineLeadingAppArity otherSpine >= n ->
-                  map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull mbArgs)
+                Just InlineAlways | withinDirectedBudget env analysis' leadingArgs ->
+                  let w = nextInlineWeight env analysis' leadingArgs
+                  in map (\(Tuple b rem) -> evalSpine env (evalInstantiatedWeighted w b rem) otherSpine) (instantiateFull mbArgs)
+                Just InlineAlways -> Nothing
+                Just (InlineArity n) | spineLeadingAppArity otherSpine >= n && withinDirectedBudget env analysis' leadingArgs ->
+                  let w = nextInlineWeight env analysis' leadingArgs
+                  in map (\(Tuple b rem) -> evalSpine env (evalInstantiatedWeighted w b rem) otherSpine) (instantiateFull mbArgs)
                 Just (InlineArity _) -> Nothing
                 _ | allowHeuristicInlining profile env qual ->
                   case Array.head (Array.filter isNotTypeApp otherSpine) of
                     Just (ExternApp args)
                       | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else args
                       , isDictProjectionSpine rawBody otherSpine
-                          || (shouldInlineExternApp (Array.null group) qual analysis' rawBody effectiveArgs && not (hasLocalRecFast analysis' rawBody)) ->
-                          map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull (Just args))
+                          || (shouldInlineExternApp env (Array.null group) qual analysis' rawBody effectiveArgs && not (hasLocalRecFast analysis' rawBody)) ->
+                          let w = nextInlineWeight env analysis' effectiveArgs
+                          in map (\(Tuple b rem) -> evalSpine env (evalInstantiatedWeighted w b rem) otherSpine) (instantiateFull (Just args))
                     Just (ExternAccessor _)
                       | shouldInlineExternAccessor qual analysis' rawBody acc ->
                           map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull Nothing)
@@ -2069,8 +2155,11 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
         case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ NeutStop qual
+          Just InlineAlways | withinDirectedBudget env analysis [] ->
+            let w = nextInlineWeight env analysis []
+            in Just $ eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr
           Just InlineAlways ->
-            Just $ eval (envForGroup env ref InlineRef group) expr
+            Nothing
           Just (InlineArity _) ->
             Nothing
           _ ->
@@ -2093,8 +2182,11 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
         case (dirs >>= Map.lookup (InlineProp prop)) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
+          Just InlineAlways | withinDirectedBudget env analysis [] ->
+            let w = nextInlineWeight env analysis []
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
+            Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
@@ -2110,11 +2202,15 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
         case dirs >>= Map.lookup (InlineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
+          Just InlineAlways | withinDirectedBudget env analysis args ->
+            let w = nextInlineWeight env analysis args
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
+            Nothing
           Just (InlineArity n)
-            | Array.length args >= n ->
-                Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
+            | Array.length args >= n && withinDirectedBudget env analysis args ->
+                let w = nextInlineWeight env analysis args
+                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
             | otherwise ->
                 Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
@@ -2131,73 +2227,84 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
         case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
+          Just InlineAlways | withinDirectedBudget env analysis args ->
+            let w = nextInlineWeight env analysis args
+            in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
           Just InlineAlways ->
-            Just $ evalApp env (eval (envForGroup env ref InlineRef group) expr) args
+            Nothing
           Just (InlineArity n)
-            | Array.length args >= n ->
-                Just $ evalApp env (eval (envForGroup env ref InlineRef group) expr) args
+            | Array.length args >= n && withinDirectedBudget env analysis args ->
+                let w = nextInlineWeight env analysis args
+                in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
             | otherwise ->
                 Nothing
-          _ | allowHeuristicInlining profile env qual && shouldInlineExternApp (Array.null group) qual analysis expr args ->
-            Just $ evalApp env (eval (envForGroup env ref InlineRef group) expr) args
+          _ | allowHeuristicInlining profile env qual && shouldInlineExternApp env (Array.null group) qual analysis expr args ->
+            let w = nextInlineWeight env analysis args
+            in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
           _ ->
             Nothing
       ExternCtor _ ct ty tag fields | Array.length fields == Array.length args ->
         Just $ NeutData qual ct ty tag $ Array.zip fields args
       _ ->
         Nothing
-  [ ExternApp _, ExternAccessor (GetProp prop) ] ->
+  [ ExternApp appArgs, ExternAccessor (GetProp prop) ] ->
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
         case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
+          Just InlineAlways | withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
         Nothing
-  [ ExternApp _, ExternAccessor (GetCtorField _ _ _ _ _ _), ExternAccessor (GetProp prop) ] ->
+  [ ExternApp appArgs, ExternAccessor (GetCtorField _ _ _ _ _ _), ExternAccessor (GetProp prop) ] ->
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
         case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
+          Just InlineAlways | withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
         Nothing
-  [ ExternApp _, ExternAccessor (GetCtorField _ _ _ _ _ _), ExternAccessor (GetProp prop), ExternApp args2 ] ->
+  [ ExternApp appArgs, ExternAccessor (GetCtorField _ _ _ _ _ _), ExternAccessor (GetProp prop), ExternApp args2 ] ->
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
         case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
-          Just (InlineArity n) | Array.length args2 >= n ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
+          Just InlineAlways | withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+          Just (InlineArity n) | Array.length args2 >= n && withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
         Nothing
-  [ ExternApp _, ExternAccessor (GetProp prop), ExternApp args2 ] ->
+  [ ExternApp appArgs, ExternAccessor (GetProp prop), ExternApp args2 ] ->
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
         case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
-          Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
-          Just (InlineArity n) | Array.length args2 >= n ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
+          Just InlineAlways | withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+          Just (InlineArity n) | Array.length args2 >= n && withinDirectedBudget env analysis appArgs ->
+            let w = nextInlineWeight env analysis appArgs
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
@@ -2207,30 +2314,41 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
       ExternExpr group expr -> do
         let ref = EvalExtern qual
         let dirs = e.lookupDirective ref e.directives
+        let leading = spineLeadingAppArgs tail
         case dirs >>= Map.lookup (InlineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
+          Just InlineAlways | withinDirectedBudget env analysis leading ->
+            let w = nextInlineWeight env analysis leading
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
-          Just (InlineArity n) | spineLeadingAppArity tail >= n ->
-            Just $ evalSpine env (eval (envForGroup env ref (InlineProp prop) group) expr) spine
+            Nothing
+          Just (InlineArity n) | spineLeadingAppArity tail >= n && withinDirectedBudget env analysis leading ->
+            let w = nextInlineWeight env analysis leading
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+          Just (InlineArity _) ->
+            Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
               Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
             _ -> Nothing
       _ -> Nothing
   _
-    | Just { prop, tail: tail2 } <- matchAppliedProp (Array.filter isNotTypeApp spine) ->
+    | filteredSpine <- Array.filter isNotTypeApp spine
+    , Just { prop, tail: tail2 } <- matchAppliedProp filteredSpine ->
         case impl of
           ExternExpr group fn -> do
             let ref = EvalExtern qual
+            let leading = spineLeadingAppArgs filteredSpine
             case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
               Just InlineNever ->
                 Just $ neutralSpine (NeutStop qual) spine
-              Just InlineAlways ->
-                Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
-              Just (InlineArity n) | spineLeadingAppArity tail2 >= n ->
-                Just $ evalSpine env (eval (envForGroup env ref (InlineSpineProp prop) group) fn) spine
+              Just InlineAlways | withinDirectedBudget env analysis leading ->
+                let w = nextInlineWeight env analysis leading
+                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+              Just (InlineArity n) | spineLeadingAppArity tail2 >= n && withinDirectedBudget env analysis leading ->
+                let w = nextInlineWeight env analysis leading
+                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
               _ -> Nothing
           _ -> Nothing
   _ | nonTypeSpine <- Array.filter isNotTypeApp spine
@@ -2238,20 +2356,26 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
+        let leading = spineLeadingAppArgs nonTypeSpine
         case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
+          Just InlineAlways | withinDirectedBudget env analysis leading ->
+            let w = nextInlineWeight env analysis leading
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           Just InlineAlways ->
-            Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
-          Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n ->
-            Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+            Nothing
+          Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n && withinDirectedBudget env analysis leading ->
+            let w = nextInlineWeight env analysis leading
+            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           Just (InlineArity _) -> Nothing
           _
             | Array.all (not <<< isRealTypeApp) spine
             , allowHeuristicInlining profile env qual
-            , shouldInlineExternApp (Array.null group) qual analysis expr (spineLeadingAppArgs nonTypeSpine)
+            , shouldInlineExternApp env (Array.null group) qual analysis expr leading
             , not (hasLocalRecFast analysis expr) ->
-              Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+              let w = nextInlineWeight env analysis leading
+              in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           _ -> Nothing
       _ -> Nothing
   _ ->
@@ -2316,7 +2440,7 @@ shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
         | Map.size dirs == 1 && Map.lookup (InlineProp "$gopurs$devOpaque") dirs == Just InlineNever ->
             heuristicCanReduce valSpine
         | otherwise ->
-            true
+            withinDirectedBudget env analysis (spineLeadingAppArgs valSpine)
       Nothing ->
         heuristicCanReduce valSpine
   where
@@ -2330,7 +2454,7 @@ shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
         _ -> allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr
     valApps
       | Just { head: ExternApp _ } <- Array.uncons valApps ->
-          allowHeuristicInlining profile env qual && shouldInlineExternApp isNonRec qual analysis expr (spineLeadingAppArgs valApps)
+          allowHeuristicInlining profile env qual && shouldInlineExternApp env isNonRec qual analysis expr (spineLeadingAppArgs valApps)
     _ ->
       false
 
@@ -2569,7 +2693,7 @@ quote = go
     SemTypeApp ty a ->
       build ctx $ Syn.TypeApp (go ctx a) ty
     -- Block constructors
-    SemLet ident binding k -> do
+    SemLet ident _ binding k -> do
       let Tuple level ctx' = nextLevel ctx
       let body = quote ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
       let BackendAnalysis s2 = analysisOf body
@@ -2614,7 +2738,7 @@ quote = go
           go ctx $ neutralSpine (NeutVar qual) sp
         EvalLocal ident lvl ->
           go ctx $ neutralSpine (NeutLocal ident lvl) sp
-    SemLam ident k -> do
+    SemLam ident _ k -> do
       let Tuple level ctx' = nextLevel ctx
       build ctx $ Abs (NonEmptyArray.singleton (Tuple ident level)) $ quote (purely ctx') $ k $ NeutLocal ident level
     SemMkFn pro -> do
@@ -3101,25 +3225,140 @@ shouldInlineLet level a b = do
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
         || (isAbs a && (total == 1 || Map.isEmpty s1.usages || s1.size < 16))
+        || (isCheapPartialApp a && total == 1)
         || (isKnownEffect a && total == 1)
+
+-- | True for an unsaturated partial application whose head and arguments do no
+-- | work when evaluated (only trivial/known-size values, lambdas, or nested
+-- | cheap partial applications). Like `isAbs`, single-use inlining across a
+-- | closure boundary saturates composed calls without sinking real work.
+isCheapPartialApp :: BackendExpr -> Boolean
+isCheapPartialApp expr = case untypedExpr expr of
+  ExprSyntax (BackendAnalysis s) (App hd tl)
+    | not (Array.null s.args) ->
+        isCheapOperand hd && NonEmptyArray.all isCheapOperand tl
+  _ -> false
+  where
+  isCheapOperand e =
+    let BackendAnalysis se = analysisOf e
+    in se.complexity <= KnownSize || isAbs e || isCheapPartialApp e
 
 -- | Décide s'il faut inliner une référence externe en se basant sur son heuristique de taille et d'usage.
 shouldInlineExternReference :: Qualified Ident -> BackendAnalysis -> NeutralExpr -> Boolean
 shouldInlineExternReference _ (BackendAnalysis s) _ =
   s.complexity <= Deref && s.size < 16
 
+-- | Cap chained expansions of non-tiny (`size >= 24`) `InlineAlways` / `InlineArity`
+-- | directives (e.g. synthesized `RowToList` / `Generic` / `Variant` dictionary
+-- | instances) so small/medium chains inline completely while 20-40 field chains
+-- | stop cleanly before blowing up codegen.
+withinDirectedBudget :: Env -> BackendAnalysis -> Spine BackendSemantics -> Boolean
+withinDirectedBudget (Env e) (BackendAnalysis s) args =
+  s.size < 24
+    || ( e.inlineWeight + s.size <= maxHeuristicInlineWeight
+           && argsInlineWeight (maxHeuristicInlineWeight - s.size) args + s.size <= maxHeuristicInlineWeight
+       )
+
+-- | Cap cumulative AST weight across chained heuristic dict/record/lambda
+-- | inlinings (e.g. 40-field RowToList instances) so small/medium chains inline
+-- | completely while massive chains stop cleanly before blowing up codegen.
+maxHeuristicInlineWeight :: Int
+maxHeuristicInlineWeight = 1200
+
+withInlineWeight :: Int -> Env -> Env
+withInlineWeight w (Env e) = Env (e { inlineWeight = w })
+
+nextInlineWeight :: Env -> BackendAnalysis -> Spine BackendSemantics -> Int
+nextInlineWeight (Env e) (BackendAnalysis s) args =
+  let
+    argsW = argsInlineWeight (maxHeuristicInlineWeight + 1) args
+  in
+    min (maxHeuristicInlineWeight + 1) (max e.inlineWeight argsW + s.size)
+
+argsInlineWeight :: Int -> Spine BackendSemantics -> Int
+argsInlineWeight limit args = loop 0 0
+  where
+  n = Array.length args
+  loop i acc
+    | i >= n || acc > limit = acc
+    | otherwise = case Array.index args i of
+        Nothing -> acc
+        Just arg -> loop (i + 1) (semInlineWeight limit acc arg)
+
+semInlineWeight :: Int -> Int -> BackendSemantics -> Int
+semInlineWeight limit = go 0
+  where
+  go depth acc sem
+    | acc > limit || depth > 24 = acc
+    | otherwise = case sem of
+        SemTyped _ inner -> go depth acc inner
+        SemTypeApp _ inner -> go depth acc inner
+        SemLam _ w _ -> acc + w
+        SemLet _ w binding _ ->
+          let acc' = acc + w
+          in if acc' > limit then acc' else max acc' (go (depth + 1) acc binding)
+        NeutLit (LitRecord props) -> goProps (depth + 1) acc props
+        NeutData _ _ _ _ fields -> goFields (depth + 1) acc fields
+        NeutApp fn appArgs -> goArray (depth + 1) (go (depth + 1) acc fn) appArgs
+        SemRef ref sp lazySem
+          | Array.all (not <<< isNotTypeApp) sp -> case ref of
+              EvalLocal _ _ -> go (depth + 1) acc (force lazySem)
+              EvalExtern _ -> acc
+          | otherwise -> goSpine (depth + 1) acc sp
+        _ -> acc
+
+  goArray depth acc0 xs = loop 0 acc0
+    where
+    n = Array.length xs
+    loop i acc
+      | i >= n || acc > limit = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> loop (i + 1) (go depth acc x)
+
+  goProps depth acc0 xs = loop 0 acc0
+    where
+    n = Array.length xs
+    loop i acc
+      | i >= n || acc > limit = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just (Prop _ v) -> loop (i + 1) (go depth acc v)
+
+  goFields depth acc0 xs = loop 0 acc0
+    where
+    n = Array.length xs
+    loop i acc
+      | i >= n || acc > limit = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just (Tuple _ v) -> loop (i + 1) (go depth acc v)
+
+  goSpine depth acc0 sp = loop 0 acc0
+    where
+    n = Array.length sp
+    loop i acc
+      | i >= n || acc > limit = acc
+      | otherwise = case Array.index sp i of
+          Nothing -> acc
+          Just (ExternApp appArgs) -> loop (i + 1) (goArray depth acc appArgs)
+          Just _ -> loop (i + 1) acc
+
 -- | Décide s'il faut inliner l'application d'une fonction externe en analysant le coût et le contexte de l'application.
-shouldInlineExternApp :: Boolean -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Spine BackendSemantics -> Boolean
-shouldInlineExternApp isNonRec _ an@(BackendAnalysis s) body args =
+shouldInlineExternApp :: Env -> Boolean -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Spine BackendSemantics -> Boolean
+shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
   (s.complexity <= Deref && s.size < 16)
     || (Map.isEmpty s.usages && not s.externs && s.size < 64)
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
     || (delayed && or (Array.zipWith shouldInlineExternAppArg s.args args) && s.size < 16)
-    || (isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
-    || (isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
-    || (isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRecFast an body))
+    || (withinBudget && isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
+    || (withinBudget && isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
+    || (withinBudget && isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRecFast an body))
   where
   delayed = Array.length s.args > 0
+  withinBudget =
+    e.inlineWeight + s.size <= maxHeuristicInlineWeight
+      && argsInlineWeight (maxHeuristicInlineWeight - s.size) args + s.size <= maxHeuristicInlineWeight
 
 returnsRecord :: NeutralExpr -> Boolean
 returnsRecord (NeutralExpr syn) = case syn of
@@ -3196,7 +3435,7 @@ hasLocalRec (NeutralExpr syn) = case syn of
 -- | Analyse un argument d'application externe pour déterminer son impact sur la décision d'inlining.
 shouldInlineExternAppArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternAppArg (Usage u) = unwrapSemTyped >>> case _ of
-  SemLam _ _ -> u.captured <= CaptureBranch && u.total > 0 && u.call == u.total
+  SemLam _ _ _ -> u.captured <= CaptureBranch && u.total > 0 && u.call == u.total
   _ -> false
 
 -- | Inline small non-recursive higher-order combinators applied to a known
@@ -3204,7 +3443,7 @@ shouldInlineExternAppArg (Usage u) = unwrapSemTyped >>> case _ of
 shouldInlineExternSingleLambdaArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternSingleLambdaArg (Usage u) = unwrapSemTyped >>> case _ of
   SemTypeApp _ inner -> shouldInlineExternSingleLambdaArg (Usage u) inner
-  SemLam _ _ -> u.total == 1
+  SemLam _ _ _ -> u.total == 1
   _ -> false
 
 -- | Inline small combinators applied to a known record/dictionary/constructor
@@ -3541,7 +3780,7 @@ evalMkFn env n sem
   | n == 0 = MkFnApplied sem
   | otherwise =
       case unwrapSemTyped sem of
-        SemLam ident k -> do
+        SemLam ident _ k -> do
           MkFnNext ident (evalMkFn env (n - 1) <<< k)
         _ ->
           MkFnNext Nothing \nextArg -> do
@@ -3555,7 +3794,7 @@ mkUncurriedAppRewrite env hd = go []
   go acc n
     | n == 0 = evalUncurriedApp env hd acc
     | otherwise =
-        SemLam Nothing \arg ->
+        SemLam Nothing 0 \arg ->
           go (Array.snoc acc arg) (n - 1)
 
 -- | Construit une fonction décurryfiée (MkFn) à partir d'une liste d'arguments extraits.
@@ -3593,7 +3832,7 @@ unwrapSemTyped = case _ of
 
 isDeadEliminableSem :: BackendSemantics -> Boolean
 isDeadEliminableSem = unwrapSemTyped >>> case _ of
-  SemLam _ _ -> true
+  SemLam _ _ _ -> true
   SemMkFn _ -> true
   SemMkEffectFn _ -> true
   SemEffectBind _ _ _ -> true

@@ -16,6 +16,25 @@ export const hashString = (str) => {
     return (hash >>> 0).toString();
 };
 
+export const hashStringWithSuffix = (str) => (suffix) => hashString(str + suffix);
+
+export const newStringBuilderImpl = () => ({ parts: [] });
+
+export const newCompactBuilderImpl = () => ({ parts: [] });
+
+export const pushStringBuilderImpl = (builder) => (chunk) => {
+    builder.parts.push(chunk);
+    return builder;
+};
+
+export const finishStringBuilderImpl = (builder) => builder.parts.join("");
+
+export const finishCompactSpecKeyImpl = (builder) => {
+    const raw = builder.parts.join("");
+    if (raw.length <= 192) return raw;
+    return "#k_" + hashString(raw) + "_" + hashString(raw + "#2") + "_" + hashString(raw + "#3");
+};
+
 let cachedScanDirs = null;
 
 function getScanDirs(mbFfiDir, extraSpagoDirs) {

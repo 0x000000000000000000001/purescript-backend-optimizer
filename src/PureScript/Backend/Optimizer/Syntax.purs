@@ -2,14 +2,16 @@ module PureScript.Backend.Optimizer.Syntax where
 
 import Prelude
 
+import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
+import Data.Array.NonEmpty as NEA
 import Data.Foldable as Foldable
 import Data.Generic.Rep (class Generic)
 import Data.Maybe (Maybe)
 import Data.Newtype (class Newtype)
 import Data.Traversable (class Foldable, class Traversable, foldMap, sequenceDefault, traverse)
-import Data.Tuple (Tuple)
-import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType, Ident, Literal(..), Prop, ProperName, Qualified)
+import Data.Tuple (Tuple(..))
+import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType, Ident, Literal(..), Prop(..), ProperName, Qualified)
 
 data BackendSyntax a
   -- | Reference to a global value or function (defined at the module level or imported).
@@ -536,5 +538,80 @@ derive instance Generic (BackendOperator a) _
 derive instance Generic BackendOperator1 _
 derive instance Generic BackendOperator2 _
 derive instance Generic BackendOperatorNum _
+
+-- | Direct short-circuiting predicate checks over immediate syntax children.
+-- | Avoids `Data.Foldable.any`/`all` (`alaF Disj/Conj foldMap`), which neither
+-- | short-circuit nor avoid per-node newtype/dictionary allocations.
+anySyntaxChild :: forall a. (a -> Boolean) -> BackendSyntax a -> Boolean
+anySyntaxChild pred = case _ of
+  Var _ -> false
+  Local _ _ -> false
+  Lit lit -> case lit of
+    LitArray as -> Array.any pred as
+    LitRecord ps -> Array.any (\(Prop _ v) -> pred v) ps
+    _ -> false
+  App a bs -> pred a || Array.any pred (NEA.toArray bs)
+  TypeApp a _ -> pred a
+  Abs _ b -> pred b
+  UncurriedApp a bs -> pred a || Array.any pred bs
+  UncurriedAbs _ b -> pred b
+  UncurriedEffectApp a bs -> pred a || Array.any pred bs
+  UncurriedEffectAbs _ b -> pred b
+  Accessor a _ -> pred a
+  Update a bs -> pred a || Array.any (\(Prop _ v) -> pred v) bs
+  LetRec _ as b -> Array.any (\(Tuple _ v) -> pred v) (NEA.toArray as) || pred b
+  Let _ _ b c -> pred b || pred c
+  EffectBind _ _ b c -> pred b || pred c
+  EffectPure a -> pred a
+  EffectDefer a -> pred a
+  Branch as b -> Array.any (\(Pair c v) -> pred c || pred v) (NEA.toArray as) || pred b
+  PrimOp op -> case op of
+    Op1 _ a -> pred a
+    Op2 _ a b -> pred a || pred b
+  PrimEffect eff -> case eff of
+    EffectRefNew a -> pred a
+    EffectRefRead a -> pred a
+    EffectRefWrite a b -> pred a || pred b
+  PrimUndefined -> false
+  CtorSaturated _ _ _ _ es -> Array.any (\(Tuple _ v) -> pred v) es
+  CtorDef _ _ _ _ -> false
+  Fail _ -> false
+  Typed _ a -> pred a
+
+allSyntaxChild :: forall a. (a -> Boolean) -> BackendSyntax a -> Boolean
+allSyntaxChild pred = case _ of
+  Var _ -> true
+  Local _ _ -> true
+  Lit lit -> case lit of
+    LitArray as -> Array.all pred as
+    LitRecord ps -> Array.all (\(Prop _ v) -> pred v) ps
+    _ -> true
+  App a bs -> pred a && Array.all pred (NEA.toArray bs)
+  TypeApp a _ -> pred a
+  Abs _ b -> pred b
+  UncurriedApp a bs -> pred a && Array.all pred bs
+  UncurriedAbs _ b -> pred b
+  UncurriedEffectApp a bs -> pred a && Array.all pred bs
+  UncurriedEffectAbs _ b -> pred b
+  Accessor a _ -> pred a
+  Update a bs -> pred a && Array.all (\(Prop _ v) -> pred v) bs
+  LetRec _ as b -> Array.all (\(Tuple _ v) -> pred v) (NEA.toArray as) && pred b
+  Let _ _ b c -> pred b && pred c
+  EffectBind _ _ b c -> pred b && pred c
+  EffectPure a -> pred a
+  EffectDefer a -> pred a
+  Branch as b -> Array.all (\(Pair c v) -> pred c && pred v) (NEA.toArray as) && pred b
+  PrimOp op -> case op of
+    Op1 _ a -> pred a
+    Op2 _ a b -> pred a && pred b
+  PrimEffect eff -> case eff of
+    EffectRefNew a -> pred a
+    EffectRefRead a -> pred a
+    EffectRefWrite a b -> pred a && pred b
+  PrimUndefined -> true
+  CtorSaturated _ _ _ _ es -> Array.all (\(Tuple _ v) -> pred v) es
+  CtorDef _ _ _ _ -> true
+  Fail _ -> true
+  Typed _ a -> pred a
 derive instance Generic BackendOperatorOrd _
 derive instance Generic (BackendEffect a) _

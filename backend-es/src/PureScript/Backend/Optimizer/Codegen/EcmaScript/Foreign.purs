@@ -217,7 +217,7 @@ foreign_object_st_delete = Tuple (qualified "Foreign.Object.ST" "delete") go
     [ ExternApp [ a ] ] ->
       Just $
         makeLet Nothing a \a' ->
-          SemLam Nothing \b ->
+          SemLam Nothing 0 \b ->
             makeEffectBind Nothing (evalApp env (NeutStop qual) [ a', b ]) \_ ->
               SemEffectPure b
     _ ->
@@ -231,7 +231,7 @@ foreign_object_st_poke = Tuple (qualified "Foreign.Object.ST" "poke") go
       Just $
         makeLet Nothing a \a' ->
           makeLet Nothing b \b' ->
-            SemLam Nothing \c ->
+            SemLam Nothing 0 \c ->
               makeEffectBind Nothing (evalApp env (NeutStop qual) [ a', b', c ]) \_ ->
                 SemEffectPure c
     _ ->
@@ -242,34 +242,34 @@ foreign_object_st_unsafe_unsafeFreeze = Tuple (qualified "Foreign.Object.ST.Unsa
 
 forRangeLoop :: ForeignEval
 forRangeLoop env qual = case _ of
-  [ ExternApp [ a, b, SemLam ident c ] ] ->
+  [ ExternApp [ a, b, SemLam ident w c ] ] ->
     Just $
       makeLet Nothing a \a' ->
         makeLet Nothing b \b' ->
           SemEffectDefer $ evalApp env (NeutStop qual)
-            [ a', b', SemLam ident (SemEffectDefer <<< c) ]
+            [ a', b', SemLam ident w (SemEffectDefer <<< c) ]
   [ ExternApp [ a, b, c ] ] ->
     Just $
       makeLet Nothing a \a' ->
         makeLet Nothing b \b' ->
           makeLet Nothing c \c' ->
             SemEffectDefer $ evalApp env (NeutStop qual)
-              [ a', b', SemLam Nothing (SemEffectDefer <<< evalApp env c' <<< pure) ]
+              [ a', b', SemLam Nothing 0 (SemEffectDefer <<< evalApp env c' <<< pure) ]
   _ ->
     Nothing
 
 foreachLoop :: ForeignEval
 foreachLoop env qual = case _ of
-  [ ExternApp [ a, SemLam ident b ] ] ->
+  [ ExternApp [ a, SemLam ident w b ] ] ->
     Just $ makeLet Nothing a \a' ->
       SemEffectDefer $ evalApp env (NeutStop qual)
-        [ a', SemLam ident (SemEffectDefer <<< b) ]
+        [ a', SemLam ident w (SemEffectDefer <<< b) ]
   [ ExternApp [ a, b ] ] ->
     Just $
       makeLet Nothing a \a' ->
         makeLet Nothing b \b' ->
           SemEffectDefer $ evalApp env (NeutStop qual)
-            [ a', SemLam Nothing (SemEffectDefer <<< evalApp env b' <<< pure) ]
+            [ a', SemLam Nothing 0 (SemEffectDefer <<< evalApp env b' <<< pure) ]
   _ ->
     Nothing
 
