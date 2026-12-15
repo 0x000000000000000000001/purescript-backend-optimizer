@@ -711,14 +711,6 @@ snocApp prev next = case Array.last prev of
     Array.snoc prev (ExternApp [ next ])
 
 -- | Évalue l'application d'une fonction à ses arguments (l'épine). Gère la beta-réduction si la fonction est une abstraction connue.
--- | Float `SemLet` wrappers (e.g. local dictionary/lambda bindings) out of
--- | `SemRef` arguments so extern-app heuristics see the underlying record/lambda.
-hasLeadingSemLet :: BackendSemantics -> Boolean
-hasLeadingSemLet = case _ of
-  SemLet _ _ _ _ -> true
-  SemTyped _ inner -> hasLeadingSemLet inner
-  _ -> false
-
 withArrayArgsWeight :: Env -> Array BackendSemantics -> Env
 withArrayArgsWeight env@(Env e) args =
   let
@@ -770,15 +762,6 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
           nextTy = mbTy >>= consumeApplicationType 1
         in
           go nextTy env' (k nextArg) args
-    SemRef ref sp sem, List.Cons arg args
-      | Array.all (not <<< isNotTypeApp) sp
-      , hasLeadingSemLet arg ->
-          floatLet arg \arg' ->
-            let
-              nextTy = mbTy >>= consumeApplicationType 1
-              callEnv = withListArgsWeight env' args
-            in
-              go nextTy env' (evalRef callEnv ref sp (ExternApp [ arg' ]) sem) args
     SemRef ref sp sem, List.Cons arg args ->
       let
         nextTy = mbTy >>= consumeApplicationType 1
@@ -2314,7 +2297,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                     Just (ExternApp args)
                       | effectiveArgs <- if Array.all isNotTypeApp otherSpine then leadingArgs else args
                       , isDictProjectionSpine rawBody otherSpine
-                          || (shouldInlineExternApp env (Array.null group) qual analysis' rawBody effectiveArgs && not (hasLocalRecFast analysis' rawBody)) ->
+                          || shouldInlineExternApp env (Array.null group) qual analysis' rawBody effectiveArgs ->
                           let w = nextInlineWeight env analysis' effectiveArgs
                           in map (\(Tuple b rem) -> evalSpine env (evalInstantiatedWeighted w b rem) otherSpine) (instantiateFull (Just args))
                     Just (ExternAccessor _)
@@ -2547,8 +2530,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
           _
             | Array.all (not <<< isRealTypeApp) spine
             , allowHeuristicInlining profile env qual
-            , shouldInlineExternApp env (Array.null group) qual analysis expr leading
-            , not (hasLocalRecFast analysis expr) ->
+            , shouldInlineExternApp env (Array.null group) qual analysis expr leading ->
               let w = nextInlineWeight env analysis leading
               in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           _ -> Nothing

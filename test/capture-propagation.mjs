@@ -293,3 +293,119 @@ test("isCheapPartialApp inlines single-use unsaturated pure stdlib foreign parti
   assert.equal(Mono.isPureConstructorOrNewtype(tcBind), true);
   assert.equal(Mono.isPureConstructorOrNewtype(userIdBind), false);
 });
+
+test("evalApp does not float leading SemLet out of SemRef arguments across types", () => {
+  const decls = [];
+  const foreign = [];
+  for (const { name, ty } of payloadTypes) {
+    const mk = `mkInner${name}`;
+    const wrap = `wrapInner${name}`;
+    const runner = `runScoped${name}`;
+    foreign.push(mk, wrap, runner);
+    const argExpr = letBind(
+      ty,
+      "scoped",
+      app(ty, v(new C.Func([C.Int.value], ty), "Test.CapturePropagation", mk), new C.ExprLit(ann(C.Int.value), new C.LitInt(1))),
+      app(ty, v(new C.Func([ty], ty), "Test.CapturePropagation", wrap), v(ty, null, "scoped")),
+    );
+    const body = app(ty, v(new C.Func([ty], ty), "Test.CapturePropagation", runner), argExpr);
+    decls.push(new C.NonRec(new C.Binding(ann(ty), `keepScoped${name}`, body)));
+  }
+  const result = optimizeModule(decls, foreign);
+  for (const { name } of payloadTypes) {
+    let expr = result.get(`keepScoped${name}`);
+    assert.ok(expr, `missing keepScoped${name}`);
+    while (expr instanceof Syn.Typed) expr = expr.value1;
+    assert.ok(
+      expr instanceof Syn.App,
+      `keepScoped${name}: outer call to runScoped${name} must remain outermost (leading SemLet must not float above SemRef)`,
+    );
+    let head = expr.value0;
+    while (head instanceof Syn.Typed) head = head.value1;
+    assert.ok(head instanceof Syn.Var && head.value0?.value1 === `runScoped${name}`);
+  }
+});
+
+test("multi-app spine heuristics defer local-rec gating to shouldInlineExternApp", () => {
+  const intToInt = new C.Func([C.Int.value], C.Int.value);
+  const twoInt = new C.Func([C.Int.value, C.Int.value], C.Int.value);
+  // Small self-contained (Map.isEmpty usages, not externs, size < 64) 2-arg helper with a local LetRec.
+  const loopBody = new C.ExprAbs(
+    ann(intToInt),
+    "i",
+    app(C.Int.value, v(intToInt, null, "go"), v(C.Int.value, null, "i")),
+  );
+  const smallRecBody = new C.ExprAbs(
+    ann(twoInt),
+    "a",
+    new C.ExprAbs(
+      ann(intToInt),
+      "b",
+      new C.ExprLet(
+        ann(C.Int.value),
+        [new C.Rec([new C.Binding(ann(intToInt), "go", loopBody)])],
+        app(C.Int.value, v(intToInt, null, "go"), v(C.Int.value, null, "b")),
+      ),
+    ),
+  );
+  // Larger non-tiny (externs = true, size >= 16) helper with a local LetRec taking a record dict:
+  // shouldInlineExternApp's larger-budget dict rule must still reject it via hasLocalRecFast.
+  const recTy = new C.Record(new C.Row([new T.Tuple("f", intToInt)], nothing));
+  const bigFnTy = new C.Func([recTy, C.Int.value], C.Int.value);
+  const extCall = (x) => app(C.Int.value, v(intToInt, "Test.CapturePropagation", "extWork"), x);
+  const bigLoopBody = new C.ExprAbs(
+    ann(intToInt),
+    "i",
+    extCall(extCall(extCall(extCall(extCall(app(C.Int.value, new C.ExprAccessor(ann(intToInt), v(recTy, null, "d"), "f"), app(C.Int.value, v(intToInt, null, "go"), v(C.Int.value, null, "i")))))))),
+  );
+  const bigRecBody = new C.ExprAbs(
+    ann(bigFnTy),
+    "d",
+    new C.ExprAbs(
+      ann(intToInt),
+      "x",
+      new C.ExprLet(
+        ann(C.Int.value),
+        [new C.Rec([new C.Binding(ann(intToInt), "go", bigLoopBody)])],
+        app(C.Int.value, v(intToInt, null, "go"), v(C.Int.value, null, "x")),
+      ),
+    ),
+  );
+  const dictLit = new C.ExprLit(
+    ann(recTy),
+    new C.LitRecord([new C.Prop("f", new C.ExprAbs(ann(intToInt), "z", v(C.Int.value, null, "z")))]),
+  );
+  const result = optimizeModule(
+    [
+      new C.NonRec(new C.Binding(ann(twoInt), "smallRecHelper", smallRecBody)),
+      new C.NonRec(new C.Binding(ann(bigFnTy), "bigRecHelper", bigRecBody)),
+      new C.NonRec(
+        new C.Binding(
+          ann(C.Int.value),
+          "callSmall",
+          app(
+            C.Int.value,
+            app(intToInt, v(twoInt, "Test.CapturePropagation", "smallRecHelper"), new C.ExprLit(ann(C.Int.value), new C.LitInt(1))),
+            new C.ExprLit(ann(C.Int.value), new C.LitInt(2)),
+          ),
+        ),
+      ),
+      new C.NonRec(
+        new C.Binding(
+          ann(C.Int.value),
+          "callBig",
+          app(
+            C.Int.value,
+            app(intToInt, v(bigFnTy, "Test.CapturePropagation", "bigRecHelper"), dictLit),
+            new C.ExprLit(ann(C.Int.value), new C.LitInt(3)),
+          ),
+        ),
+      ),
+    ],
+    ["extWork"],
+  );
+  const smallCounts = countVarCalls(result.get("callSmall"), "smallRecHelper");
+  assert.equal(smallCounts.outside + smallCounts.insideAbs, 0, "small self-contained local-rec helper should inline across curried multi-app spine");
+  const bigCounts = countVarCalls(result.get("callBig"), "bigRecHelper");
+  assert.equal(bigCounts.outside + bigCounts.insideAbs, 1, "larger external local-rec dict helper must not inline");
+});
