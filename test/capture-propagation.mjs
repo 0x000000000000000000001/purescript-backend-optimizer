@@ -409,3 +409,109 @@ test("multi-app spine heuristics defer local-rec gating to shouldInlineExternApp
   const bigCounts = countVarCalls(result.get("callBig"), "bigRecHelper");
   assert.equal(bigCounts.outside + bigCounts.insideAbs, 1, "larger external local-rec dict helper must not inline");
 });
+
+test("shouldInlineLet preserves shared closure identity for multi-use value callbacks while still inlining call-only lambdas", () => {
+  const countAbsNodes = (node) => {
+    if (!node || typeof node !== "object") return 0;
+    let total = 0;
+    if (
+      node instanceof Syn.Abs ||
+      node instanceof Syn.UncurriedAbs ||
+      node instanceof Syn.UncurriedEffectAbs ||
+      node instanceof Syn.EffectDefer
+    ) {
+      total += 1;
+    }
+    for (const value of Object.values(node)) {
+      if (Array.isArray(value)) {
+        for (const item of value) total += countAbsNodes(item);
+      } else if (value && typeof value === "object") {
+        total += countAbsNodes(value);
+      }
+    }
+    return total;
+  };
+
+  const decls = [];
+  const foreign = [];
+  for (const { name, ty } of payloadTypes) {
+    const fnTy = new C.Func([ty], ty);
+    const useVal = `useVal${name}`;
+    const reg = `register${name}`;
+    const unreg = `unregister${name}`;
+    const pair = `pair${name}`;
+    foreign.push(useVal, reg, unreg, pair);
+    const cbLam = new C.ExprAbs(
+      ann(fnTy),
+      "x",
+      app(
+        ty,
+        app(fnTy, v(new C.Func([ty, ty], ty), "Test.CapturePropagation", useVal), v(ty, null, "env")),
+        v(ty, null, "x"),
+      ),
+    );
+    // Multi-use value callback (total = 2, call = 0): must NOT duplicate closure.
+    const sharedBody = new C.ExprAbs(
+      ann(new C.Func([ty], ty)),
+      "env",
+      letBind(
+        ty,
+        "cb",
+        cbLam,
+        app(
+          ty,
+          app(
+            new C.Func([ty], ty),
+            v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
+            app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", reg), v(fnTy, null, "cb")),
+          ),
+          app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", unreg), v(fnTy, null, "cb")),
+        ),
+      ),
+    );
+    // Multi-use call-only lambda (total = 2, call = 2, size < 16): MUST still inline and beta-reduce.
+    const calledBody = new C.ExprAbs(
+      ann(new C.Func([ty], ty)),
+      "env",
+      letBind(
+        ty,
+        "step",
+        cbLam,
+        app(
+          ty,
+          app(
+            new C.Func([ty], ty),
+            v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
+            app(ty, v(fnTy, null, "step"), v(ty, null, "env")),
+          ),
+          app(ty, v(fnTy, null, "step"), v(ty, null, "env")),
+        ),
+      ),
+    );
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `sharedCb${name}`, sharedBody)));
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `calledLam${name}`, calledBody)));
+  }
+
+  const result = optimizeModule(decls, foreign);
+  for (const { name } of payloadTypes) {
+    let shared = result.get(`sharedCb${name}`);
+    assert.ok(shared, `missing sharedCb${name}`);
+    while (shared instanceof Syn.Typed) shared = shared.value1;
+    assert.ok(shared instanceof Syn.Abs);
+    assert.equal(
+      countAbsNodes(shared.value1),
+      1,
+      `sharedCb${name}: multi-use value-passed closure must be allocated once (preserving identity), not duplicated`,
+    );
+
+    let called = result.get(`calledLam${name}`);
+    assert.ok(called, `missing calledLam${name}`);
+    while (called instanceof Syn.Typed) called = called.value1;
+    assert.ok(called instanceof Syn.Abs);
+    assert.equal(
+      countAbsNodes(called.value1),
+      0,
+      `calledLam${name}: call-only small lambda (call == total) must still inline and beta-reduce`,
+    );
+  }
+});

@@ -3436,7 +3436,7 @@ shouldInlineLet (Ctx { lookupExtern }) level a b = do
         || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5)
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
-        || (isAbs a && (total == 1 || Map.isEmpty s1.usages || s1.size < 16))
+        || (isAbs a && (total == 1 || (call == total && (Map.isEmpty s1.usages || s1.size < 16))))
         || (isCheapPartialApp a && total == 1)
         || (isKnownEffect a && total == 1)
 
