@@ -29,7 +29,7 @@ const v = (type, owner, ident) => new C.ExprVar(ann(type), new C.Qualified(owner
 const letBind = (type, ident, rhs, body) =>
   new C.ExprLet(ann(type), [new C.NonRec(new C.Binding(ann(type), ident, rhs))], body);
 
-function optimizeModule(decls, foreign = []) {
+function optimizeModule(decls, foreign = [], foreignSemantics = M.empty) {
   const mod = new C.Module({
     name: "Test.CapturePropagation",
     path: "src/Test/CapturePropagation.purs",
@@ -47,7 +47,7 @@ function optimizeModule(decls, foreign = []) {
   B.buildModules(E.monadEffectEffect)({
     analyzeCustom: () => () => nothing,
     directives: M.empty,
-    foreignSemantics: M.empty,
+    foreignSemantics,
     traceIdents: Set.empty,
     rewriteLimit: 1000,
     onPrepareModule: () => m => () => m,
@@ -410,23 +410,16 @@ test("multi-app spine heuristics defer local-rec gating to shouldInlineExternApp
   assert.equal(bigCounts.outside + bigCounts.insideAbs, 1, "larger external local-rec dict helper must not inline");
 });
 
-test("shouldInlineLet preserves shared closure identity for multi-use value callbacks while still inlining call-only lambdas", () => {
-  const countAbsNodes = (node) => {
+test("shouldInlineLet preserves shared effect/FFI callback identity while keeping pure and call-only inlining", async () => {
+  const SemForeign = await import(pathToFileURL(resolve(output, "PureScript.Backend.Optimizer.Semantics.Foreign", "index.js")));
+  const countNodes = (node, pred) => {
     if (!node || typeof node !== "object") return 0;
-    let total = 0;
-    if (
-      node instanceof Syn.Abs ||
-      node instanceof Syn.UncurriedAbs ||
-      node instanceof Syn.UncurriedEffectAbs ||
-      node instanceof Syn.EffectDefer
-    ) {
-      total += 1;
-    }
+    let total = pred(node) ? 1 : 0;
     for (const value of Object.values(node)) {
       if (Array.isArray(value)) {
-        for (const item of value) total += countAbsNodes(item);
+        for (const item of value) total += countNodes(item, pred);
       } else if (value && typeof value === "object") {
-        total += countAbsNodes(value);
+        total += countNodes(value, pred);
       }
     }
     return total;
@@ -436,12 +429,116 @@ test("shouldInlineLet preserves shared closure identity for multi-use value call
   const foreign = [];
   for (const { name, ty } of payloadTypes) {
     const fnTy = new C.Func([ty], ty);
+    const effFnTy = new C.ADT("Effect.Uncurried.EffectFn1", [], [ty, ty]);
+    const effTy = new C.ADT("Effect.Effect", [], [ty]);
     const useVal = `useVal${name}`;
-    const reg = `register${name}`;
-    const unreg = `unregister${name}`;
+    const regEffFn = `regEffFn${name}`;
+    const unregEffFn = `unregEffFn${name}`;
+    const regEff = `regEff${name}`;
+    const unregEff = `unregEff${name}`;
+    const regPure = `regPure${name}`;
+    const unregPure = `unregPure${name}`;
     const pair = `pair${name}`;
-    foreign.push(useVal, reg, unreg, pair);
-    const cbLam = new C.ExprAbs(
+    foreign.push(useVal, regEffFn, unregEffFn, regEff, unregEff, regPure, unregPure, pair);
+
+    // 1. Multi-use EffectFn1 callback (UncurriedEffectAbs, total = 2, call = 0):
+    //    must NOT duplicate closure so registration/unregistration keep identical pointer identity.
+    const effCbLam = app(
+      effFnTy,
+      v(new C.Func([new C.Func([ty], effTy)], effFnTy), "Effect.Uncurried", "mkEffectFn1"),
+      new C.ExprAbs(
+        ann(new C.Func([ty], effTy)),
+        "x",
+        app(
+          effTy,
+          app(new C.Func([ty], effTy), v(new C.Func([ty, ty], effTy), "Test.CapturePropagation", useVal), v(ty, null, "env")),
+          v(ty, null, "x"),
+        ),
+      ),
+    );
+    const sharedEffFnBody = new C.ExprAbs(
+      ann(new C.Func([ty], ty)),
+      "env",
+      letBind(
+        ty,
+        "cb",
+        effCbLam,
+        app(
+          ty,
+          app(
+            new C.Func([ty], ty),
+            v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
+            app(ty, v(new C.Func([effFnTy], ty), "Test.CapturePropagation", regEffFn), v(effFnTy, null, "cb")),
+          ),
+          app(ty, v(new C.Func([effFnTy], ty), "Test.CapturePropagation", unregEffFn), v(effFnTy, null, "cb")),
+        ),
+      ),
+    );
+
+    // 2. Multi-use EffectDefer thunk (`do let x = ...; ...`, total = 2, call = 0):
+    //    must NOT duplicate thunk across on/off.
+    const deferThunk = app(
+      effTy,
+      app(
+        new C.Func([new C.Func([ty], effTy)], effTy),
+        v(new C.Func([effTy, new C.Func([ty], effTy)], effTy), "Effect", "bindE"),
+        app(
+          effTy,
+          v(new C.Func([ty], effTy), "Effect", "pureE"),
+          app(ty, app(fnTy, v(new C.Func([ty, ty], ty), "Test.CapturePropagation", useVal), v(ty, null, "env")), v(ty, null, "env")),
+        ),
+      ),
+      new C.ExprAbs(
+        ann(new C.Func([ty], effTy)),
+        "x",
+        app(effTy, app(new C.Func([ty], effTy), v(new C.Func([ty, ty], effTy), "Test.CapturePropagation", useVal), v(ty, null, "env")), v(ty, null, "x")),
+      ),
+    );
+    const sharedEffDeferBody = new C.ExprAbs(
+      ann(new C.Func([ty], ty)),
+      "env",
+      letBind(
+        ty,
+        "thunk",
+        deferThunk,
+        app(
+          ty,
+          app(
+            new C.Func([ty], ty),
+            v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
+            app(ty, v(new C.Func([effTy], ty), "Test.CapturePropagation", regEff), v(effTy, null, "thunk")),
+          ),
+          app(ty, v(new C.Func([effTy], ty), "Test.CapturePropagation", unregEff), v(effTy, null, "thunk")),
+        ),
+      ),
+    );
+
+    // 3. Multi-use call-only EffectFn1 (total = 2, call = 2, size < 16): MUST still inline & beta-reduce.
+    const calledEffFnBody = new C.ExprAbs(
+      ann(new C.Func([ty], effTy)),
+      "env",
+      letBind(
+        effTy,
+        "step",
+        effCbLam,
+        app(
+          effTy,
+          app(
+            new C.Func([new C.Func([ty], effTy)], effTy),
+            v(new C.Func([effTy, new C.Func([ty], effTy)], effTy), "Effect", "bindE"),
+            app(effTy, app(new C.Func([ty], effTy), v(new C.Func([effFnTy, ty], effTy), "Effect.Uncurried", "runEffectFn1"), v(effFnTy, null, "step")), v(ty, null, "env")),
+          ),
+          new C.ExprAbs(
+            ann(new C.Func([ty], effTy)),
+            "r1",
+            app(effTy, app(new C.Func([ty], effTy), v(new C.Func([effFnTy, ty], effTy), "Effect.Uncurried", "runEffectFn1"), v(effFnTy, null, "step")), v(ty, null, "r1")),
+          ),
+        ),
+      ),
+    );
+
+    // 4. Multi-use pure Abs (total = 2, call = 0, size < 16): pure functions keep HOF fusion inlining.
+    const pureLam = new C.ExprAbs(
       ann(fnTy),
       "x",
       app(
@@ -450,68 +547,71 @@ test("shouldInlineLet preserves shared closure identity for multi-use value call
         v(ty, null, "x"),
       ),
     );
-    // Multi-use value callback (total = 2, call = 0): must NOT duplicate closure.
-    const sharedBody = new C.ExprAbs(
+    const pureHofBody = new C.ExprAbs(
       ann(new C.Func([ty], ty)),
       "env",
       letBind(
         ty,
-        "cb",
-        cbLam,
+        "f",
+        pureLam,
         app(
           ty,
           app(
             new C.Func([ty], ty),
             v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
-            app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", reg), v(fnTy, null, "cb")),
+            app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", regPure), v(fnTy, null, "f")),
           ),
-          app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", unreg), v(fnTy, null, "cb")),
+          app(ty, v(new C.Func([fnTy], ty), "Test.CapturePropagation", unregPure), v(fnTy, null, "f")),
         ),
       ),
     );
-    // Multi-use call-only lambda (total = 2, call = 2, size < 16): MUST still inline and beta-reduce.
-    const calledBody = new C.ExprAbs(
-      ann(new C.Func([ty], ty)),
-      "env",
-      letBind(
-        ty,
-        "step",
-        cbLam,
-        app(
-          ty,
-          app(
-            new C.Func([ty], ty),
-            v(new C.Func([ty, ty], ty), "Test.CapturePropagation", pair),
-            app(ty, v(fnTy, null, "step"), v(ty, null, "env")),
-          ),
-          app(ty, v(fnTy, null, "step"), v(ty, null, "env")),
-        ),
-      ),
-    );
-    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `sharedCb${name}`, sharedBody)));
-    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `calledLam${name}`, calledBody)));
+
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `sharedEffFn${name}`, sharedEffFnBody)));
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `sharedEffDefer${name}`, sharedEffDeferBody)));
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], effTy)), `calledEffFn${name}`, calledEffFnBody)));
+    decls.push(new C.NonRec(new C.Binding(ann(new C.Func([ty], ty)), `pureHof${name}`, pureHofBody)));
   }
 
-  const result = optimizeModule(decls, foreign);
+  const result = optimizeModule(decls, foreign, SemForeign.coreForeignSemantics);
   for (const { name } of payloadTypes) {
-    let shared = result.get(`sharedCb${name}`);
-    assert.ok(shared, `missing sharedCb${name}`);
-    while (shared instanceof Syn.Typed) shared = shared.value1;
-    assert.ok(shared instanceof Syn.Abs);
+    let sharedEffFn = result.get(`sharedEffFn${name}`);
+    assert.ok(sharedEffFn, `missing sharedEffFn${name}`);
+    while (sharedEffFn instanceof Syn.Typed) sharedEffFn = sharedEffFn.value1;
+    assert.ok(sharedEffFn instanceof Syn.Abs);
     assert.equal(
-      countAbsNodes(shared.value1),
+      countNodes(sharedEffFn.value1, (n) => n instanceof Syn.UncurriedEffectAbs),
       1,
-      `sharedCb${name}: multi-use value-passed closure must be allocated once (preserving identity), not duplicated`,
+      `sharedEffFn${name}: multi-use EffectFn callback must stay shared in a Let (preserving pointer identity)`,
     );
 
-    let called = result.get(`calledLam${name}`);
-    assert.ok(called, `missing calledLam${name}`);
-    while (called instanceof Syn.Typed) called = called.value1;
-    assert.ok(called instanceof Syn.Abs);
+    let sharedEffDefer = result.get(`sharedEffDefer${name}`);
+    assert.ok(sharedEffDefer, `missing sharedEffDefer${name}`);
+    while (sharedEffDefer instanceof Syn.Typed) sharedEffDefer = sharedEffDefer.value1;
+    assert.ok(sharedEffDefer instanceof Syn.Abs);
     assert.equal(
-      countAbsNodes(called.value1),
+      countNodes(sharedEffDefer.value1, (n) => n instanceof Syn.EffectDefer),
+      1,
+      `sharedEffDefer${name}: multi-use EffectDefer thunk must stay shared in a Let (preserving pointer identity)`,
+    );
+
+    let calledEffFn = result.get(`calledEffFn${name}`);
+    assert.ok(calledEffFn, `missing calledEffFn${name}`);
+    while (calledEffFn instanceof Syn.Typed) calledEffFn = calledEffFn.value1;
+    assert.ok(calledEffFn instanceof Syn.Abs);
+    assert.equal(
+      countNodes(calledEffFn.value1, (n) => n instanceof Syn.UncurriedEffectAbs),
       0,
-      `calledLam${name}: call-only small lambda (call == total) must still inline and beta-reduce`,
+      `calledEffFn${name}: call-only EffectFn (call == total) must still inline and beta-reduce`,
+    );
+
+    let pureHof = result.get(`pureHof${name}`);
+    assert.ok(pureHof, `missing pureHof${name}`);
+    while (pureHof instanceof Syn.Typed) pureHof = pureHof.value1;
+    assert.ok(pureHof instanceof Syn.Abs);
+    assert.equal(
+      countNodes(pureHof.value1, (n) => n instanceof Syn.Abs),
+      2,
+      `pureHof${name}: small pure Abs still inlines into HOF call sites`,
     );
   }
 });

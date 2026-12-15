@@ -3436,7 +3436,8 @@ shouldInlineLet (Ctx { lookupExtern }) level a b = do
         || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5)
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
-        || (isAbs a && (total == 1 || (call == total && (Map.isEmpty s1.usages || s1.size < 16))))
+        || (isPureAbs a && (total == 1 || Map.isEmpty s1.usages || s1.size < 16))
+        || (isEffectAbs a && (total == 1 || (call == total && (Map.isEmpty s1.usages || s1.size < 16))))
         || (isCheapPartialApp a && total == 1)
         || (isKnownEffect a && total == 1)
 
@@ -3732,6 +3733,18 @@ shouldInlineExternLiteral = case _ of
   LitRecord r -> Array.null r
 
 -- | Vérifie si l'expression est une abstraction (fonction).
+isPureAbs :: BackendExpr -> Boolean
+isPureAbs = untypedExpr >>> syntaxOf >>> case _ of
+  Just (Abs _ _) -> true
+  Just (UncurriedAbs _ _) -> true
+  _ -> false
+
+isEffectAbs :: BackendExpr -> Boolean
+isEffectAbs = untypedExpr >>> syntaxOf >>> case _ of
+  Just (UncurriedEffectAbs _ _) -> true
+  Just (EffectDefer _) -> true
+  _ -> false
+
 isAbs :: BackendExpr -> Boolean
 isAbs = untypedExpr >>> syntaxOf >>> case _ of
   Just (Abs _ _) -> true
