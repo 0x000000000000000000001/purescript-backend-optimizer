@@ -1,16 +1,24 @@
-fn purust_hash_string_raw(input: &str) -> String {
-    let mut hash: u32 = 5381;
-    for unit in input.chars().rev().map(purust_char_to_code_unit) {
-        hash = hash.wrapping_mul(33) ^ unit as u32;
+#[inline]
+fn purust_hash_str_acc(mut hash: u32, input: &str) -> u32 {
+    if input.is_ascii() {
+        for &b in input.as_bytes().iter().rev() {
+            hash = hash.wrapping_mul(33) ^ (b as u32);
+        }
+    } else {
+        for unit in input.chars().rev().map(purust_char_to_code_unit) {
+            hash = hash.wrapping_mul(33) ^ (unit as u32);
+        }
     }
-    hash.to_string()
+    hash
+}
+
+fn purust_hash_string_raw(input: &str) -> String {
+    purust_hash_str_acc(5381, input).to_string()
 }
 
 fn purust_hash_string_with_suffix_raw(input: &str, suffix: &str) -> String {
-    let mut combined = String::with_capacity(input.len() + suffix.len());
-    combined.push_str(input);
-    combined.push_str(suffix);
-    purust_hash_string_raw(&combined)
+    let h = purust_hash_str_acc(5381, suffix);
+    purust_hash_str_acc(h, input).to_string()
 }
 
 fn purust_finish_string_builder_raw(builder: &Value) -> String {
@@ -37,7 +45,9 @@ pub fn PureScript_Backend_Optimizer_FfiSupport_newStringBuilderImpl() -> Value {
 }
 
 pub fn PureScript_Backend_Optimizer_FfiSupport_newCompactBuilderImpl() -> Value {
-    PureScript_Backend_Optimizer_FfiSupport_newStringBuilderImpl()
+    Value::Func1(Func1::Shared(std::rc::Rc::new(move |_| {
+        Value::Class(std::rc::Rc::new(std::sync::Mutex::new(String::with_capacity(256))))
+    })))
 }
 
 pub fn PureScript_Backend_Optimizer_FfiSupport_pushStringBuilderImpl(builder: Value, chunk: String) -> Value {
@@ -54,15 +64,27 @@ pub fn PureScript_Backend_Optimizer_FfiSupport_finishStringBuilderImpl(builder: 
 }
 
 pub fn PureScript_Backend_Optimizer_FfiSupport_finishCompactSpecKeyImpl(builder: Value) -> String {
-    let raw = purust_finish_string_builder_raw(&builder);
-    if raw.encode_utf16().count() <= 192 {
-        raw
-    } else {
-        let h1 = purust_hash_string_raw(&raw);
-        let h2 = purust_hash_string_with_suffix_raw(&raw, "#2");
-        let h3 = purust_hash_string_with_suffix_raw(&raw, "#3");
-        format!("#k_{}_{}_{}", h1, h2, h3)
+    if let Value::Class(ref rc) = builder {
+        if let Some(cell) = rc.downcast_ref::<std::sync::Mutex<String>>() {
+            let guard = cell.lock().unwrap();
+            let raw = guard.as_str();
+            let is_short = if raw.len() <= 192 {
+                true
+            } else if raw.is_ascii() {
+                false
+            } else {
+                raw.encode_utf16().count() <= 192
+            };
+            if is_short {
+                return raw.to_owned();
+            }
+            let h1 = purust_hash_string_raw(raw);
+            let h2 = purust_hash_string_with_suffix_raw(raw, "#2");
+            let h3 = purust_hash_string_with_suffix_raw(raw, "#3");
+            return format!("#k_{}_{}_{}", h1, h2, h3);
+        }
     }
+    String::new()
 }
 
 pub fn PureScript_Backend_Optimizer_FfiSupport_compareStringImpl(lt: Value, eq: Value, gt: Value, x: String, y: String) -> Value {

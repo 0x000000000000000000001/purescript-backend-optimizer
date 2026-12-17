@@ -26,7 +26,7 @@ pub fn PureScript_Backend_Optimizer_Cache_readPurmetaSyncImpl(
     purust_cache_effect(move || {
         let found = PURUST_IMPLEMENTATIONS.lock().unwrap().as_ref().and_then(|m| m.get(&name).cloned());
         let result = found.map(|data| just(data)).unwrap_or_else(|| nothing.clone());
-        Value::Class(std::rc::Rc::new(result))
+        Value::box_shared(result)
     })
 }
 

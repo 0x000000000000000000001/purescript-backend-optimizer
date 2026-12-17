@@ -536,11 +536,11 @@ mod purust_ann {
     fn decode_binding_id(module: &str, value: &Value) -> Option<Value> {
         let binding_id = integer(value)?;
         if binding_id < 0 { return None; }
-        Some(Value::Record_bindingId_moduleName(perceus_ptr::PerceusPtr::new(
+        Some(purust_core::Record_bindingId_moduleName::into_value(
             purust_core::Record_bindingId_moduleName {
                 moduleName: Some(Value::String(module.to_owned())),
                 bindingId: Some(mk_int(binding_id)),
-            })))
+            }))
     }
 
     // decodeUsageBound: a finite nonnegative integer is Just when it fits in
@@ -585,22 +585,22 @@ mod purust_ann {
     fn decode_binding_usage(module: &str, value: &Value) -> Option<Value> {
         let fields = object(value)?;
         let [binding, max_uses, escaping] = fields.get_many(["bindingId", "maxUses", "hasEscapingUseContext"]);
-        Some(Value::Record_binding_hasEscapingUseContext_maxUses(perceus_ptr::PerceusPtr::new(
+        Some(purust_core::Record_binding_hasEscapingUseContext_maxUses::into_value(
             purust_core::Record_binding_hasEscapingUseContext_maxUses {
                 binding: Some(decode_binding_id(module, &binding?)?),
                 maxUses: Some(decode_max_uses(&max_uses)?),
                 hasEscapingUseContext: Some(decode_escaping_use_context(&escaping)?),
-            })))
+            }))
     }
 
     fn decode_variable_use(module: &str, value: &Value) -> Option<Value> {
         let fields = object(value)?;
         let [binding, last_local_use] = fields.get_many(["bindingId", "lastLocalUse"]);
-        Some(Value::Record_binding_lastLocalUse(perceus_ptr::PerceusPtr::new(
+        Some(purust_core::Record_binding_lastLocalUse::into_value(
             purust_core::Record_binding_lastLocalUse {
                 binding: Some(decode_binding_id(module, &binding?)?),
                 lastLocalUse: Some(decode_last_local_use(&last_local_use)?),
-            })))
+            }))
     }
 
     fn decode_inner(with_usage: bool, module: &str, table: &Value, input: &Value) -> Option<Value> {
@@ -618,22 +618,22 @@ mod purust_ann {
             let variable_use = optional(&variable_use, |value| decode_variable_use(module, value))?;
             match (binding_usage, variable_use) {
                 (None, None) => maybe(None),
-                (binding_usage, variable_use) => maybe(Some(Value::Record_bindingUsage_variableUse(
-                    perceus_ptr::PerceusPtr::new(purust_core::Record_bindingUsage_variableUse {
+                (binding_usage, variable_use) => maybe(Some(purust_core::Record_bindingUsage_variableUse::into_value(
+                    purust_core::Record_bindingUsage_variableUse {
                         bindingUsage: Some(maybe(binding_usage)),
                         variableUse: Some(maybe(variable_use)),
-                    })))),
+                    }))),
             }
         } else {
             maybe(None)
         };
-        Some(Value::Record_meta_sourceUsage_span_type_kw(perceus_ptr::PerceusPtr::new(
+        Some(purust_core::Record_meta_sourceUsage_span_type_kw::into_value(
             purust_core::Record_meta_sourceUsage_span_type_kw {
                 span: Some(Purs_PureScript_Backend_Optimizer_CoreFn::PureScript_Backend_Optimizer_CoreFn_emptySpan()),
                 meta: Some(maybe(meta)),
                 type_kw: Some(type_value),
                 sourceUsage: Some(source_usage),
-            })))
+            }))
     }
 
     pub(super) fn decode(module: &str, table: &Value, input: &Value) -> Option<Value> {
@@ -1085,22 +1085,21 @@ mod purust_module {
             mk_array(foreign_list),
         );
         let comments = array_of(&root.get("comments")?, &|value| comment(value))?;
-        Some(Value::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span(
-            perceus_ptr::PerceusPtr::new(
-                purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span {
-                    name: Some(Value::String(name.to_owned())),
-                    path: Some(Value::String(path)),
-                    span: Some(span),
-                    imports: Some(imports),
-                    exports: Some(exports),
-                    reExports: Some(re_exports),
-                    dataDecls: Some(data_decls),
-                    classDecls: Some(class_decls),
-                    decls: Some(decls),
-                    foreign: Some(Value::box_shared(foreign)),
-                    comments: Some(comments),
-                    ..Default::default()
-                })))
+        Some(purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span::into_value(
+            purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span {
+                name: Some(Value::String(name.to_owned())),
+                path: Some(Value::String(path)),
+                span: Some(span),
+                imports: Some(imports),
+                exports: Some(exports),
+                reExports: Some(re_exports),
+                dataDecls: Some(data_decls),
+                classDecls: Some(class_decls),
+                decls: Some(decls),
+                foreign: Some(Value::box_shared(foreign)),
+                comments: Some(comments),
+                ..Default::default()
+            }))
     }
 
     pub(super) fn decode(input: &Value) -> Option<Value> {

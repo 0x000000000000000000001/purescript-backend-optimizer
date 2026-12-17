@@ -51,18 +51,18 @@ mod purust_text {
     impl<'a> DecodeCtx<'a> {
         fn new(module_name: &'a str, table_tys: &'a [Rc<ExprType>]) -> Self {
             let maybe_nothing_rc = Rc::new(Maybe::Nothing);
-            let nothing = Value::ClassShared(maybe_nothing_rc.clone());
-            let just = |v: Value| Value::ClassShared(Rc::new(Maybe::Just(v)));
-            let meta = |m: Meta| just(Value::ClassShared(Rc::new(m)));
+            let nothing = Value::box_shared(maybe_nothing_rc.clone());
+            let just = |v: Value| Value::box_shared(Rc::new(Maybe::Just(v)));
+            let meta = |m: Meta| just(Value::box_shared(Rc::new(m)));
             let empty_span = Purs_PureScript_Backend_Optimizer_CoreFn::PureScript_Backend_Optimizer_CoreFn_emptySpan();
-            let plain_ann_no_type = Value::Record_meta_sourceUsage_span_type_kw(perceus_ptr::PerceusPtr::new(
+            let plain_ann_no_type = purust_core::Record_meta_sourceUsage_span_type_kw::into_value(
                 purust_core::Record_meta_sourceUsage_span_type_kw {
                     span: Some(empty_span.clone()),
                     meta: Some(nothing.clone()),
                     type_kw: Some(nothing.clone()),
                     sourceUsage: Some(nothing.clone()),
                 },
-            ));
+            );
             let max_uses_just = std::array::from_fn(|i| just(mk_int(i as i64)));
             let n = table_tys.len();
             Self {
@@ -93,7 +93,7 @@ mod purust_text {
 
         #[inline]
         fn just(&self, value: Value) -> Value {
-            Value::ClassShared(Rc::new(Maybe::Just(value)))
+            Value::box_shared(Rc::new(Maybe::Just(value)))
         }
 
         #[inline]
@@ -104,7 +104,7 @@ mod purust_text {
             if let Some(ref cached) = self.table_just_vals[index] {
                 return cached.clone();
             }
-            let val = Value::ClassShared(Rc::new(Maybe::Just(Value::ClassShared(
+            let val = Value::box_shared(Rc::new(Maybe::Just(Value::box_shared(
                 self.table_tys[index].clone(),
             ))));
             self.table_just_vals[index] = Some(val.clone());
@@ -120,14 +120,14 @@ mod purust_text {
                 return cached.clone();
             }
             let ty_val = self.just_type(index);
-            let ann = Value::Record_meta_sourceUsage_span_type_kw(perceus_ptr::PerceusPtr::new(
+            let ann = purust_core::Record_meta_sourceUsage_span_type_kw::into_value(
                 purust_core::Record_meta_sourceUsage_span_type_kw {
                     span: Some(self.empty_span.clone()),
                     meta: Some(self.nothing.clone()),
                     type_kw: Some(ty_val),
                     sourceUsage: Some(self.nothing.clone()),
                 },
-            ));
+            );
             self.table_plain_ann[index] = Some(ann.clone());
             ann
         }
@@ -143,21 +143,21 @@ mod purust_text {
                 } else {
                     self.binding_id_cache.resize(idx + 1, None);
                 }
-                let val = Value::Record_bindingId_moduleName(perceus_ptr::PerceusPtr::new(
+                let val = purust_core::Record_bindingId_moduleName::into_value(
                     purust_core::Record_bindingId_moduleName {
                         moduleName: Some(Value::String(self.module_name.to_owned())),
                         bindingId: Some(mk_int(binding_id)),
                     },
-                ));
+                );
                 self.binding_id_cache[idx] = Some(val.clone());
                 return val;
             }
-            Value::Record_bindingId_moduleName(perceus_ptr::PerceusPtr::new(
+            purust_core::Record_bindingId_moduleName::into_value(
                 purust_core::Record_bindingId_moduleName {
                     moduleName: Some(Value::String(self.module_name.to_owned())),
                     bindingId: Some(mk_int(binding_id)),
                 },
-            ))
+            )
         }
 
         #[inline]
@@ -451,10 +451,10 @@ mod purust_text {
         }
 
         #[inline]
-        fn boxed(ty: Rc<Ty>) -> Value { Value::ClassShared(ty) }
+        fn boxed(ty: Rc<Ty>) -> Value { Value::box_shared(ty) }
         #[inline]
         fn tuple(first: Value, second: Value) -> Value {
-            Value::ClassShared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second)))
+            Value::box_shared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(first, second)))
         }
 
         fn resolve_args(
@@ -614,7 +614,7 @@ mod purust_text {
                     let idents_tc = f_idents?;
                     if idents_tc.kind() != b'[' { return None; }
                     let identifiers = strings_value(idents_tc)?;
-                    Some(ctx.just(Value::ClassShared(Rc::new(Meta::IsConstructor(constructor, identifiers)))))
+                    Some(ctx.just(Value::box_shared(Rc::new(Meta::IsConstructor(constructor, identifiers)))))
                 }
                 "IsNewtype" => Some(ctx.meta_newtype.clone()),
                 "IsTypeClassConstructor" => Some(ctx.meta_tc_ctor.clone()),
@@ -703,12 +703,12 @@ mod purust_text {
             let binding = decode_binding_id(ctx, f_bid?)?;
             let max_uses = decode_max_uses(ctx, f_max)?;
             let escaping = decode_escaping_use_context(ctx, f_esc)?;
-            Some(Value::Record_binding_hasEscapingUseContext_maxUses(perceus_ptr::PerceusPtr::new(
+            Some(purust_core::Record_binding_hasEscapingUseContext_maxUses::into_value(
                 purust_core::Record_binding_hasEscapingUseContext_maxUses {
                     binding: Some(binding),
                     maxUses: Some(max_uses),
                     hasEscapingUseContext: Some(escaping),
-                })))
+                }))
         }
 
         fn decode_variable_use(ctx: &mut DecodeCtx, input: TC) -> Option<Value> {
@@ -721,11 +721,11 @@ mod purust_text {
             })?;
             let binding = decode_binding_id(ctx, f_bid?)?;
             let last_local_use = decode_last_local_use(ctx, f_llu)?;
-            Some(Value::Record_binding_lastLocalUse(perceus_ptr::PerceusPtr::new(
+            Some(purust_core::Record_binding_lastLocalUse::into_value(
                 purust_core::Record_binding_lastLocalUse {
                     binding: Some(binding),
                     lastLocalUse: Some(last_local_use),
-                })))
+                }))
         }
 
         fn decode_inner<'a>(with_usage: bool, ctx: &mut DecodeCtx<'a>, input: TC<'a>) -> Option<Value> {
@@ -778,21 +778,21 @@ mod purust_text {
             let source_usage = if has_bu || has_vu {
                 let bu = if has_bu { Some(decode_binding_usage(ctx, f_bu.unwrap())?) } else { None };
                 let vu = if has_vu { Some(decode_variable_use(ctx, f_vu.unwrap())?) } else { None };
-                ctx.just(Value::Record_bindingUsage_variableUse(
-                    perceus_ptr::PerceusPtr::new(purust_core::Record_bindingUsage_variableUse {
+                ctx.just(purust_core::Record_bindingUsage_variableUse::into_value(
+                    purust_core::Record_bindingUsage_variableUse {
                         bindingUsage: Some(match bu { Some(x) => ctx.just(x), None => ctx.nothing.clone() }),
                         variableUse: Some(match vu { Some(x) => ctx.just(x), None => ctx.nothing.clone() }),
-                    })))
+                    }))
             } else {
                 ctx.nothing.clone()
             };
-            Some(Value::Record_meta_sourceUsage_span_type_kw(perceus_ptr::PerceusPtr::new(
+            Some(purust_core::Record_meta_sourceUsage_span_type_kw::into_value(
                 purust_core::Record_meta_sourceUsage_span_type_kw {
                     span: Some(ctx.empty_span.clone()),
                     meta: Some(meta),
                     type_kw: Some(type_value),
                     sourceUsage: Some(source_usage),
-                })))
+                }))
         }
 
         #[inline]
@@ -809,21 +809,21 @@ mod purust_text {
         use super::*;
 
         #[inline]
-        fn box_expr(node: Rc<Expr>) -> Value { Value::ClassShared(node) }
+        fn box_expr(node: Rc<Expr>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_binder(node: Rc<Binder>) -> Value { Value::ClassShared(node) }
+        fn box_binder(node: Rc<Binder>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_bind(node: Rc<Bind>) -> Value { Value::ClassShared(node) }
+        fn box_bind(node: Rc<Bind>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_binding(node: Rc<Binding>) -> Value { Value::ClassShared(node) }
+        fn box_binding(node: Rc<Binding>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::ClassShared(node) }
+        fn box_alternative(node: Rc<CaseAlternative>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_guard(node: Rc<Guard>) -> Value { Value::ClassShared(node) }
+        fn box_guard(node: Rc<Guard>) -> Value { Value::box_shared(node) }
         #[inline]
-        fn box_prop(node: Prop) -> Value { Value::ClassShared(Rc::new(node)) }
+        fn box_prop(node: Prop) -> Value { Value::box_shared(Rc::new(node)) }
         #[inline]
-        fn box_import(node: Import) -> Value { Value::ClassShared(Rc::new(node)) }
+        fn box_import(node: Import) -> Value { Value::box_shared(Rc::new(node)) }
 
         fn qualified<'a>(ctx: &mut DecodeCtx<'a>, input: TC<'a>) -> Option<Rc<Qualified>> {
             let mut f_mod = None;
@@ -1246,7 +1246,7 @@ mod purust_text {
             let mut ctx = DecodeCtx::new(&name, &table_tys);
             let need_table_val = |v: Option<TC>| matches!(v, Some(x) if !as_null(x) && x.array().is_some_and(|a| a.len() > 0));
             let table_val = if need_table_val(f_data_decls) || need_table_val(f_class_decls) {
-                mk_array(table_tys.iter().map(|t| Value::ClassShared(t.clone())).collect())
+                mk_array(table_tys.iter().map(|t| Value::box_shared(t.clone())).collect())
             } else {
                 ctx.empty_array.clone()
             };
@@ -1270,7 +1270,7 @@ mod purust_text {
                     Some(annotation) => super::purust_text_ann::decode_plain(&mut ctx, annotation)?.get_type_kw(),
                     None => ctx.nothing.clone(),
                 };
-                foreign_list.push(Value::ClassShared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
+                foreign_list.push(Value::box_shared(Rc::new(Purs_Data_Tuple::Tuple::Tuple(
                     Value::String(ident), type_value))));
             }
             let foreign = Purs_Data_Map_Internal::Data_Map_Internal_fromFoldable(
@@ -1279,22 +1279,21 @@ mod purust_text {
                 mk_array(foreign_list),
             );
             let comments = array_of_ctx(&mut ctx, f_comments?, |_, value| comment(value))?;
-            Some(Value::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span(
-                perceus_ptr::PerceusPtr::new(
-                    purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span {
-                        name: Some(Value::String(name)),
-                        path: Some(Value::String(path)),
-                        span: Some(span),
-                        imports: Some(imports),
-                        exports: Some(exports),
-                        reExports: Some(re_exports),
-                        dataDecls: Some(data_decls),
-                        classDecls: Some(class_decls),
-                        decls: Some(decls),
-                        foreign: Some(Value::ClassShared(foreign)),
-                        comments: Some(comments),
-                        ..Default::default()
-                    })))
+            Some(purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span::into_value(
+                purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span {
+                    name: Some(Value::String(name)),
+                    path: Some(Value::String(path)),
+                    span: Some(span),
+                    imports: Some(imports),
+                    exports: Some(exports),
+                    reExports: Some(re_exports),
+                    dataDecls: Some(data_decls),
+                    classDecls: Some(class_decls),
+                    decls: Some(decls),
+                    foreign: Some(Value::box_shared(foreign)),
+                    comments: Some(comments),
+                    ..Default::default()
+                }))
         }
     }
 

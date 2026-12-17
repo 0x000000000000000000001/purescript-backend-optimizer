@@ -37,6 +37,7 @@ struct PurustUsageChecker<'a> {
 #[inline]
 fn purust_usage_class<T: std::any::Any + 'static>(value: &Value) -> Option<&T> {
     match value.resolve() {
+        Value::FastPerceus(payload) => payload.downcast_ref::<T>(),
         Value::FastClass(payload) => payload.downcast_ref::<T>(),
         Value::ClassShared(payload) => payload.downcast_ref::<T>(),
         Value::Class(payload) => payload
@@ -71,7 +72,7 @@ fn purust_usage_array<'a>(value: &'a Value) -> Result<&'a [Value], PurustUsageEr
 // SourceBindingId is a newtype over a record and stays an erased record value.
 #[inline]
 fn purust_usage_binding_id<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
-    let Value::Record_bindingId_moduleName(record) = value.resolve() else {
+    let Some(record) = purust_core::Record_bindingId_moduleName::borrow_from_value(value.resolve()) else {
         return Err(PurustUsageError::Malformed);
     };
     let (Some(module_name), Some(binding_id)) =
@@ -90,7 +91,7 @@ fn purust_usage_binding_id<'a>(value: &'a Value) -> Result<(&'a str, i64), Purus
 
 #[inline]
 fn purust_usage_binding_usage_identity<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
-    let Value::Record_binding_hasEscapingUseContext_maxUses(record) = value.resolve() else {
+    let Some(record) = purust_core::Record_binding_hasEscapingUseContext_maxUses::borrow_from_value(value.resolve()) else {
         return Err(PurustUsageError::Malformed);
     };
     let Some(binding) = record.binding.as_ref() else {
@@ -101,7 +102,7 @@ fn purust_usage_binding_usage_identity<'a>(value: &'a Value) -> Result<(&'a str,
 
 #[inline]
 fn purust_usage_variable_use_identity<'a>(value: &'a Value) -> Result<(&'a str, i64), PurustUsageError> {
-    let Value::Record_binding_lastLocalUse(record) = value.resolve() else {
+    let Some(record) = purust_core::Record_binding_lastLocalUse::borrow_from_value(value.resolve()) else {
         return Err(PurustUsageError::Malformed);
     };
     let Some(binding) = record.binding.as_ref() else {
@@ -119,7 +120,7 @@ struct PurustUsageFacts<'a> {
 
 #[inline]
 fn purust_usage_facts<'a>(ann: &'a Value) -> Result<PurustUsageFacts<'a>, PurustUsageError> {
-    let Value::Record_meta_sourceUsage_span_type_kw(record) = ann.resolve() else {
+    let Some(record) = purust_core::Record_meta_sourceUsage_span_type_kw::borrow_from_value(ann.resolve()) else {
         return Err(PurustUsageError::Malformed);
     };
     let Some(source_usage) = record.sourceUsage.as_ref() else {
@@ -132,7 +133,7 @@ fn purust_usage_facts<'a>(ann: &'a Value) -> Result<PurustUsageFacts<'a>, Purust
         }
         Some(Some(usage)) => usage,
     };
-    let Value::Record_bindingUsage_variableUse(fields) = usage.resolve() else {
+    let Some(fields) = purust_core::Record_bindingUsage_variableUse::borrow_from_value(usage.resolve()) else {
         return Err(PurustUsageError::Malformed);
     };
     let binding_usage = match fields.bindingUsage.as_ref() {
@@ -437,9 +438,9 @@ impl<'a> PurustUsageChecker<'a> {
     }
 
     fn module(&mut self, module: &'a Value) -> Result<(), PurustUsageError> {
-        let Value::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span(record) =
-            module.resolve()
-        else {
+        let Some(record) = purust_core::Record_classDecls_comments_dataDecls_decls_exports_foreign_imports_name_path_reExports_span::borrow_from_value(
+            module.resolve(),
+        ) else {
             return Err(PurustUsageError::Malformed);
         };
         let (Some(name), Some(imports), Some(decls)) =
