@@ -139,7 +139,7 @@ test("optimizeChunk (> 2000 nodes) retains unexported local bindings referenced 
   const deadLetBody = app1(app1(discard, localVar("y")), localVar("y"));
   const deadLet = new C.ExprLet(
     ann(int),
-    [new C.NonRec(new C.Binding(ann(int), "y", qualVar("Big", "helper", int)))],
+    [new C.NonRec(new C.Binding(ann(int), "y", app1(qualVar("Foreign", "tick"), qualVar("Big", "helper", int))))],
     deadLetBody,
   );
 

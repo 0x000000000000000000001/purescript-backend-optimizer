@@ -740,6 +740,19 @@ withListArgsWeight env@(Env e) args = case args of
 evalApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
 evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
   where
+  isDirectAppHead :: BackendSemantics -> Boolean
+  isDirectAppHead = case _ of
+    SemTyped _ inner -> isDirectAppHead inner
+    SemTypeApp _ inner -> isDirectAppHead inner
+    SemForAll _ _ _ -> true
+    SemLam _ _ _ -> true
+    SemLet _ _ _ _ -> true
+    SemLetRec _ _ -> true
+    SemRef _ [] _ -> true
+    NeutCtorDef _ _ _ _ _ -> true
+    NeutFail _ -> true
+    _ -> false
+
   go mbTy env' = case _, _ of
     SemTyped ty fn, args ->
       go (Just ty) env' fn args
@@ -768,14 +781,26 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
         callEnv = withListArgsWeight env' args
       in
         go nextTy env' (evalRef callEnv ref sp (ExternApp [ arg ]) sem) args
-    SemLet ident w val k, args ->
+    SemLet ident w val k, args@(List.Cons _ _) ->
       SemLet ident w val \nextVal ->
-        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
-          go mbTy (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn args
-    SemLetRec vals k, args ->
+        let
+          body = k nextVal
+        in
+          if isDirectAppHead body then
+            go mbTy (bindLocal env' (One nextVal)) body args
+          else
+            makeLetWithWeight w Nothing body \nextFn ->
+              go mbTy (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn args
+    SemLetRec vals k, args@(List.Cons _ _) ->
       SemLetRec vals \nextVals ->
-        makeLet Nothing (k nextVals) \nextFn ->
-          go mbTy (bindLocal (bindLocal env' (Group nextVals)) (One nextFn)) nextFn args
+        let
+          body = k nextVals
+        in
+          if isDirectAppHead body then
+            go mbTy (bindLocal env' (Group nextVals)) body args
+          else
+            makeLet Nothing body \nextFn ->
+              go mbTy (bindLocal (bindLocal env' (Group nextVals)) (One nextFn)) nextFn args
     NeutApp fn applied, args ->
       withApplicationType mbTy (List.length args) $
         go Nothing env' fn (List.fromFoldable applied <> args)
@@ -842,11 +867,22 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
 -- | Évalue l'application d'une fonction décurryfiée. Tente de saturer la fonction avec 
 -- | les arguments fournis.
 evalUncurriedApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
-evalUncurriedApp env hd spine = go Nothing hd
+evalUncurriedApp env hd spine = go Nothing env hd
   where
-  go mbTy = case _ of
+  isDirectUncurriedHead :: BackendSemantics -> Boolean
+  isDirectUncurriedHead = case _ of
+    SemTyped _ inner -> isDirectUncurriedHead inner
+    SemTypeApp _ inner -> isDirectUncurriedHead inner
+    SemForAll _ _ _ -> true
+    SemMkFn _ -> true
+    SemLet _ _ _ _ -> true
+    SemRef _ [] _ -> true
+    NeutFail _ -> true
+    _ -> false
+
+  go mbTy env' = case _ of
     SemTyped ty a ->
-      go (Just ty) a
+      go (Just ty) env' a
     SemForAll vars bodyTy run ->
       let
         eraseSub = eraseTypeVars vars
@@ -855,16 +891,22 @@ evalUncurriedApp env hd spine = go Nothing hd
           Just _ -> mbTy
           Nothing -> Just erasedTy
       in
-        go nextMbTy (run eraseSub)
+        go nextMbTy env' (run eraseSub)
     SemMkFn mk ->
       evalUncurriedBeta NeutUncurriedApp mk spine
     SemRef ref sp sem ->
       guardFailOver identity spine \spine' ->
-        evalRef env ref sp (ExternUncurriedApp spine') sem
+        evalRef env' ref sp (ExternUncurriedApp spine') sem
     SemLet ident w val k ->
       SemLet ident w val \nextVal ->
-        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
-          evalUncurriedApp (bindLocal (bindLocal env (One nextVal)) (One nextFn)) nextFn spine
+        let
+          body = k nextVal
+        in
+          if isDirectUncurriedHead body then
+            go mbTy (bindLocal env' (One nextVal)) body
+          else
+            makeLetWithWeight w Nothing body \nextFn ->
+              evalUncurriedApp (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn spine
     NeutFail err ->
       NeutFail err
     hd' ->
@@ -877,11 +919,21 @@ evalUncurriedApp env hd spine = go Nothing hd
 
 -- | Évalue l'application d'une fonction décurryfiée avec effets (UncurriedEffectApp).
 evalUncurriedEffectApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
-evalUncurriedEffectApp env hd spine = go Nothing hd
+evalUncurriedEffectApp env hd spine = go Nothing env hd
   where
-  go mbTy = case _ of
+  isDirectUncurriedEffectHead :: BackendSemantics -> Boolean
+  isDirectUncurriedEffectHead = case _ of
+    SemTyped _ inner -> isDirectUncurriedEffectHead inner
+    SemTypeApp _ inner -> isDirectUncurriedEffectHead inner
+    SemForAll _ _ _ -> true
+    SemMkEffectFn _ -> true
+    SemLet _ _ _ _ -> true
+    NeutFail _ -> true
+    _ -> false
+
+  go mbTy env' = case _ of
     SemTyped ty a ->
-      go (Just ty) a
+      go (Just ty) env' a
     SemForAll vars bodyTy run ->
       let
         eraseSub = eraseTypeVars vars
@@ -890,13 +942,19 @@ evalUncurriedEffectApp env hd spine = go Nothing hd
           Just _ -> mbTy
           Nothing -> Just erasedTy
       in
-        go nextMbTy (run eraseSub)
+        go nextMbTy env' (run eraseSub)
     SemMkEffectFn mk ->
       evalUncurriedBeta NeutUncurriedEffectApp mk spine
     SemLet ident w val k ->
       SemLet ident w val \nextVal ->
-        makeLetWithWeight w Nothing (k nextVal) \nextFn ->
-          evalUncurriedEffectApp (bindLocal (bindLocal env (One nextVal)) (One nextFn)) nextFn spine
+        let
+          body = k nextVal
+        in
+          if isDirectUncurriedEffectHead body then
+            go mbTy (bindLocal env' (One nextVal)) body
+          else
+            makeLetWithWeight w Nothing body \nextFn ->
+              evalUncurriedEffectApp (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn spine
     NeutFail err ->
       NeutFail err
     hd' ->
@@ -1510,6 +1568,7 @@ makeLetWithWeight weight ident0 binding0 k0 = floatLetWithWeight weight go ident
   isTrivialSem :: BackendSemantics -> Boolean
   isTrivialSem = case _ of
     SemTyped _ a -> isTrivialSem a
+    SemTypeApp _ a -> isTrivialSem a
     SemRef _ [] _ -> true
     NeutLocal _ _ -> true
     NeutStop _ -> true
@@ -1524,24 +1583,14 @@ makeLetWithWeight weight ident0 binding0 k0 = floatLetWithWeight weight go ident
     LitRecord props -> Array.all (isTrivialSem <<< propValue) props
     _ -> true
 
-  go ident binding k = case binding of
-    SemRef _ [] _ ->
-      k binding
-    NeutLocal _ _ ->
-      k binding
-    NeutStop _ ->
-      k binding
-    NeutVar _ ->
-      k binding
-    NeutLit lit | isTrivialLit lit ->
-      k binding
-    NeutData _ _ _ _ fields | Array.all (isTrivialSem <<< snd) fields ->
-      k binding
-    _ ->
-      let
-        effW = max weight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 binding)
-      in
-        SemLet ident effW binding k
+  go ident binding k
+    | isTrivialSem binding =
+        k binding
+    | otherwise =
+        let
+          effW = max weight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 binding)
+        in
+          SemLet ident effW binding k
 
 -- | Fait 'remonter' (float) une déclaration locale pour élargir sa portée si cela est sûr.
 -- | Le type annote la valeur de l'expression ; un 'let' interne peut donc sortir
@@ -3436,8 +3485,8 @@ shouldInlineLet (Ctx { lookupExtern }) level a b = do
         || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5)
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
-        || (isPureAbs a && (total == 1 || Map.isEmpty s1.usages || s1.size < 16))
-        || (isEffectAbs a && (total == 1 || (call == total && (Map.isEmpty s1.usages || s1.size < 16))))
+        || (isPureAbs a && (total == 1 || (s1.size < 16 && s1.size * total <= 256) || (Map.isEmpty s1.usages && s1.size < 48 && s1.size * total <= 192)))
+        || (isEffectAbs a && (total == 1 || (call == total && ((s1.size < 16 && s1.size * total <= 256) || (Map.isEmpty s1.usages && s1.size < 48 && s1.size * total <= 192)))))
         || (isCheapPartialApp a && total == 1)
         || (isKnownEffect a && total == 1)
 

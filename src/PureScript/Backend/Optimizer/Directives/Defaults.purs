@@ -29,6 +29,7 @@ defaultDirectives =
   Control.Bind.ifM arity=1
   Control.Bind.bindFn arity=2
   Control.Bind.discard arity=1
+  Control.Bind.discardUnit.discard arity=1
 
   Control.Category.categoryFn.identity always
 
@@ -137,6 +138,9 @@ defaultDirectives =
   Effect.functorEffect.map arity=2
   Effect.applicativeEffect.pure arity=1
   Effect.bindEffect.bind arity=2
+  Control.Monad.ST.Internal.functorST.map arity=2
+  Control.Monad.ST.Internal.applicativeST.pure arity=1
+  Control.Monad.ST.Internal.bindST.bind arity=2
   Control.Applicative.pure arity=1
   Control.Bind.bind arity=1
   Control.Monad.State.Class.state arity=1
@@ -273,6 +277,7 @@ defaultDirectives =
   Foreign.Object.filterWithKey never
 
   Control.Monad.ST.Internal.modify arity=2
+  Control.Monad.ST.Internal.applyST.apply arity=2
   Effect.applyEffect.apply arity=2
   Record.get arity=3
   Record.set arity=4
