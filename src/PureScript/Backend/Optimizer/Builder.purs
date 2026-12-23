@@ -524,12 +524,45 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
       let
         waits = fromMaybe Set.empty (Map.lookup i pairWaits)
         merged = foldl (flip Set.insert) waits (importIndices i)
-      in Tuple i (Set.toUnfoldable merged)
+      in Tuple i (Array.filter needsJob (Set.toUnfoldable merged))
 
-  -- Restored headers advance only at the canonical front, so they never need
-  -- scheduling dependencies of their own. Retain every dependency of uncertain
-  -- jobs, including edges to restored owners: their ordinary step still wakes
-  -- the same readers when those owners become finalized.
+  restoredFinalized :: Map Int FinalizedContribution
+  restoredFinalized =
+    if Map.isEmpty restoredByIndex then Map.empty
+    else Map.mapMaybeWithKey
+      (\i backendMod -> case Array.index modules i of
+        Nothing -> Nothing
+        Just (Module m) -> Just
+          { cached: case loadCached of
+              Just _ -> true
+              Nothing -> false
+          , load: \_ -> case loadCached of
+              Just load -> unsafePerformEffect (load (unwrap m.name))
+              Nothing -> backendMod.implementations
+          }
+      )
+      restoredByIndex
+
+  restoredContributions :: Map Int InlineDirectiveMap
+  restoredContributions =
+    if Map.isEmpty restoredByIndex then Map.empty
+    else Map.filter (\d -> not (Map.isEmpty d)) (map _.directives restoredByIndex)
+
+  restoredPrivateGlobals :: Map Int (Set (Qualified Ident))
+  restoredPrivateGlobals =
+    if Map.isEmpty restoredByIndex then Map.empty
+    else Map.mapMaybeWithKey
+      (\i _ -> case Array.index modules i of
+        Nothing -> Nothing
+        Just coreFnMod ->
+          let privs = untypedPrivateGlobals coreFnMod
+          in if Set.isEmpty privs then Nothing else Just privs
+      )
+      restoredByIndex
+
+  -- Restored headers are pre-finalized into rank-filtered state at startup so
+  -- downstream uncertain jobs run in parallel immediately while `onReuse` still
+  -- emits strictly in canonical `nextCodegen` order.
   children :: Map Int (Array Int)
   children = map Array.fromFoldable $ foldl
     (\acc (Tuple i ds) -> foldl (\a d -> Map.alter (\prev -> Just (Cons i (fromMaybe Nil prev))) d a) acc ds)
@@ -546,9 +579,9 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
     , ready: Set.fromFoldable $ Array.mapMaybe
         (\(Tuple i n) -> if n == 0 then Just i else Nothing)
         (Map.toUnfoldable depsLeft0 :: Array _)
-    , finalized: Map.empty
-    , contributions: Map.empty
-    , privateGlobals: Map.empty
+    , finalized: restoredFinalized
+    , contributions: restoredContributions
+    , privateGlobals: restoredPrivateGlobals
     , waiting: Map.empty
     , nextCodegen: 0
     , waitingCodegen: Map.empty
@@ -653,12 +686,19 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
       started <- liftEffect nowMillis
       let buildEnv = { implementations: Map.empty, moduleCount, moduleIndex: st.nextCodegen }
       prepared <- options.onPrepareModule buildEnv coreFnModule
-      restored <- step st
-        { index: st.nextCodegen, coreFnModule: prepared, backendMod, steps: []
-        , cached: true, pendingDeps: Set.empty, attemptMillis: 0.0
+      case loadCached of
+        Just _ -> pure unit
+        Nothing -> liftEffect $ writePurmetaSync backendMod.name backendMod.implementations
+      onReuse
+        { implementations: backendMod.implementations, moduleCount, moduleIndex: st.nextCodegen }
+        prepared
+        backendMod
+      flushed <- flushCodegen st
+        { pending = Map.delete st.nextCodegen st.pending
+        , nextCodegen = st.nextCodegen + 1
         }
       ended <- liftEffect nowMillis
-      go (restored { stats = restored.stats { coordinatorMillis = restored.stats.coordinatorMillis + ended - started } })
+      go (flushed { stats = flushed.stats { coordinatorMillis = flushed.stats.coordinatorMillis + ended - started } })
     _, _ -> dispatch st
 
   dispatch st = case pickModule st of
