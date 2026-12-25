@@ -520,8 +520,13 @@ data_semigroup_concatString = Tuple (qualified "Data.Semigroup" "concatString") 
 partial_unsafe_unsafePartial :: ForeignSemantics
 partial_unsafe_unsafePartial = Tuple (qualified "Partial.Unsafe" "_unsafePartial") go
   where
+  unwrapLam = case _ of
+    SemTyped _ inner -> unwrapLam inner
+    SemTypeApp _ inner -> unwrapLam inner
+    SemLam _ _ k -> Just k
+    _ -> Nothing
   go _ _ = case _ of
-    [ ExternApp [ SemLam _ _ k ] ] ->
+    [ ExternApp [ arg ] ] | Just k <- unwrapLam arg ->
       Just $ k (NeutLit (LitRecord []))
     _ ->
       Nothing
