@@ -170,3 +170,47 @@ pub fn PureScript_Backend_Optimizer_BoundedMemo_createStringMemo(capacity: i64, 
         })))
     })))
 }
+
+#[derive(Default)]
+struct PurustUnaryMemo {
+    entries: Option<PurustMemoMap<PurustMemoKey, (Value, Value)>>,
+    fifo: VecDeque<PurustMemoKey>,
+}
+
+pub fn PureScript_Backend_Optimizer_BoundedMemo_createUnaryMemo(capacity: i64, f: Func1<Value, Value>) -> Value {
+    Value::Func1(Func1::Shared(Rc::new(move |_| {
+        let cap = if capacity > 0 { capacity as usize } else { 0 };
+        let cache = Rc::new(std::sync::RwLock::new(PurustUnaryMemo::default()));
+        let f = f.clone();
+        Value::Func1(Func1::Shared(Rc::new(move |a| {
+            let key = if cap > 0 { purust_memo_key(&a) } else { None };
+            if let Some(key) = &key {
+                if let Some(entries) = &cache.read().unwrap().entries {
+                    if let Some((_, result)) = entries.get(key) {
+                        return result.clone();
+                    }
+                }
+            }
+            let result = f(a.clone());
+            if let Some(key) = key {
+                let mut cache = cache.write().unwrap();
+                let cap_init = cap.min(64);
+                if cache.entries.is_none() {
+                    cache.entries = Some(PurustMemoMap::with_capacity_and_hasher(cap_init, Default::default()));
+                    cache.fifo = VecDeque::with_capacity(cap_init);
+                }
+                if let Some((_, previous)) = cache.entries.as_ref().unwrap().get(&key) {
+                    return previous.clone();
+                }
+                if cache.entries.as_ref().unwrap().len() >= cap {
+                    if let Some(oldest) = cache.fifo.pop_front() {
+                        cache.entries.as_mut().unwrap().remove(&oldest);
+                    }
+                }
+                cache.fifo.push_back(key.clone());
+                cache.entries.as_mut().unwrap().insert(key, (a, result.clone()));
+            }
+            result
+        })))
+    })))
+}

@@ -34,3 +34,29 @@ export const createBoundedMemo = capacity => f => () => {
 };
 
 export const createStringMemo = createBoundedMemo;
+
+export const createUnaryMemo = capacity => f => () => {
+  if (capacity <= 0) return f;
+  let entries;
+  let fifo;
+  let next = 0;
+  return a => {
+    if (entries !== undefined && entries.has(a)) return entries.get(a);
+    const result = f(a);
+    if (entries === undefined) {
+      entries = new Map();
+      fifo = [];
+    } else if (entries.has(a)) {
+      return entries.get(a);
+    }
+    if (fifo.length === capacity) {
+      entries.delete(fifo[next]);
+      fifo[next] = a;
+      next = (next + 1) % capacity;
+    } else {
+      fifo.push(a);
+    }
+    entries.set(a, result);
+    return result;
+  };
+};

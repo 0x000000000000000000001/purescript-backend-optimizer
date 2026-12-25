@@ -86,6 +86,7 @@ import Data.Tuple (Tuple(..), fst, snd)
 import Effect.Unsafe (unsafePerformEffect)
 import Partial.Unsafe (unsafeCrashWith)
 import PureScript.Backend.Optimizer.Analysis (BackendAnalysis, analysisOf, analyze, analyzeEffectBlock, withArgs)
+import PureScript.Backend.Optimizer.BoundedMemo (createUnaryMemo)
 import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), CaseAlternative(..), CaseGuard(..), ClassDecl, Comment, ConstructorType(..), DataDecl, Expr(..), ExprType(..), Guard(..), Ident(..), Literal(..), Meta(..), Module(..), ModuleName(..), Prop(..), ProperName(..), Qualified(..), ReExport, binderAnn, exprAnn, findProp, propKey, propValue, qualifiedModuleName, unQualified)
 import PureScript.Backend.Optimizer.Directives (DirectiveHeaderResult, parseDirectiveHeader)
 import PureScript.Backend.Optimizer.CoreFn.Usage (invalidateSourceUsageModule)
@@ -235,8 +236,14 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
            if n == 1 && not (Set.member id localExports) then Set.insert id acc else acc
          ) Set.empty counts
 
+    typeInfoMemo :: TypeSubstitution.TypeInfoMemo
+    typeInfoMemo = unsafePerformEffect TypeSubstitution.createTypeInfoMemo
+
+    hasLocalRecMemo :: NeutralExpr -> Boolean
+    hasLocalRecMemo = unsafePerformEffect (createUnaryMemo 1024 Semantics.hasLocalRec)
+
     moduleBindings :: Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr)))
-    moduleBindings = toBackendTopLevelBindingGroups singleUsePrivate alignedDecls env
+    moduleBindings = toBackendTopLevelBindingGroups typeInfoMemo hasLocalRecMemo singleUsePrivate alignedDecls env
       { dataTypes = dataTypes
       , directives =
           foldlWithIndex
@@ -315,23 +322,23 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
 
 type WithDeps = Tuple (Set (Qualified Ident))
 
-toBackendTopLevelBindingGroups :: Set Ident -> Array (Bind Ann) -> ConvertM (Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr))))
-toBackendTopLevelBindingGroups singleUsePrivate binds env = do
-  let result = mapAccumL (toBackendTopLevelBindingGroup singleUsePrivate) env binds
+toBackendTopLevelBindingGroups :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> Array (Bind Ann) -> ConvertM (Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr))))
+toBackendTopLevelBindingGroups typeInfoMemo hasLocalRecMemo singleUsePrivate binds env = do
+  let result = mapAccumL (toBackendTopLevelBindingGroup typeInfoMemo hasLocalRecMemo singleUsePrivate) env binds
   result
     { value =
         (\as -> { recursive: (NonEmptyArray.head as).recursive, bindings: _.bindings =<< NonEmptyArray.toArray as }) <$>
           Array.groupBy ((&&) `on` (not <<< _.recursive)) result.value
     }
 
-toBackendTopLevelBindingGroup :: Set Ident -> ConvertEnv -> Bind Ann -> Accum ConvertEnv (BackendBindingGroup Ident (WithDeps NeutralExpr))
-toBackendTopLevelBindingGroup singleUsePrivate env = case _ of
+toBackendTopLevelBindingGroup :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> ConvertEnv -> Bind Ann -> Accum ConvertEnv (BackendBindingGroup Ident (WithDeps NeutralExpr))
+toBackendTopLevelBindingGroup typeInfoMemo hasLocalRecMemo singleUsePrivate env = case _ of
   Rec bindings -> do
     let group = (\(Binding _ ident _) -> Qualified (Just env.currentModule) ident) <$> bindings
-    mapAccumL (toTopLevelBackendBinding singleUsePrivate group) env bindings
+    mapAccumL (toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group) env bindings
       # overValue { recursive: true, bindings: _ }
   NonRec binding -> do
-    mapAccumL (toTopLevelBackendBinding singleUsePrivate []) env [ binding ]
+    mapAccumL (toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate []) env [ binding ]
       # overValue { recursive: false, bindings: _ }
   where
   overValue f a =
@@ -343,9 +350,9 @@ toBackendTopLevelBindingGroup singleUsePrivate env = case _ of
 -- | - everything in-between the two are the steps that were taken from `head` to `last`
 type OptimizationSteps = Array (Tuple (Qualified Ident) (NonEmptyArray BackendExpr))
 
-toTopLevelBackendBinding :: Set Ident -> Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
-toTopLevelBackendBinding singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
-  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty, directives: env.directives, lookupDirective: env.lookupDirective }
+toTopLevelBackendBinding :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> Array (Qualified Ident) -> ConvertEnv -> Binding Ann -> Accum ConvertEnv (Tuple Ident (WithDeps NeutralExpr))
+toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
+  let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty, typeInfoMemo, hasLocalRecMemo, directives: env.directives, lookupDirective: env.lookupDirective }
   let qualifiedIdent = Qualified (Just env.currentModule) ident
   let backendExpr = toBackendExpr cfn env
   let enableTracing = Set.member qualifiedIdent env.traceIdents

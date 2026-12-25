@@ -64,7 +64,8 @@ import PureScript.Backend.Optimizer.Convert (BackendImplementations, BackendModu
 import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), CaseAlternative(..), CaseGuard(..), Expr(..), Guard(..), Ident(..), Literal(..), Module(..), ModuleName(..), Prop(..), Qualified(..))
 import PureScript.Backend.Optimizer.CoreFn as CoreFn
 import PureScript.Backend.Optimizer.NativeMaps (evalRefCompare, insertEvalRefImpl, lookupQualifiedIdentImpl, memberEvalRefImpl, qualifiedIdentCompare)
-import PureScript.Backend.Optimizer.Semantics (BackendExpr, Ctx, EvalRef(..), ExternImpl, InlineAccessor(..), InlineDirective(..), InlineDirectiveMap, OptimizationProfile(..), instantiateNeutralType)
+import PureScript.Backend.Optimizer.Semantics (BackendExpr, Ctx, EvalRef(..), ExternImpl, InlineAccessor(..), InlineDirective(..), InlineDirectiveMap, OptimizationProfile(..), instantiateNeutralTypeWith)
+import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
 import PureScript.Backend.Optimizer.Semantics.Foreign (ForeignEval)
 import PureScript.Backend.Optimizer.Semantics as Semantics
 import PureScript.Backend.Optimizer.Observation as Observation
@@ -213,7 +214,8 @@ buildModulesWithObservationAndProfile profile observer onReuse options coreFnMod
       Nothing -> do
         -- Each module owns its caches. Purmeta is unchanged during conversion;
         -- local implementations and directives remain live as bindings advance.
-        instantiate <- liftEffect $ createBoundedMemo 512 (mkFn2 instantiateNeutralType)
+        typeInfoMemo <- liftEffect TypeSubstitution.createTypeInfoMemo
+        instantiate <- liftEffect $ createBoundedMemo 512 (mkFn2 (instantiateNeutralTypeWith typeInfoMemo))
         let lookupPurmeta = case observed of
               Nothing -> lookupRaw
               Just inputs -> inputs.implementation
@@ -816,7 +818,8 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
           }
       Nothing -> do
         actual <- prepareFresh prepared
-        instantiate <- liftEffect $ createBoundedMemo 512 (mkFn2 instantiateNeutralType)
+        typeInfoMemo <- liftEffect TypeSubstitution.createTypeInfoMemo
+        instantiate <- liftEffect $ createBoundedMemo 512 (mkFn2 (instantiateNeutralTypeWith typeInfoMemo))
         let lookupPurmeta = case observed of
               Nothing -> lookupRaw
               Just inputs -> inputs.implementation

@@ -1,41 +1,196 @@
 module PureScript.Backend.Optimizer.TypeSubstitution
-  ( substitute
+  ( TypeInfoMemo
+  , noTypeInfo
+  , createTypeInfoMemo
+  , substitute
+  , substituteWith
   , substituteMaybe
+  , substituteMaybeWith
   , underForAll
+  , underForAllWith
   , underForAllAvoid
   , underForAllAvoidLazy
+  , underForAllAvoidLazyWith
   , typeVariables
   , hasFreeTypeVars
+  , hasFreeTypeVarsWith
   ) where
 
 import Prelude
 
 import Data.Array as Array
 import Data.Foldable (any, foldl)
+import Data.FoldableWithIndex (anyWithIndex)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.Tuple (Tuple(..))
+import Effect (Effect)
+import Effect.Ref as Ref
+import Effect.Unsafe (unsafePerformEffect)
+import PureScript.Backend.Optimizer.BoundedMemo (createUnaryMemo)
 import PureScript.Backend.Optimizer.CoreFn (ExprType(..))
+
+-- | Per-module memoized normal-form free-variable oracle:
+-- | `Just fvs` guarantees the type is already normalized (no unreduced
+-- | `TypeApp`, no `Prim.{Array,Function,Record}` ADT wrapper, no nested `Func`
+-- | return or nested `Row` tail) and every free `TypeVar` is in `fvs`.
+-- | `Nothing` conservatively requests a full structural walk.
+type TypeInfoMemo = ExprType -> Maybe (Set String)
+
+createTypeInfoMemo :: Effect TypeInfoMemo
+createTypeInfoMemo = do
+  -- Tie the recursive knot lazily through a single per-module bounded memo.
+  let
+    step :: TypeInfoMemo -> ExprType -> Maybe (Set String)
+    step rec = case _ of
+      Array item -> rec item
+      Record row -> rec row
+      ADT name _ args ->
+        case name, Array.length args of
+          "Prim.Array", 1 -> Nothing
+          "Prim.Function", 2 -> Nothing
+          "Prim.Record", 1 -> Nothing
+          _, _ -> combineTypes rec args
+      TypeApp _ _ -> Nothing
+      Func args result -> case result of
+        Func _ _ -> Nothing
+        _ -> case combineTypes rec args, rec result of
+          Just s1, Just s2 -> Just (unionFast s1 s2)
+          _, _ -> Nothing
+      Row fields tail -> case tail of
+        Just (Row _ _) -> Nothing
+        Nothing -> combineRowFields rec fields
+        Just t -> case combineRowFields rec fields, rec t of
+          Just s1, Just s2 -> Just (unionFast s1 s2)
+          _, _ -> Nothing
+      ForAll vars body -> case rec body of
+        Nothing -> Nothing
+        Just fvs ->
+          if Set.isEmpty fvs then Just fvs
+          else Just (foldl (flip Set.delete) fvs vars)
+      TypeLam vars body -> case rec body of
+        Nothing -> Nothing
+        Just fvs ->
+          if Set.isEmpty fvs then Just fvs
+          else Just (foldl (flip Set.delete) fvs vars)
+      ConstrainedType constraints body ->
+        case combineConstraints rec constraints, rec body of
+          Just s1, Just s2 -> Just (unionFast s1 s2)
+          _, _ -> Nothing
+      _ -> Just Set.empty
+
+    unionFast :: Set String -> Set String -> Set String
+    unionFast a b
+      | Set.isEmpty a = b
+      | Set.isEmpty b = a
+      | otherwise = Set.union a b
+
+    combineTypes :: TypeInfoMemo -> Array ExprType -> Maybe (Set String)
+    combineTypes rec xs = loop 0 Set.empty
+      where
+      n = Array.length xs
+      loop i acc
+        | i >= n = Just acc
+        | otherwise = case Array.index xs i of
+            Nothing -> Just acc
+            Just x -> case rec x of
+              Nothing -> Nothing
+              Just s -> loop (i + 1) (unionFast acc s)
+
+    combineRowFields :: TypeInfoMemo -> Array (Tuple String ExprType) -> Maybe (Set String)
+    combineRowFields rec xs = loop 0 Set.empty
+      where
+      n = Array.length xs
+      loop i acc
+        | i >= n = Just acc
+        | otherwise = case Array.index xs i of
+            Nothing -> Just acc
+            Just (Tuple _ v) -> case rec v of
+              Nothing -> Nothing
+              Just s -> loop (i + 1) (unionFast acc s)
+
+    combineConstraints :: TypeInfoMemo -> Array (Tuple (Array String) (Array ExprType)) -> Maybe (Set String)
+    combineConstraints rec xs = loop 0 Set.empty
+      where
+      n = Array.length xs
+      loop i acc
+        | i >= n = Just acc
+        | otherwise = case Array.index xs i of
+            Nothing -> Just acc
+            Just (Tuple _ args) -> case combineTypes rec args of
+              Nothing -> Nothing
+              Just s -> loop (i + 1) (unionFast acc s)
+  -- Create the bounded memo; leaf types bypass the map entirely.
+  memoRef <- Ref.new (\_ -> Nothing :: Maybe (Set String))
+  let
+    rec :: TypeInfoMemo
+    rec ty = queryLeaf (\t -> unsafePerformEffect (Ref.read memoRef) t) ty
+  memoBox <- createUnaryMemo 8192 (step rec)
+  Ref.write memoBox memoRef
+  pure (queryLeaf memoBox)
+  where
+  queryLeaf :: TypeInfoMemo -> TypeInfoMemo
+  queryLeaf memo ty = case ty of
+    TypeVar v -> Just (Set.singleton v)
+    Int -> Just Set.empty
+    Number -> Just Set.empty
+    String -> Just Set.empty
+    Boolean -> Just Set.empty
+    Char -> Just Set.empty
+    Unit -> Just Set.empty
+    Any -> Just Set.empty
+    TypeLevelString _ -> Just Set.empty
+    _ -> memo ty
+
+noTypeInfo :: TypeInfoMemo
+noTypeInfo _ = Nothing
+
+disjointFromSubst :: Map String ExprType -> Set String -> Boolean
+disjointFromSubst subst fvs
+  | Set.isEmpty fvs = true
+  | Map.size subst <= Set.size fvs =
+      not (anyWithIndex (\k _ -> Set.member k fvs) subst)
+  | otherwise =
+      not (any (\v -> Map.member v subst) fvs)
 
 -- | Simultaneous substitution: inserted types retain their own free variables.
 substitute :: Map String ExprType -> ExprType -> ExprType
-substitute substitution
+substitute = substituteWith noTypeInfo
+
+substituteWith :: TypeInfoMemo -> Map String ExprType -> ExprType -> ExprType
+substituteWith info substitution
   | Map.isEmpty substitution = identity
-  | otherwise = \ty -> fromMaybe ty (substituteMaybe substitution ty)
+  | otherwise = \ty -> fromMaybe ty (substituteMaybeWith info substitution ty)
 
 -- | Single-pass structural-sharing substitution. Returns `Nothing` when no
 -- | subterm changed (and no nested row tail needed flattening), avoiding both
 -- | double traversal and copying unchanged subtrees.
 substituteMaybe :: Map String ExprType -> ExprType -> Maybe ExprType
-substituteMaybe substitution
+substituteMaybe = substituteMaybeWith noTypeInfo
+
+substituteMaybeWith :: TypeInfoMemo -> Map String ExprType -> ExprType -> Maybe ExprType
+substituteMaybeWith info substitution
   | Map.isEmpty substitution = \_ -> Nothing
   | otherwise = go
       where
       go ty = case ty of
         TypeVar name -> Map.lookup name substitution
+        Int -> Nothing
+        Number -> Nothing
+        String -> Nothing
+        Boolean -> Nothing
+        Char -> Nothing
+        Unit -> Nothing
+        Any -> Nothing
+        TypeLevelString _ -> Nothing
+        _ -> case info ty of
+          Just fvs | disjointFromSubst substitution fvs -> Nothing
+          _ -> goCompound ty
+
+      goCompound ty = case ty of
         Array item -> map Array (go item)
         ADT name path args ->
           let
@@ -52,7 +207,7 @@ substituteMaybe substitution
             fnVal = fromMaybe fn fn'
             argsVal = fromMaybe args args'
           in
-            case reduceTypeApp fnVal argsVal of
+            case reduceTypeApp info fnVal argsVal of
               Just reduced -> Just reduced
               Nothing -> case fn', args' of
                 Nothing, Nothing -> Nothing
@@ -83,25 +238,25 @@ substituteMaybe substitution
             scoped = foldl (flip Map.delete) substitution vars
           in
             if Map.isEmpty scoped then Nothing
-            else if not (anyBoundCaptured vars scoped) then
-              map (ForAll vars) (substituteMaybe scoped body)
+            else if not (anyBoundCapturedWith info vars scoped) then
+              map (ForAll vars) (substituteMaybeWith info scoped body)
             else
               let
-                res = underForAll substitution vars body
+                res = underForAllWith info substitution vars body
               in
-                Just (ForAll res.vars (substitute res.substitution res.body))
+                Just (ForAll res.vars (substituteWith info res.substitution res.body))
         TypeLam vars body ->
           let
             scoped = foldl (flip Map.delete) substitution vars
           in
             if Map.isEmpty scoped then Nothing
-            else if not (anyBoundCaptured vars scoped) then
-              map (TypeLam vars) (substituteMaybe scoped body)
+            else if not (anyBoundCapturedWith info vars scoped) then
+              map (TypeLam vars) (substituteMaybeWith info scoped body)
             else
               let
-                res = underForAll substitution vars body
+                res = underForAllWith info substitution vars body
               in
-                Just (TypeLam res.vars (substitute res.substitution res.body))
+                Just (TypeLam res.vars (substituteWith info res.substitution res.body))
         ConstrainedType constraints body ->
           let
             constraints' = mapConstraintsChanged go constraints
@@ -196,30 +351,30 @@ normalizeAdt name args = case name, args of
   "Prim.Record", [ row ] -> Just (Record row)
   _, _ -> Nothing
 
-reduceTypeApp :: ExprType -> Array ExprType -> Maybe ExprType
-reduceTypeApp head args = case head of
+reduceTypeApp :: TypeInfoMemo -> ExprType -> Array ExprType -> Maybe ExprType
+reduceTypeApp info head args = case head of
   TypeLam vars body ->
     let
       nVars = Array.length vars
       nArgs = Array.length args
     in
       if nArgs == 0 then Just (TypeLam vars body)
-      else if nVars == 0 then Just (applyTypeApp body args)
+      else if nVars == 0 then Just (applyTypeApp info body args)
       else if nArgs < nVars then
         let
           bound = Array.take nArgs vars
           remVars = Array.drop nArgs vars
           sub = Map.fromFoldable (Array.zip bound args)
-          res = underForAll sub remVars body
+          res = underForAllWith info sub remVars body
         in
-          Just (TypeLam res.vars (substitute res.substitution res.body))
+          Just (TypeLam res.vars (substituteWith info res.substitution res.body))
       else
         let
           sub = Map.fromFoldable (Array.zip vars (Array.take nVars args))
           remArgs = Array.drop nVars args
-          reduced = substitute sub body
+          reduced = substituteWith info sub body
         in
-          Just (if Array.null remArgs then reduced else applyTypeApp reduced remArgs)
+          Just (if Array.null remArgs then reduced else applyTypeApp info reduced remArgs)
   ADT "Prim.Array" _ prev ->
     let
       all = prev <> args
@@ -242,26 +397,29 @@ reduceTypeApp head args = case head of
         [ row ] -> Just (Record row)
         _ -> Just (ADT "Prim.Record" [ "Prim", "Record" ] all)
   ADT name path prev -> Just (ADT name path (prev <> args))
-  TypeApp inner prev -> Just (applyTypeApp inner (prev <> args))
+  TypeApp inner prev -> Just (applyTypeApp info inner (prev <> args))
   _ -> Nothing
 
-applyTypeApp :: ExprType -> Array ExprType -> ExprType
-applyTypeApp head args
+applyTypeApp :: TypeInfoMemo -> ExprType -> Array ExprType -> ExprType
+applyTypeApp info head args
   | Array.null args = head
-  | otherwise = fromMaybe (TypeApp head args) (reduceTypeApp head args)
+  | otherwise = fromMaybe (TypeApp head args) (reduceTypeApp info head args)
 
 -- | Check whether any variable in `vars` occurs free in any value of `scoped`
 -- | without allocating intermediate `List` or `Set` structures in the common
 -- | capture-free case.
-anyBoundCaptured :: Array String -> Map String ExprType -> Boolean
-anyBoundCaptured vars scoped
+anyBoundCapturedWith :: TypeInfoMemo -> Array String -> Map String ExprType -> Boolean
+anyBoundCapturedWith info vars scoped
   | Array.null vars || Map.isEmpty scoped = false
-  | otherwise = any (hasFreeTypeVars vars) scoped
+  | otherwise = any (hasFreeTypeVarsWith info vars) scoped
 
 -- | Check whether any variable in `targets` occurs free in an `ExprType`,
 -- | respecting nested `ForAll` and `TypeLam` binders.
 hasFreeTypeVars :: Array String -> ExprType -> Boolean
-hasFreeTypeVars targets
+hasFreeTypeVars = hasFreeTypeVarsWith noTypeInfo
+
+hasFreeTypeVarsWith :: TypeInfoMemo -> Array String -> ExprType -> Boolean
+hasFreeTypeVarsWith info targets
   | Array.null targets = const false
   | otherwise = go
       where
@@ -285,6 +443,21 @@ hasFreeTypeVars targets
 
       go = case _ of
         TypeVar name -> Array.elem name targets
+        Int -> false
+        Number -> false
+        String -> false
+        Boolean -> false
+        Char -> false
+        Unit -> false
+        Any -> false
+        TypeLevelString _ -> false
+        ty -> case info ty of
+          Just fvs ->
+            if Set.isEmpty fvs then false
+            else Array.any (\v -> Set.member v fvs) targets
+          Nothing -> goCompound ty
+
+      goCompound = case _ of
         Array item -> go item
         ADT _ _ args -> anyType args
         TypeApp fn args -> go fn || anyType args
@@ -298,12 +471,14 @@ hasFreeTypeVars targets
           let
             remaining = Array.filter (\v -> not (Array.elem v bound)) targets
           in
-            not (Array.null remaining) && hasFreeTypeVars remaining body
+            not (Array.null remaining) &&
+              (if Array.length remaining == Array.length targets then go body else hasFreeTypeVarsWith info remaining body)
         TypeLam bound body ->
           let
             remaining = Array.filter (\v -> not (Array.elem v bound)) targets
           in
-            not (Array.null remaining) && hasFreeTypeVars remaining body
+            not (Array.null remaining) &&
+              (if Array.length remaining == Array.length targets then go body else hasFreeTypeVarsWith info remaining body)
         ConstrainedType constraints body ->
           anyConstraint constraints || go body
         _ -> false
@@ -315,7 +490,15 @@ underForAll
   -> Array String
   -> ExprType
   -> { vars :: Array String, body :: ExprType, substitution :: Map String ExprType }
-underForAll = underForAllAvoid Set.empty
+underForAll = underForAllWith noTypeInfo
+
+underForAllWith
+  :: TypeInfoMemo
+  -> Map String ExprType
+  -> Array String
+  -> ExprType
+  -> { vars :: Array String, body :: ExprType, substitution :: Map String ExprType }
+underForAllWith info = underForAllAvoidLazyWith info (\_ -> Set.empty)
 
 -- | Extra names can include variables found only in nested expression annotations.
 underForAllAvoid
@@ -333,11 +516,20 @@ underForAllAvoidLazy
   -> Array String
   -> ExprType
   -> { vars :: Array String, body :: ExprType, substitution :: Map String ExprType }
-underForAllAvoidLazy avoid substitution vars body =
+underForAllAvoidLazy = underForAllAvoidLazyWith noTypeInfo
+
+underForAllAvoidLazyWith
+  :: TypeInfoMemo
+  -> (Unit -> Set String)
+  -> Map String ExprType
+  -> Array String
+  -> ExprType
+  -> { vars :: Array String, body :: ExprType, substitution :: Map String ExprType }
+underForAllAvoidLazyWith info avoid substitution vars body =
   let
     scoped = foldl (flip Map.delete) substitution vars
   in
-    if Map.isEmpty scoped || not (anyBoundCaptured vars scoped) then
+    if Map.isEmpty scoped || not (anyBoundCapturedWith info vars scoped) then
       { vars, body, substitution: scoped }
     else
       let

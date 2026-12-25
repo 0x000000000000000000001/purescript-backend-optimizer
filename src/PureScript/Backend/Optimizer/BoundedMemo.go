@@ -84,3 +84,45 @@ func boundedMemoIdentitySupported(value any) bool {
 	}
 	return true
 }
+
+func CreateUnaryMemo[A, R any](capacity int64, f func(A) R) func() func(A) R {
+	return func() func(A) R {
+		if capacity <= 0 {
+			return f
+		}
+		var entries map[any]R
+		var fifo []any
+		next := 0
+		var mutex sync.RWMutex
+		return func(a A) R {
+			if !boundedMemoIdentitySupported(a) {
+				return f(a)
+			}
+			var k any = a
+			mutex.RLock()
+			result, found := entries[k]
+			mutex.RUnlock()
+			if found {
+				return result
+			}
+			result = f(a)
+			mutex.Lock()
+			if existing, found := entries[k]; found {
+				mutex.Unlock()
+				return existing
+			}
+			if entries == nil {
+				entries = make(map[any]R)
+				fifo = make([]any, int(capacity))
+			}
+			if len(entries) == len(fifo) {
+				delete(entries, fifo[next])
+			}
+			fifo[next] = k
+			next = (next + 1) % len(fifo)
+			entries[k] = result
+			mutex.Unlock()
+			return result
+		}
+	}
+}

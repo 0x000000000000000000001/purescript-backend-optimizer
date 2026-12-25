@@ -51,8 +51,11 @@ module PureScript.Backend.Optimizer.Semantics
   , optimize
   , unwrapSemTyped
   , instantiateNeutralType
+  , instantiateNeutralTypeWith
   , instantiateNeutralTypes
+  , instantiateNeutralTypesWith
   , foldBackendExpr
+  , hasLocalRec
   ) where
 
 import Prelude
@@ -63,7 +66,7 @@ import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
 import Data.Either (Either(..))
-import Data.Foldable (class Foldable, and, foldMap, foldl, foldr, or)
+import Data.Foldable (class Foldable, and, foldMap, foldl, foldr)
 import Data.Foldable as Foldable
 import Data.Foldable as Tuple
 import Data.Int.Bits (complement, shl, shr, xor, zshr, (.&.), (.|.))
@@ -339,6 +342,8 @@ newtype Env = Env
   , localsSize :: Int
   , inlineWeight :: Int
   , typeSubst :: Map String ExprType
+  , typeInfoMemo :: TypeSubstitution.TypeInfoMemo
+  , hasLocalRecMemo :: NeutralExpr -> Boolean
   , evalExternRef :: Env -> Qualified Ident -> Maybe BackendSemantics
   , evalExternSpine :: Env -> Qualified Ident -> Array ExternSpine -> Maybe BackendSemantics
   , directives :: InlineDirectiveMap
@@ -454,7 +459,7 @@ instance Eval f => Eval (BackendSyntax f) where
         evalApp env (eval hdEnv hd) evaledArgs
     Syn.TypeApp hd ty ->
       let
-        ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substitute e.typeSubst ty
+        ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst ty
       in
         evalTypeApp env (eval env hd) ty'
     UncurriedApp hd tl ->
@@ -541,8 +546,8 @@ instance Eval f => Eval (BackendSyntax f) where
                 else
                   let
                     scoped = foldl (flip Map.delete) e.typeSubst allVars
-                    scope = TypeSubstitution.underForAll e.typeSubst allVars rawBodyTy
-                    bodyTy' = TypeSubstitution.substitute scope.substitution scope.body
+                    scope = TypeSubstitution.underForAllWith e.typeInfoMemo e.typeSubst allVars rawBodyTy
+                    bodyTy' = TypeSubstitution.substituteWith e.typeInfoMemo scope.substitution scope.body
                   in
                     SemForAll scope.vars bodyTy' \argSub ->
                       eval (Env e { typeSubst = applyScopeSubst scoped allVars scope.vars argSub }) a
@@ -551,13 +556,14 @@ instance Eval f => Eval (BackendSyntax f) where
                 SemTyped t (eval env a)
               else
                 let
-                  t' = TypeSubstitution.substitute e.typeSubst t
+                  t' = TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
                   scoped = foldl (flip Map.delete) e.typeSubst vars
+                  env' = if Map.size scoped == Map.size e.typeSubst then env else Env e { typeSubst = scoped }
                 in
-                  SemTyped t' (eval (Env e { typeSubst = scoped }) a)
+                  SemTyped t' (eval env' a)
         _ ->
           let
-            t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substitute e.typeSubst t
+            t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
           in
             SemTyped t' (eval env a)
 
@@ -658,7 +664,7 @@ instance Eval BackendExpr where
           RewriteDistBranchesLetBinding ident _ branches def tys ident2 _ binding2 rest ->
             let
               e = unwrap env
-              tys' = if Map.isEmpty e.typeSubst then tys else map (TypeSubstitution.substitute e.typeSubst) tys
+              tys' = if Map.isEmpty e.typeSubst then tys else map (TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst) tys
             in
               foldr SemTyped
                 ( makeLet ident2
@@ -759,7 +765,7 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
     SemForAll vars bodyTy run, args@(List.Cons _ _) ->
       let
         eraseSub = eraseTypeVars vars
-        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        erasedTy = TypeSubstitution.substituteWith (unwrap env').typeInfoMemo eraseSub bodyTy
         nextMbTy = case mbTy of
           Just _ -> mbTy
           Nothing -> Just erasedTy
@@ -849,8 +855,7 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
   consumeApplicationType 0 ty = Just ty
   consumeApplicationType count (ForAll vars ty) = do
     res <- consumeApplicationType count ty
-    let varSet = Set.fromFoldable vars
-    if Set.isEmpty (Set.intersection varSet (TypeSubstitution.typeVariables res)) then Just res
+    if not (TypeSubstitution.hasFreeTypeVarsWith (unwrap env).typeInfoMemo vars res) then Just res
     else Nothing
   consumeApplicationType count (ConstrainedType constraints body) =
     if count < Array.length constraints then
@@ -886,7 +891,7 @@ evalUncurriedApp env hd spine = go Nothing env hd
     SemForAll vars bodyTy run ->
       let
         eraseSub = eraseTypeVars vars
-        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        erasedTy = TypeSubstitution.substituteWith (unwrap env').typeInfoMemo eraseSub bodyTy
         nextMbTy = case mbTy of
           Just _ -> mbTy
           Nothing -> Just erasedTy
@@ -937,7 +942,7 @@ evalUncurriedEffectApp env hd spine = go Nothing env hd
     SemForAll vars bodyTy run ->
       let
         eraseSub = eraseTypeVars vars
-        erasedTy = TypeSubstitution.substitute eraseSub bodyTy
+        erasedTy = TypeSubstitution.substituteWith (unwrap env').typeInfoMemo eraseSub bodyTy
         nextMbTy = case mbTy of
           Just _ -> mbTy
           Nothing -> Just erasedTy
@@ -1003,7 +1008,7 @@ evalSpine env = foldl go
 -- | Retain type arguments on references until the implementation is available.
 -- | Its syntax is instantiated before value arguments enter the callee's scope.
 evalTypeApp :: Env -> BackendSemantics -> ExprType -> BackendSemantics
-evalTypeApp env = case _, _ of
+evalTypeApp env@(Env e) = case _, _ of
   SemForAll vars bodyTy run, ty ->
     case Array.uncons vars of
       Just { head: name, tail: remaining }
@@ -1011,12 +1016,12 @@ evalTypeApp env = case _, _ of
             let
               sub = Map.singleton name ty
             in
-              SemTyped (TypeSubstitution.substitute sub bodyTy) (run sub)
+              SemTyped (TypeSubstitution.substituteWith e.typeInfoMemo sub bodyTy) (run sub)
         | otherwise ->
             let
               sub0 = Map.singleton name ty
-              scope = TypeSubstitution.underForAll sub0 remaining bodyTy
-              bodyTy' = TypeSubstitution.substitute scope.substitution scope.body
+              scope = TypeSubstitution.underForAllWith e.typeInfoMemo sub0 remaining bodyTy
+              bodyTy' = TypeSubstitution.substituteWith e.typeInfoMemo scope.substitution scope.body
             in
               SemForAll scope.vars bodyTy' \moreSub ->
                 run (applyScopeSubst sub0 remaining scope.vars moreSub)
@@ -1026,7 +1031,7 @@ evalTypeApp env = case _, _ of
     | Just { head: name, tail: remaining } <- Array.uncons vars ->
         let
           rest = if Array.null remaining then bodyTy else ForAll remaining bodyTy
-          instantiated = TypeSubstitution.substitute (Map.singleton name ty) rest
+          instantiated = TypeSubstitution.substituteWith e.typeInfoMemo (Map.singleton name ty) rest
         in
           SemTyped instantiated (evalTypeApp env fn ty)
   SemTyped _ fn, ty -> evalTypeApp env fn ty
@@ -1048,7 +1053,10 @@ evalTypeApp env = case _, _ of
 -- | Consume one explicitly quantified parameter with capture-avoiding
 -- | substitution across both the remaining signature and the body.
 instantiateNeutralType :: ExprType -> NeutralExpr -> Maybe NeutralExpr
-instantiateNeutralType arg expr = instantiateNeutralTypes [ arg ] expr
+instantiateNeutralType = instantiateNeutralTypeWith TypeSubstitution.noTypeInfo
+
+instantiateNeutralTypeWith :: TypeSubstitution.TypeInfoMemo -> ExprType -> NeutralExpr -> Maybe NeutralExpr
+instantiateNeutralTypeWith info arg expr = instantiateNeutralTypesWith info [ arg ] expr
 
 -- | Simultaneously consume `k <= length vars` leading quantifiers from a
 -- | `ForAll`-typed neutral expression. Applying all bindings in one
@@ -1056,18 +1064,21 @@ instantiateNeutralType arg expr = instantiateNeutralTypes [ arg ] expr
 -- | and any remaining quantifier colliding with free variables of `args` is
 -- | alpha-renamed consistently in BOTH the remaining signature and `body`.
 instantiateNeutralTypes :: Array ExprType -> NeutralExpr -> Maybe NeutralExpr
-instantiateNeutralTypes args (NeutralExpr (Typed (ForAll vars bodyTy) body))
+instantiateNeutralTypes = instantiateNeutralTypesWith TypeSubstitution.noTypeInfo
+
+instantiateNeutralTypesWith :: TypeSubstitution.TypeInfoMemo -> Array ExprType -> NeutralExpr -> Maybe NeutralExpr
+instantiateNeutralTypesWith info args (NeutralExpr (Typed (ForAll vars bodyTy) body))
   | not (Array.null args) && Array.length args <= Array.length vars =
       let
         k = Array.length args
         takenVars = Array.take k vars
         remaining = Array.drop k vars
-        argFreeVars = foldl (\acc ty -> Set.union acc (TypeSubstitution.typeVariables ty)) Set.empty args
         renamed =
-          if Array.null remaining then
-            { remVars: [], renameSub: Map.empty }
+          if Array.null remaining || not (Array.any (TypeSubstitution.hasFreeTypeVarsWith info remaining) args) then
+            { remVars: remaining, renameSub: Map.empty }
           else
             let
+              argFreeVars = foldl (\acc ty -> Set.union acc (TypeSubstitution.typeVariables ty)) Set.empty args
               bodyFreeVars = Set.union (TypeSubstitution.typeVariables bodyTy) (neutralTypeVariables body)
               avoid0 = Set.union (Set.fromFoldable vars) (Set.union argFreeVars bodyFreeVars)
               step acc v =
@@ -1084,12 +1095,12 @@ instantiateNeutralTypes args (NeutralExpr (Typed (ForAll vars bodyTy) body))
             in
               { remVars: res.remVars, renameSub: res.renameSub }
         sub = Map.union (Map.fromFoldable (Array.zip takenVars args)) renamed.renameSub
-        bodyTy' = TypeSubstitution.substitute sub bodyTy
+        bodyTy' = TypeSubstitution.substituteWith info sub bodyTy
         restTy = if Array.null renamed.remVars then bodyTy' else ForAll renamed.remVars bodyTy'
-        body' = substituteNeutralTypes sub body
+        body' = substituteNeutralTypesWith info sub body
       in
         Just (NeutralExpr (Typed restTy body'))
-instantiateNeutralTypes _ _ = Nothing
+instantiateNeutralTypesWith _ _ _ = Nothing
 
 freshNeutralTypeVar :: Set.Set String -> String -> String
 freshNeutralTypeVar avoid base = go 0
@@ -1144,8 +1155,8 @@ hasExplicitInlineForApp allowRef exprSize (Just dirs) args tail =
     Just (InlineArity n) | Array.length args >= n -> true
     _ -> false
 
-instantiateForValueCall :: NeutralExpr -> Array BackendSemantics -> Maybe NeutralExpr
-instantiateForValueCall (NeutralExpr (Typed outerTy@(ForAll _ _) body)) args =
+instantiateForValueCall :: TypeSubstitution.TypeInfoMemo -> NeutralExpr -> Array BackendSemantics -> Maybe NeutralExpr
+instantiateForValueCall info (NeutralExpr (Typed outerTy@(ForAll _ _) body)) args =
   let
     Tuple allVars strippedTy = peelAllForAll outerTy []
     inferred = unifyArgs strippedTy args Map.empty
@@ -1157,11 +1168,11 @@ instantiateForValueCall (NeutralExpr (Typed outerTy@(ForAll _ _) body)) args =
       inferred
       allVars
   in
-    Just (substituteNeutralTypes fullSubst (NeutralExpr (Typed strippedTy body)))
+    Just (substituteNeutralTypesWith info fullSubst (NeutralExpr (Typed strippedTy body)))
   where
   peelAllForAll (ForAll vs inner) acc = peelAllForAll inner (acc <> vs)
   peelAllForAll ty acc = Tuple acc ty
-instantiateForValueCall _ _ = Nothing
+instantiateForValueCall _ _ _ = Nothing
 
 inferDictVarsFromCall :: Array String -> NeutralExpr -> Array BackendSemantics -> Map String ExprType
 inferDictVarsFromCall dictVars body args =
@@ -1308,13 +1319,13 @@ unifyType pat act s = case pat, act of
     TypeApp inner prev -> flattenTypeApp inner (prev <> more)
     other -> TypeApp other more
 
-substituteNeutralTypes :: Map String ExprType -> NeutralExpr -> NeutralExpr
-substituteNeutralTypes subst expression
+substituteNeutralTypesWith :: TypeSubstitution.TypeInfoMemo -> Map String ExprType -> NeutralExpr -> NeutralExpr
+substituteNeutralTypesWith info subst expression
   | Map.isEmpty subst = expression
-  | otherwise = fromMaybe expression (substituteNeutralTypesMaybe subst expression)
+  | otherwise = fromMaybe expression (substituteNeutralTypesMaybeWith info subst expression)
 
-substituteNeutralTypesMaybe :: Map String ExprType -> NeutralExpr -> Maybe NeutralExpr
-substituteNeutralTypesMaybe subst
+substituteNeutralTypesMaybeWith :: TypeSubstitution.TypeInfoMemo -> Map String ExprType -> NeutralExpr -> Maybe NeutralExpr
+substituteNeutralTypesMaybeWith info subst
   | Map.isEmpty subst = \_ -> Nothing
   | otherwise = go
   where
@@ -1330,23 +1341,23 @@ substituteNeutralTypesMaybe subst
       _ -> Nothing
     Typed (ForAll vars bodyTy) body ->
       let
-        scope = TypeSubstitution.underForAllAvoidLazy (\_ -> typeNames expression) subst vars bodyTy
+        scope = TypeSubstitution.underForAllAvoidLazyWith info (\_ -> typeNames expression) subst vars bodyTy
       in
         if Map.isEmpty scope.substitution && scope.vars == vars then Nothing
         else
           let
-            ty' = TypeSubstitution.substituteMaybe scope.substitution scope.body
-            body' = substituteNeutralTypesMaybe scope.substitution body
+            ty' = TypeSubstitution.substituteMaybeWith info scope.substitution scope.body
+            body' = substituteNeutralTypesMaybeWith info scope.substitution body
           in
             if scope.vars == vars then case ty', body' of
               Nothing, Nothing -> Nothing
               _, _ -> Just $ NeutralExpr $ Typed (ForAll vars (fromMaybe scope.body ty')) (fromMaybe body body')
             else
               Just $ NeutralExpr $ Typed (ForAll scope.vars (fromMaybe scope.body ty')) (fromMaybe body body')
-    Typed ty body -> case TypeSubstitution.substituteMaybe subst ty, go body of
+    Typed ty body -> case TypeSubstitution.substituteMaybeWith info subst ty, go body of
       Nothing, Nothing -> Nothing
       ty', body' -> Just $ NeutralExpr $ Typed (fromMaybe ty ty') (fromMaybe body body')
-    Syn.TypeApp fn ty -> case go fn, TypeSubstitution.substituteMaybe subst ty of
+    Syn.TypeApp fn ty -> case go fn, TypeSubstitution.substituteMaybeWith info subst ty of
       Nothing, Nothing -> Nothing
       fn', ty' -> Just $ NeutralExpr $ Syn.TypeApp (fromMaybe fn fn') (fromMaybe ty ty')
     App fn args -> case go fn, mapChangedNEA go args of
@@ -2181,7 +2192,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternEx
           Just ty -> e.instantiateNeutral ty expr
           Nothing -> Nothing
       else
-        instantiateNeutralTypes (Array.take k leadingTys) expr =
+        instantiateNeutralTypesWith e.typeInfoMemo (Array.take k leadingTys) expr =
       evalExternFromImplWithProfile profile env qual (Tuple analysis (ExternExpr group instantiated)) tail
 -- A directive-authorized value application of a `ForAll`-quantified external
 -- (e.g. compiler-synthesized dictionary applications like `bindStateT monad`
@@ -2207,7 +2218,7 @@ evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternEx
                allowHeuristicInlining Release env qual
                  && shouldInlineExternApp env (Array.null group) qual analysis expr args
          )
-  , Just instantiated <- instantiateForValueCall expr args =
+  , Just instantiated <- instantiateForValueCall e.typeInfoMemo expr args =
       evalExternFromImplWithProfile Release env qual (Tuple analysis (ExternExpr group instantiated)) spine
 -- A value application does not instantiate the implementation's quantifiers.
 -- Inlining it would attach its generic annotations to caller expressions; a
@@ -2237,11 +2248,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
         instantiateDictOwner body mbArgs = case mbDictTy of
           Just (ForAll dictVars dictHeadTy) ->
             let
+              info = (unwrap env).typeInfoMemo
               alignedDictTys = stripExtraKindTysCount (Array.length dictVars) dictTys
             in
               if Array.length alignedDictTys >= Array.length dictVars then
                 let sub = Map.fromFoldable (Array.zip dictVars (Array.take (Array.length dictVars) alignedDictTys))
-                in Just (substituteNeutralTypes sub body)
+                in Just (substituteNeutralTypesWith info sub body)
               else case dictInstTy of
                 Just actualDictTy ->
                   let
@@ -2250,24 +2262,25 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                       (\m v -> Map.insert v (fromMaybe Any (Map.lookup v unified)) m)
                       Map.empty
                       dictVars
-                  in Just (substituteNeutralTypes sub body)
+                  in Just (substituteNeutralTypesWith info sub body)
                 Nothing ->
                   case mbArgs of
                     Just args ->
                       let sub = inferDictVarsFromCall dictVars body args
-                      in Just (substituteNeutralTypes sub body)
+                      in Just (substituteNeutralTypesWith info sub body)
                     Nothing ->
                       let sub = foldl (\m v -> Map.insert v Any m) Map.empty dictVars
-                      in Just (substituteNeutralTypes sub body)
+                      in Just (substituteNeutralTypesWith info sub body)
           _ -> Just body
         instantiateDictBody body tys mbArgs = case body of
           NeutralExpr (Typed (ForAll vars _) _) ->
             let
+              info = (unwrap env).typeInfoMemo
               aligned = stripExtraKindTysCount (countForAllVars body) tys
               k = min (Array.length vars) (Array.length aligned)
             in
               if k > 0 then
-                case instantiateNeutralTypes (Array.take k aligned) body of
+                case instantiateNeutralTypesWith info (Array.take k aligned) body of
                   Just body1 ->
                     let
                       remTys = Array.drop k aligned
@@ -2277,8 +2290,8 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                         _ -> Just (Tuple body1 remTys)
                   Nothing -> Nothing
               else case mbArgs of
-                Just args -> map (\b -> Tuple b []) (instantiateForValueCall body args)
-                Nothing -> Just (Tuple (eraseForAllToAny body) [])
+                Just args -> map (\b -> Tuple b []) (instantiateForValueCall info body args)
+                Nothing -> Just (Tuple (eraseForAllToAny info body) [])
           _ -> Just (Tuple body tys)
         instantiateFull mbArgs = do
           bodyAfterDict <- instantiateDictOwner rawBody mbArgs
@@ -2779,16 +2792,16 @@ countForAllVars (NeutralExpr (Typed ty _)) = go ty
   go _ = 0
 countForAllVars _ = 0
 
-eraseForAllToAny :: NeutralExpr -> NeutralExpr
-eraseForAllToAny (NeutralExpr (Typed outerTy@(ForAll _ _) inner)) =
+eraseForAllToAny :: TypeSubstitution.TypeInfoMemo -> NeutralExpr -> NeutralExpr
+eraseForAllToAny info (NeutralExpr (Typed outerTy@(ForAll _ _) inner)) =
   let
     peel (ForAll vs b) acc = peel b (acc <> vs)
     peel ty acc = Tuple acc ty
     Tuple allVars strippedTy = peel outerTy []
     sub = foldl (\m v -> Map.insert v Any m) Map.empty allVars
   in
-    substituteNeutralTypes sub (NeutralExpr (Typed strippedTy inner))
-eraseForAllToAny expr = expr
+    substituteNeutralTypesWith info sub (NeutralExpr (Typed strippedTy inner))
+eraseForAllToAny _ expr = expr
 
 -- | Tente d'évaluer une référence externe (FFI) si une implémentation sémantique est fournie.
 evalExternRefFromImpl :: Env -> Qualified Ident -> Tuple BackendAnalysis ExternImpl -> BackendSemantics
@@ -2798,10 +2811,11 @@ evalExternRefFromImpl env qual (Tuple _ impl) = case impl of
         eval (envForGroup env (EvalExtern qual) InlineRef group) expr
   ExternDict group mbDictTy props ->
     let
+      info = (unwrap env).typeInfoMemo
       dictEraseSub = case mbDictTy of
         Just (ForAll dictVars _) -> foldl (\m v -> Map.insert v Any m) Map.empty dictVars
         _ -> Map.empty
-      sanitizeBody expr = eraseForAllToAny (substituteNeutralTypes dictEraseSub expr)
+      sanitizeBody expr = eraseForAllToAny info (substituteNeutralTypesWith info dictEraseSub expr)
     in
       NeutLit $ LitRecord $ map
         ( \(Prop prop (Tuple _ expr)) ->
@@ -3612,15 +3626,35 @@ shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
   (s.complexity <= Deref && s.size < 16)
     || (Map.isEmpty s.usages && not s.externs && s.size < 64)
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
-    || (delayed && or (Array.zipWith shouldInlineExternAppArg s.args args) && s.size < 16)
-    || (withinBudget && isNonRec && delayed && s.size < 64 && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
-    || (withinBudget && isNonRec && delayed && s.size < 256 && returnsRecord body && or (Array.zipWith shouldInlineExternDictArg s.args args) && not (hasLocalRecFast an body))
-    || (withinBudget && isNonRec && delayed && Array.length s.args <= Array.length args && s.size < 128 && or (Array.zipWith shouldInlineExternSingleLambdaArg s.args args) && not (hasLocalRecFast an body))
+    || (delayed && s.size < 16 && anyZipWith shouldInlineExternAppArg s.args args)
+    || (withinBudget && isNonRec && delayed &&
+          let
+            dictCandidate =
+              (s.size < 64 || (s.size < 256 && returnsRecord body))
+                && anyZipWith shouldInlineExternDictArg s.args args
+            lambdaCandidate =
+              not dictCandidate
+                && Array.length s.args <= Array.length args
+                && s.size < 128
+                && anyZipWith shouldInlineExternSingleLambdaArg s.args args
+          in
+            (dictCandidate || lambdaCandidate) && not (hasLocalRecFast e.hasLocalRecMemo an body)
+       )
   where
   delayed = Array.length s.args > 0
   withinBudget =
     e.inlineWeight + s.size <= maxHeuristicInlineWeight
       && argsInlineWeight (maxHeuristicInlineWeight - s.size) args + s.size <= maxHeuristicInlineWeight
+
+anyZipWith :: forall a b. (a -> b -> Boolean) -> Array a -> Array b -> Boolean
+anyZipWith p xs ys = loop 0
+  where
+  n = min (Array.length xs) (Array.length ys)
+  loop i
+    | i >= n = false
+    | otherwise = case Array.index xs i, Array.index ys i of
+        Just a, Just b -> p a b || loop (i + 1)
+        _, _ -> false
 
 returnsRecord :: NeutralExpr -> Boolean
 returnsRecord (NeutralExpr syn) = case syn of
@@ -3633,8 +3667,8 @@ returnsRecord (NeutralExpr syn) = case syn of
 
 -- | Fast guard before scanning for `LetRec`: `analyze` marks every `LetRec`
 -- | `NonTrivial` (absorbing under `max`), so non-`NonTrivial` terms never have one.
-hasLocalRecFast :: BackendAnalysis -> NeutralExpr -> Boolean
-hasLocalRecFast (BackendAnalysis s) expr = s.complexity == NonTrivial && hasLocalRec expr
+hasLocalRecFast :: (NeutralExpr -> Boolean) -> BackendAnalysis -> NeutralExpr -> Boolean
+hasLocalRecFast memo (BackendAnalysis s) expr = s.complexity == NonTrivial && memo expr
 
 hasLocalRec :: NeutralExpr -> Boolean
 hasLocalRec (NeutralExpr syn) = case syn of
