@@ -29,6 +29,7 @@ module PureScript.Backend.Optimizer.Semantics
   , ExternImpl(..)
   , BackendSemantics(..)
   , ExternSpine(..)
+  , deref
   , evalAccessor
   , evalApp
   , evalAssocOp
@@ -1760,7 +1761,8 @@ evalPrimOp env = case _ of
         , NeutLit (LitInt b) <- deref y ->
             liftBoolean (evalPrimOpOrd op a b)
       OpNumberNum OpSubtract
-        | NeutLit (LitNumber 0.0) <- deref x ->
+        | NeutLit (LitNumber a) <- deref x
+        , a == 0.0 && (1.0 / a) < 0.0 ->
             evalPrimOp env (Op1 OpNumberNegate y)
       OpNumberNum op
         | Just result <- evalPrimOpNumNumber op x y ->
@@ -1774,11 +1776,11 @@ evalPrimOp env = case _ of
         , NeutLit (LitString b) <- deref y ->
             liftBoolean (evalPrimOpOrd op a b)
       OpStringAppend
-        | NeutLit (LitString a) <- x
-        , NeutLit (LitString b) <- y ->
+        | NeutLit (LitString a) <- deref x
+        , NeutLit (LitString b) <- deref y ->
             liftString (a <> b)
       OpArrayIndex
-        | NeutLit (LitInt n) <- y ->
+        | NeutLit (LitInt n) <- deref y ->
             evalAccessor env x (GetIndex n)
       OpBooleanAnd -> -- Lazy operator should not be reassociated
 
@@ -1859,7 +1861,8 @@ evalPrimOpNumInt op x y
           if b > 0 && res > a || b < 0 && res < a then Nothing
           else Just $ liftInt res
         OpDivide ->
-          Just $ liftInt (a / b)
+          if a == (-2147483648) && b == (-1) then Nothing
+          else Just $ liftInt (a / b)
         OpMod ->
           Just $ liftInt (a `mod` b)
   | otherwise =
@@ -1879,7 +1882,10 @@ evalPrimOpNot = case _ of
       OpIntOrd ord ->
         liftOp2 (OpIntOrd (primOpOrdNot ord)) x y
       OpNumberOrd ord ->
-        liftOp2 (OpNumberOrd (primOpOrdNot ord)) x y
+        case ord of
+          OpEq -> liftOp2 (OpNumberOrd OpNotEq) x y
+          OpNotEq -> liftOp2 (OpNumberOrd OpEq) x y
+          _ -> liftOp1 OpBooleanNot (liftOp2 op x y)
       OpStringOrd ord ->
         liftOp2 (OpStringOrd (primOpOrdNot ord)) x y
       OpCharOrd ord ->
@@ -1902,10 +1908,13 @@ primOpOrdNot = case _ of
 -- | Détermine si un opérateur binaire primitif est associatif (utile pour la réorganisation des expressions).
 -- | Les opérations flottantes IEEE-754 (`OpNumberNum`) ne sont pas associatives :
 -- | ex. `(x + (-1e16)) + 1.0 /= x + ((-1e16) + 1.0)`.
+-- | De même, `OpIntNum OpMultiply` n'est pas associatif sous la sémantique JS `(x * y) | 0`
+-- | dès qu'un produit dépasse 2^53 (perte de précision flottante 64 bits avant troncature),
+-- | ex. `(3 * 100000007) * 100000007 == 1234823828 /= 1234823824 == 3 * (100000007 * 100000007)`.
+-- | En revanche, `OpIntNum OpAdd` est strictement associatif (sommes dans [-2^32, 2^32 - 2] exactes en double).
 isAssocPrimOp :: BackendOperator2 -> Boolean
 isAssocPrimOp = case _ of
   OpIntNum OpAdd -> true
-  OpIntNum OpMultiply -> true
   OpStringAppend -> true
   _ -> false
 
@@ -2383,7 +2392,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
           Just (InlineArity _) ->
             Nothing
           _ ->
-            case expr of
+            case unwrapNeutralTyped expr of
               NeutralExpr (Lit lit) | shouldInlineExternLiteral lit ->
                 Just $ eval (envForGroup env ref InlineRef group) expr
               _ | allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr ->
@@ -2663,12 +2672,9 @@ shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
       Nothing ->
         heuristicCanReduce valSpine
   where
-  unwrapLit (NeutralExpr (Typed _ inner)) = unwrapLit inner
-  unwrapLit other = other
-
   heuristicCanReduce = case _ of
     [] ->
-      case unwrapLit expr of
+      case unwrapNeutralTyped expr of
         NeutralExpr (Lit lit) -> shouldInlineExternLiteral lit
         _ -> allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr
     valApps
@@ -3803,6 +3809,11 @@ shouldInlineExternAccessor :: Qualified Ident -> BackendAnalysis -> NeutralExpr 
 shouldInlineExternAccessor _ (BackendAnalysis s) _ _ =
   (s.complexity <= Deref && s.size < 16)
     || (s.complexity <= KnownSize && s.size < 8 && Map.isEmpty s.usages)
+
+unwrapNeutralTyped :: NeutralExpr -> NeutralExpr
+unwrapNeutralTyped = case _ of
+  NeutralExpr (Typed _ inner) -> unwrapNeutralTyped inner
+  other -> other
 
 -- | Décide s'il faut inliner un littéral externe (souvent toujours vrai).
 shouldInlineExternLiteral :: Literal NeutralExpr -> Boolean

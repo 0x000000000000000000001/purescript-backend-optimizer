@@ -207,7 +207,9 @@ esString :: forall a. String -> Dodo.Doc a
 esString = Dodo.text <<< esEscapeString
 
 esNumber :: forall a. Number -> Dodo.Doc a
-esNumber = Dodo.text <<< show
+esNumber n
+  | n == 0.0 && (1.0 / n) < 0.0 = Dodo.text "-0.0"
+  | otherwise = Dodo.text (show n)
 
 esInt :: forall a. Int -> Dodo.Doc a
 esInt = Dodo.text <<< show

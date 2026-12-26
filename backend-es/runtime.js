@@ -31,3 +31,9 @@ export function intDiv(x, y) {
   if (y < 0) return -Math.floor(x / -y);
   return 0;
 }
+
+export function intMod(x, y) {
+  if (y === 0) return 0;
+  const yy = Math.abs(y);
+  return ((x % yy) + yy) % yy;
+}

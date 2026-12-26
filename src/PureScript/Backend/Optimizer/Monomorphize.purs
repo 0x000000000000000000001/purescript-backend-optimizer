@@ -868,6 +868,20 @@ stripStaticConstraints dictArgs = case _ of
   ForAll vars body -> ForAll vars (stripStaticConstraints dictArgs body)
   t -> t
 
+-- | PureScript-defined Prelude bindings that have dedicated semantic intrinsics
+-- | in `Semantics.Foreign` (required for IEEE-754 `-0.0` negation and `NaN`
+-- | ordering comparisons, where Prelude's PureScript bodies diverge from
+-- | IEEE-754). Never monomorphize them into renamed clones, so
+-- | `coreForeignSemantics` always recognizes them.
+isSemanticIntrinsic :: String -> Boolean
+isSemanticIntrinsic = case _ of
+  "Data.Ring.negate" -> true
+  "Data.Ord.lessThan" -> true
+  "Data.Ord.lessThanOrEq" -> true
+  "Data.Ord.greaterThan" -> true
+  "Data.Ord.greaterThanOrEq" -> true
+  _ -> false
+
 -- | True for pure data constructors (`ExprConstructor`), newtype identities
 -- | (`IsNewtype`), and single-field typeclass dictionary identities
 -- | (`IsTypeClassConstructor`). None of these reference callees: PBO already
@@ -901,7 +915,7 @@ collectExprState globalAstMap modName st expr = case expr of
           let
             seen' = Set.insert qualName st.seenGlobals
           in
-            if isPureConstructorOrNewtype binding then { insts: st.insts, seenGlobals: seen' }
+            if isPureConstructorOrNewtype binding || isSemanticIntrinsic qualName then { insts: st.insts, seenGlobals: seen' }
             else case bAnn.type of
               Just t ->
                 let
@@ -936,6 +950,7 @@ collectExprState globalAstMap modName st expr = case expr of
              qualName = unwrap mod <> "." <> name
           in
             case Map.lookup qualName globalAstMap of
+              _ | isSemanticIntrinsic qualName -> st2
               Just binding | isPureConstructorOrNewtype binding -> st2
               mbBinding ->
                 let
@@ -2290,7 +2305,7 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
       -- specializations. Keep their collected type information and traverse
       -- their bodies in `jobs`, but never rewrite calls into nonexistent
       -- specialized names inside another specialization's static arguments.
-      specializationMap = Map.filterKeys (\name -> Map.member name globalAstMap && isEligible name) currentMap
+      specializationMap = Map.filterKeys (\name -> not (isSemanticIntrinsic name) && Map.member name globalAstMap && isEligible name) currentMap
       -- Only entries that can still contribute get a job. Foreign/intrinsic
       -- names, typed-only instantiations and caller-less entries can only
       -- return `Nothing`; filtering them here means skipped entries cost
@@ -2298,7 +2313,8 @@ transitiveCollectEligibleWithReads isEligible runJobs globalAstMap initialMap =
       -- after round.
       jobs = Array.concatMap
         ( \(Tuple qualName typeMap) ->
-            case Map.lookup qualName globalAstMap of
+            if isSemanticIntrinsic qualName then []
+            else case Map.lookup qualName globalAstMap of
               Nothing -> []
               Just binding | isPureConstructorOrNewtype binding -> []
               Just binding ->

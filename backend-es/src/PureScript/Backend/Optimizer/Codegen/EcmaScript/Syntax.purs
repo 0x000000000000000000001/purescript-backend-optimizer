@@ -208,6 +208,7 @@ data EsRuntimeOp a
   | EsRange a a
   | EsFail
   | EsIntDiv a a
+  | EsIntMod a a
 
 derive instance Eq a => Eq (EsRuntimeOp a)
 derive instance Functor EsRuntimeOp
@@ -218,6 +219,7 @@ instance Foldable EsRuntimeOp where
     EsRange a b -> f a <> f b
     EsFail -> mempty
     EsIntDiv a b -> f a <> f b
+    EsIntMod a b -> f a <> f b
   foldr a = foldrDefault a
   foldl a = foldlDefault a
 
@@ -499,6 +501,11 @@ print opts syn = case syn of
           [ snd (print opts (syntaxOf a))
           , snd (print opts (syntaxOf b))
           ]
+      EsIntMod a b ->
+        printPure opts $ esApp (Dodo.text "$runtime.intMod")
+          [ snd (print opts (syntaxOf a))
+          , snd (print opts (syntaxOf b))
+          ]
       EsFail ->
         Dodo.text "$runtime.fail()"
   EsCall a bs -> do
@@ -519,7 +526,17 @@ print opts syn = case syn of
     printEsBinaryOp opts (esBinaryFixity op) lhs rhs
   EsUnary op a -> do
     let p1 = EsPrecPrefix
-    let a' = wrapPrec p1 (print opts (syntaxOf a))
+    let inner = syntaxOf a
+    let
+      a' = case op, inner of
+        EsNegate, EsUnary EsNegate _ ->
+          Dodo.Common.jsParens (snd (print opts inner))
+        EsNegate, EsInt n | n < 0 ->
+          Dodo.Common.jsParens (snd (print opts inner))
+        EsNegate, EsNumber n | n < 0.0 || (n == 0.0 && 1.0 / n < 0.0) ->
+          Dodo.Common.jsParens (snd (print opts inner))
+        _, _ ->
+          wrapPrec p1 (print opts inner)
     Tuple p1 $ Dodo.text (printEsUnaryOp op) <> a'
   EsAssign a b ->
     Tuple EsPrecStatement $ Dodo.words [ snd (print opts (syntaxOf a)), Dodo.text "=", snd (print opts (syntaxOf b)) ]
@@ -600,10 +617,10 @@ esBinaryFixity = case _ of
   EsBitShiftLeft -> fixity false 8 "<<"
   EsBitShitRight -> fixity false 8 ">>"
   EsZeroFillShiftRight -> fixity false 8 ">>>"
-  EsAdd -> fixity true 9 "+"
+  EsAdd -> fixity false 9 "+"
   EsSubtract -> fixity false 9 "-"
   EsDivide -> fixity false 10 "/"
-  EsMultiply -> fixity true 10 "*"
+  EsMultiply -> fixity false 10 "*"
   EsRemainder -> fixity false 10 "%"
   where
   fixity associative precedence symbol =

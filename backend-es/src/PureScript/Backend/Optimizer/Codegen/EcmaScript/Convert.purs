@@ -669,7 +669,7 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
       OpIntBitNot ->
         build $ EsUnary EsBitNegate expr
       OpIntNegate ->
-        build $ EsUnary EsNegate expr
+        build $ EsBinary EsBitOr (build (EsUnary EsNegate expr)) (build (EsInt 0))
       OpNumberNegate ->
         build $ EsUnary EsNegate expr
       OpArrayLength ->
@@ -711,6 +711,8 @@ codegenPrimOp env@(CodegenEnv { options }) = case _ of
         case num of
           OpDivide ->
             build $ EsRuntime $ EsIntDiv expr1 expr2
+          OpMod ->
+            build $ EsRuntime $ EsIntMod expr1 expr2
           _ ->
             build $ EsBinary EsBitOr (build (EsBinary (numOp num) expr1 expr2)) (build (EsInt 0))
       OpIntOrd ord ->

@@ -33,7 +33,7 @@ defaultDirectives =
 
   Control.Category.categoryFn.identity always
 
-  Data.Ring.negate always
+  Data.Ring.negate arity=1
   Data.Ring.sub always
   Data.Ring.ringInt always
   Data.Ring.ringNumber always
@@ -44,10 +44,10 @@ defaultDirectives =
   Data.Semiring.semiringInt always
   Data.Semiring.semiringNumber always
   Data.Ord.compare always
-  Data.Ord.lessThan always
-  Data.Ord.greaterThan always
-  Data.Ord.lessThanOrEq always
-  Data.Ord.greaterThanOrEq always
+  Data.Ord.lessThan arity=1
+  Data.Ord.greaterThan arity=1
+  Data.Ord.lessThanOrEq arity=1
+  Data.Ord.greaterThanOrEq arity=1
   Data.Ord.ordInt always
   Data.Eq.eq always
   Data.Eq.notEq always

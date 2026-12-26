@@ -20,9 +20,9 @@ import Data.Maybe (Maybe(..))
 import Data.String as String
 import Data.String.CodeUnits as SCU
 import Data.Tuple (Tuple(..))
-import Prelude (comparing, eq, map, not, otherwise, show, ($), (&&), (-), (<$>), (<<<), (<=), (<>), (==))
-import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Prop(..), Qualified(..), propKey)
-import PureScript.Backend.Optimizer.Semantics (BackendSemantics(..), Env, EvalRef(..), ExternSpine(..), evalAccessor, evalApp, evalAssocOp, evalMkFn, evalPrimOp, evalUncurriedApp, evalUncurriedEffectApp, evalUpdate, liftBoolean, makeEffectBind, makeLet)
+import Prelude (comparing, eq, map, not, otherwise, show, ($), (&&), (-), (/), (<$>), (<<<), (<=), (<>), (==), (>))
+import PureScript.Backend.Optimizer.CoreFn (Ident(..), Literal(..), ModuleName(..), Prop(..), Qualified(..), propKey, propValue)
+import PureScript.Backend.Optimizer.Semantics (BackendSemantics(..), Env, EvalRef(..), ExternSpine(..), deref, evalAccessor, evalApp, evalAssocOp, evalMkFn, evalPrimOp, evalUncurriedApp, evalUncurriedEffectApp, evalUpdate, liftBoolean, makeEffectBind, makeLet)
 import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendEffect(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorNum(..), BackendOperatorOrd(..))
 
 type ForeignEval =
@@ -66,6 +66,10 @@ coreForeignSemantics = Map.fromFoldable semantics
     , data_int_bits_shr
     , data_int_bits_xor
     , data_int_bits_zshr
+    , data_ord_greaterThan
+    , data_ord_greaterThanOrEq
+    , data_ord_lessThan
+    , data_ord_lessThanOrEq
     , data_ord_ordBoolean
     , data_ord_ordBooleanImpl
     , data_ord_ordChar
@@ -181,6 +185,99 @@ data_eq_eqCharImpl = Tuple (qualified "Data.Eq" "eqCharImpl") $ primBinaryOperat
 data_eq_eqStringImpl :: ForeignSemantics
 data_eq_eqStringImpl = Tuple (qualified "Data.Eq" "eqStringImpl") $ primBinaryOperator (OpStringOrd OpEq)
 
+data_ord_lessThan :: ForeignSemantics
+data_ord_lessThan = Tuple (qualified "Data.Ord" "lessThan") $ primOrdRelationOp OpLt
+
+data_ord_lessThanOrEq :: ForeignSemantics
+data_ord_lessThanOrEq = Tuple (qualified "Data.Ord" "lessThanOrEq") $ primOrdRelationOp OpLte
+
+data_ord_greaterThan :: ForeignSemantics
+data_ord_greaterThan = Tuple (qualified "Data.Ord" "greaterThan") $ primOrdRelationOp OpGt
+
+data_ord_greaterThanOrEq :: ForeignSemantics
+data_ord_greaterThanOrEq = Tuple (qualified "Data.Ord" "greaterThanOrEq") $ primOrdRelationOp OpGte
+
+primOrdRelationOp :: BackendOperatorOrd -> ForeignEval
+primOrdRelationOp ordOp env _ = case _ of
+  [ ExternApp args ]
+    | Just { head: dict, tail } <- Array.uncons args
+    , Just mkOp <- knownOrdDict dict ->
+        Just $ applyOrd (mkOp ordOp) tail
+  _ ->
+    Nothing
+  where
+  applyOrd op = case _ of
+    [] ->
+      SemLam Nothing 0 \a ->
+        SemLam Nothing 0 \b ->
+          evalPrimOp env (Op2 op a b)
+    [ a ] ->
+      SemLam Nothing 0 \b ->
+        evalPrimOp env (Op2 op a b)
+    [ a, b ] ->
+      evalPrimOp env (Op2 op a b)
+    other ->
+      case Array.index other 0, Array.index other 1 of
+        Just a, Just b -> evalApp env (evalPrimOp env (Op2 op a b)) (Array.drop 2 other)
+        _, _ -> SemLam Nothing 0 \a -> SemLam Nothing 0 \b -> evalPrimOp env (Op2 op a b)
+
+  knownOrdDict = case _ of
+    SemTyped _ d -> knownOrdDict d
+    SemTypeApp _ d -> knownOrdDict d
+    SemRef (EvalExtern qual) [] _ -> knownOrdQual qual
+    NeutVar qual -> knownOrdQual qual
+    NeutStop qual -> knownOrdQual qual
+    NeutLit (LitRecord props) ->
+      case findProp "compare" props of
+        Just cmp -> knownCompareFn cmp
+        Nothing -> Nothing
+    _ -> Nothing
+
+  knownOrdQual qual
+    | isQualified "Data.Ord" "ordNumber" qual = Just OpNumberOrd
+    | isQualified "Data.Ord" "ordInt" qual = Just OpIntOrd
+    | isQualified "Data.Ord" "ordBoolean" qual = Just OpBooleanOrd
+    | isQualified "Data.Ord" "ordChar" qual = Just OpCharOrd
+    | isQualified "Data.Ord" "ordString" qual = Just OpStringOrd
+    | otherwise = Nothing
+
+  knownCompareFn = case _ of
+    SemTyped _ c -> knownCompareFn c
+    SemTypeApp _ c -> knownCompareFn c
+    SemRef (EvalExtern qual) sp _ ->
+      case Array.filter isValSpine sp of
+        [ ExternApp [ lt, eq_, gt ] ]
+          | isOrderingCtor "LT" lt && isOrderingCtor "EQ" eq_ && isOrderingCtor "GT" gt ->
+              knownOrdImplQual qual
+        _ -> Nothing
+    NeutApp fn [ lt, eq_, gt ]
+      | isOrderingCtor "LT" lt && isOrderingCtor "EQ" eq_ && isOrderingCtor "GT" gt ->
+          case unwrapHeadQual fn of
+            Just qual -> knownOrdImplQual qual
+            Nothing -> Nothing
+    _ -> Nothing
+
+  knownOrdImplQual qual
+    | isQualified "Data.Ord" "ordNumberImpl" qual = Just OpNumberOrd
+    | isQualified "Data.Ord" "ordIntImpl" qual = Just OpIntOrd
+    | isQualified "Data.Ord" "ordBooleanImpl" qual = Just OpBooleanOrd
+    | isQualified "Data.Ord" "ordCharImpl" qual = Just OpCharOrd
+    | isQualified "Data.Ord" "ordStringImpl" qual = Just OpStringOrd
+    | otherwise = Nothing
+
+  isOrderingCtor ctor = case _ of
+    SemTyped _ x -> isOrderingCtor ctor x
+    SemTypeApp _ x -> isOrderingCtor ctor x
+    NeutData qual _ _ _ [] -> isQualified "Data.Ordering" ctor qual
+    SemRef (EvalExtern qual) [] _ -> isQualified "Data.Ordering" ctor qual
+    NeutVar qual -> isQualified "Data.Ordering" ctor qual
+    _ -> false
+
+  isValSpine = case _ of
+    ExternTypeApp _ -> false
+    ExternDictType _ -> false
+    _ -> true
+
 data_ord_ordBoolean :: ForeignSemantics
 data_ord_ordBoolean = Tuple (qualified "Data.Ord" "ordBoolean") $ primOrdOperator OpBooleanOrd
 
@@ -232,23 +329,78 @@ data_ring_negate :: ForeignSemantics
 data_ring_negate = Tuple (qualified "Data.Ring" "negate") go
   where
   go env _ = case _ of
-    [ ExternApp [ dict ] ]
-      | Just op <- ringNegation dict ->
-          Just $ SemLam Nothing 0 \a -> evalPrimOp env (Op1 op a)
+    [ ExternApp args ]
+      | Just { head: dict, tail } <- Array.uncons args
+      , Just op <- ringNegation env dict ->
+          Just case Array.uncons tail of
+            Nothing ->
+              SemLam Nothing 0 \a -> evalPrimOp env (Op1 op a)
+            Just { head: a, tail: rest }
+              | Array.null rest ->
+                  evalPrimOp env (Op1 op a)
+              | otherwise ->
+                  evalApp env (evalPrimOp env (Op1 op a)) rest
     _ -> Nothing
 
-  ringNegation = case _ of
-    SemTyped _ dict -> ringNegation dict
-    SemTypeApp _ dict -> ringNegation dict
+  ringNegation env = case _ of
+    SemTyped _ dict -> ringNegation env dict
+    SemTypeApp _ dict -> ringNegation env dict
     SemRef (EvalExtern qual) [] _ -> knownRing qual
     NeutVar qual -> knownRing qual
     NeutStop qual -> knownRing qual
+    NeutLit (LitRecord props) ->
+      case findProp "sub" props, findProp "Semiring0" props of
+        Just subFn, Just srFn ->
+          case unwrapHeadQual subFn of
+            Just q
+              | isQualified "Data.Ring" "numSub" q && isKnownZeroNum env srFn ->
+                  Just OpNumberNegate
+              | isQualified "Data.Ring" "intSub" q && isKnownZeroInt env srFn ->
+                  Just OpIntNegate
+            _ -> Nothing
+        _, _ -> Nothing
     _ -> Nothing
+
+  isKnownZeroNum env srFn =
+    case deref (evalApp env srFn [ NeutPrimUndefined ]) of
+      SemRef (EvalExtern qual) [] _ -> isQualified "Data.Semiring" "semiringNumber" qual
+      NeutVar qual -> isQualified "Data.Semiring" "semiringNumber" qual
+      NeutLit (LitRecord srProps) ->
+        case findProp "zero" srProps of
+          Just z -> case deref z of
+            NeutLit (LitNumber n) -> n == 0.0 && (1.0 / n) > 0.0
+            _ -> false
+          Nothing -> false
+      _ -> false
+
+  isKnownZeroInt env srFn =
+    case deref (evalApp env srFn [ NeutPrimUndefined ]) of
+      SemRef (EvalExtern qual) [] _ -> isQualified "Data.Semiring" "semiringInt" qual
+      NeutVar qual -> isQualified "Data.Semiring" "semiringInt" qual
+      NeutLit (LitRecord srProps) ->
+        case findProp "zero" srProps of
+          Just z -> case deref z of
+            NeutLit (LitInt 0) -> true
+            _ -> false
+          Nothing -> false
+      _ -> false
 
   knownRing qual
     | isQualified "Data.Ring" "ringNumber" qual = Just OpNumberNegate
     | isQualified "Data.Ring" "ringInt" qual = Just OpIntNegate
     | otherwise = Nothing
+
+findProp :: String -> Array (Prop BackendSemantics) -> Maybe BackendSemantics
+findProp name = Array.findMap (\p -> if propKey p == name then Just (propValue p) else Nothing)
+
+unwrapHeadQual :: BackendSemantics -> Maybe (Qualified Ident)
+unwrapHeadQual = case _ of
+  SemTyped _ x -> unwrapHeadQual x
+  SemTypeApp _ x -> unwrapHeadQual x
+  SemRef (EvalExtern qual) [] _ -> Just qual
+  NeutVar qual -> Just qual
+  NeutStop qual -> Just qual
+  _ -> Nothing
 
 data_ring_numSub :: ForeignSemantics
 data_ring_numSub = Tuple (qualified "Data.Ring" "numSub") $ primBinaryOperator (OpNumberNum OpSubtract)
