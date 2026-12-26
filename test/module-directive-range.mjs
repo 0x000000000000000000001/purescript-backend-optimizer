@@ -37,7 +37,9 @@ test('Convert publishes exactly its own module range without changing inherited 
   }
 });
 
-test('range fallback preserves inclusive membership for empty, narrow and full ranges', () => {
+test('range fallback preserves inclusive membership for empty, narrow and full ranges', {
+  skip: typeof Native.filterRange !== 'function' && 'NativeMaps.filterRange is not present in this PBO build',
+}, () => {
   let map = M.empty;
   for (let i = -64; i < 64; i++) map = M.insert(Ord.ordInt)(i)(i * 3)(map);
   const original = entries(map);

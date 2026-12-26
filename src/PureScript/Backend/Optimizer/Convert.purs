@@ -205,11 +205,20 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
     directives = parseDirectiveHeader mod.name mod.comments
 
     ctors :: Array (Tuple ProperName (Tuple Ident (Array String)))
-    ctors = do
-      decl <- mod.dataDecls
-      ctor <- decl.constructors
-      let fieldNames = Array.mapWithIndex (\i _ -> "value" <> show i) ctor.fields
-      pure $ Tuple (ProperName decl.name) (Tuple (Ident ctor.name) fieldNames)
+    ctors =
+      if Array.null mod.dataDecls then do
+        Binding _ _ value <- mod.decls >>= case _ of
+          Rec bindings -> bindings
+          NonRec binding -> pure binding
+        case value of
+          ExprConstructor _ dataTy ctor fields ->
+            pure $ Tuple dataTy (Tuple ctor fields)
+          _ -> []
+      else do
+        decl <- mod.dataDecls
+        ctor <- decl.constructors
+        let fieldNames = Array.mapWithIndex (\i _ -> "value" <> show i) ctor.fields
+        pure $ Tuple (ProperName decl.name) (Tuple (Ident ctor.name) fieldNames)
 
     dataTypes :: Map ProperName DataTypeMeta
     dataTypes = ctors

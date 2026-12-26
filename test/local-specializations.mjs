@@ -72,7 +72,15 @@ test('repeated calls emit one local specialization for each type', () => {
     variable('identity', generic), C.String.value), string, C.String.value));
   const rewritten = rewrite(new C.ExprLet(ann(), [new C.NonRec(binding)], array(calls)));
   const names = rewritten.value1.map(bind => bind.value0.value1);
-  assert.equal(names.length, 3, 'one generic binding and two distinct specializations');
+  assert.equal(names.length, 2, 'two distinct specializations after pruning dead generic binding');
+  assert.ok(names.every(name => name.startsWith('identity__')), 'all remaining bindings are specialized clones');
   assert.equal(new Set(names).size, names.length, 'specialized names must be unique');
   assert.deepEqual(evaluate(rewritten), [...values, 'ok']);
+
+  // When the generic binding is still referenced as a first-class value, it is retained alongside clones.
+  const withEscape = rewrite(new C.ExprLet(ann(), [new C.NonRec(binding)], array([...calls, variable('identity', generic)])));
+  const escapeNames = withEscape.value1.map(bind => bind.value0.value1);
+  assert.equal(escapeNames.length, 3, 'one live generic binding and two distinct specializations');
+  assert.ok(escapeNames.includes('identity'), 'escaping generic binding must remain live');
+  assert.equal(new Set(escapeNames).size, escapeNames.length, 'specialized names must be unique');
 });

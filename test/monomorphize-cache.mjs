@@ -8,8 +8,14 @@ import { after, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const output = process.argv[2] ? resolve(process.argv[2]) : fileURLToPath(new URL("../output/", import.meta.url));
-// The output can belong to a backend workspace using PBO as a local dependency.
-const { build } = createRequire(resolve(output, "../package.json"))("esbuild");
+// Prefer esbuild when installed in the host workspace, with a zero-dependency ESM
+// import-rewriter fallback so fresh worktrees without node_modules can still run.
+let esbuildBuild = null;
+try {
+  ({ build: esbuildBuild } = createRequire(resolve(output, "../package.json"))("esbuild"));
+} catch {
+  esbuildBuild = null;
+}
 const load = name => import(pathToFileURL(resolve(output, name, "index.js")));
 const [C, M, Maybe, Ord, Set, U] = await Promise.all([
   "PureScript.Backend.Optimizer.CoreFn", "Data.Map.Internal", "Data.Maybe",
@@ -22,12 +28,15 @@ assert.match(source, /var sameDependencySizes\s*=/, "rebuild PBO with the depend
 const temporary = await mkdtemp(resolve(tmpdir(), "pbo-monomorphize-cache-"));
 after(() => rm(temporary, { recursive: true, force: true }));
 
+function rewriteRelativeImports(code, baseDir) {
+  return code.replace(/from\s*(["'])(\.[^"']+)\1/g, (_, _quote, specifier) =>
+    "from " + JSON.stringify(pathToFileURL(resolve(baseDir, specifier)).href));
+}
+
 async function variant(name, forceMiss) {
   // Only the guard is replaced. All constructors and dependency modules remain
   // shared with the fixtures, so instanceof and prototype comparisons are real.
-  const bundled = await build({
-    stdin: {
-      contents: source + `
+  const instrumented = source + `
         const cacheChecks = { checks: 0, hits: 0, dependencyChecks: 0, dependencyHits: 0, dependencyMisses: 0,
           lookupChecks: 0, lookupHits: 0, lookupMisses: 0 };
         const originalInputsGuard = sameInstantiationInputs;
@@ -55,26 +64,35 @@ async function variant(name, forceMiss) {
         ` : ""}
         export { sameInstantiationInputs as inputsGuard,
           sameDependencySizes as dependencyGuard, collectDependencies as dependencies, cacheChecks };
-      `,
-      resolveDir: dirname(compiled),
-      sourcefile: `${name}.js`,
-      loader: "js",
-    },
-    bundle: true,
-    write: false,
-    platform: "node",
-    format: "esm",
-    plugins: [{
-      name: "shared-dependencies-and-cache-miss-control",
-      setup(plugin) {
-        plugin.onResolve({ filter: /.*/ }, args => {
-           return { path: pathToFileURL(resolve(args.resolveDir, args.path)).href, external: true };
-        });
+      `;
+  let outputText;
+  if (esbuildBuild) {
+    const bundled = await esbuildBuild({
+      stdin: {
+        contents: instrumented,
+        resolveDir: dirname(compiled),
+        sourcefile: `${name}.js`,
+        loader: "js",
       },
-    }],
-  });
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      plugins: [{
+        name: "shared-dependencies-and-cache-miss-control",
+        setup(plugin) {
+          plugin.onResolve({ filter: /.*/ }, args => {
+            return { path: pathToFileURL(resolve(args.resolveDir, args.path)).href, external: true };
+          });
+        },
+      }],
+    });
+    outputText = bundled.outputFiles[0].text;
+  } else {
+    outputText = rewriteRelativeImports(instrumented, dirname(compiled));
+  }
   const target = resolve(temporary, `${name}.mjs`);
-  await writeFile(target, bundled.outputFiles[0].text);
+  await writeFile(target, outputText);
   return import(pathToFileURL(target));
 }
 const [cached, reference] = await Promise.all([variant("cached", false), variant("reference", true)]);

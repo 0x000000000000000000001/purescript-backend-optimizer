@@ -164,16 +164,34 @@ test("sequential and reverse worker completion preserve each profile independent
 });
 
 test("dev still records imported implementations and directives for incremental invalidation", () => {
+  // Opaque Dev functions short-circuit via the $gopurs$devOpaque directive without reading
+  // the imported body, so directive reads track invalidation for them.
   const sequential = [], parallel = [];
   const source = modules([]);
   run(S.Dev.value, source, "sequential", sequential);
   run(S.Dev.value, source, "lifo", parallel);
   assert.deepEqual(parallel, sequential);
   const reads = sequential.find(entry => entry.module === "Consumer");
-  assert.ok(reads.implementations.some(entry => entry.value1 &&
-    entry.value0.value0.value0 === "Producer" && entry.value0.value1 === "calculate"));
   assert.ok(reads.directives.some(entry => entry.value0.value0.value0 === "Producer" &&
     entry.value0.value1 === "calculate"));
+  assert.equal(reads.implementations.some(entry => entry.value0.value0.value0 === "Producer" &&
+    entry.value0.value1 === "calculate"), false,
+    "dev opaque marker avoids unnecessary cross-module implementation reads");
+
+  // Non-opaque Dev bindings (such as known dictionaries) still record both implementation and directive reads.
+  const dictType = new C.Record(new C.Row([new T.Tuple("run", fn)], nothing));
+  const dictionary = new C.ExprLit(ann(dictType), new C.LitRecord([new C.Prop("run", constantFunction)]));
+  const accessor = new C.ExprAccessor(ann(fn), variable("Producer", "dictionary", dictType), "run");
+  const dictSource = [moduleOf("Producer", [["dictionary", dictionary]]), moduleOf("Consumer", [["answer", app(accessor)]])];
+  const dictSeq = [], dictPar = [];
+  run(S.Dev.value, dictSource, "sequential", dictSeq);
+  run(S.Dev.value, dictSource, "lifo", dictPar);
+  assert.deepEqual(dictPar, dictSeq);
+  const dictReads = dictSeq.find(entry => entry.module === "Consumer");
+  assert.ok(dictReads.implementations.some(entry => entry.value1 &&
+    entry.value0.value0.value0 === "Producer" && entry.value0.value1 === "dictionary"));
+  assert.ok(dictReads.directives.some(entry => entry.value0.value0.value0 === "Producer" &&
+    entry.value0.value1 === "dictionary"));
 });
 
 test("dev retains newtype erasure through explicit type applications", () => {

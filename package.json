@@ -5,6 +5,8 @@
     "install": "spago install",
     "build": "spago build",
     "test": "spago test -p backend-es",
+    "test:all": "node tools/run-all-tests.mjs",
+    "test:list": "node tools/run-all-tests.mjs --list",
     "test:typeapp": "node test/typeapp.mjs",
     "test:class-scope": "node test/class-member-scope.mjs",
     "test:callback-types": "node test/callback-types.mjs",

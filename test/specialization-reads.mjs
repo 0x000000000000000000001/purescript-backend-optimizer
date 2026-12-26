@@ -2,25 +2,43 @@
 // tracking logic. Forced-cache-miss differential coverage lives alongside this
 // fixture in monomorphize-cache.mjs.
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { test } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const [outputArg, archiveArg] = process.argv.slice(2);
-assert(outputArg && archiveArg, 'specialization-reads.mjs COMPILED_OUTPUT NEW_ARCHIVE');
-const output = resolve(outputArg), archive = resolve(archiveArg);
-assert(!existsSync(archive)); mkdirSync(archive, { recursive: true });
+const output = outputArg ? resolve(outputArg) : fileURLToPath(new URL('../output/', import.meta.url));
+let archive;
+let ownsArchive = false;
+if (archiveArg) {
+  archive = resolve(archiveArg);
+  assert(!existsSync(archive));
+  mkdirSync(archive, { recursive: true });
+} else {
+  archive = mkdtempSync(join(tmpdir(), 'pbo-specialization-reads-'));
+  ownsArchive = true;
+  after(() => rmSync(archive, { recursive: true, force: true }));
+}
 const compiled = join(output, 'PureScript.Backend.Optimizer.Monomorphize/index.js');
 const source = readFileSync(compiled, 'utf8');
-const { build } = createRequire(join(output, '../package.json'))('esbuild');
-const bundle = await build({ stdin: { contents: source + '\nexport { specializeTracked, sameLookupResults, specializationKey, monomorphizeExpr };',
-  resolveDir: dirname(compiled), loader: 'js' }, bundle: true, write: false, format: 'esm', platform: 'node',
-  plugins: [{ name: 'shared-constructor-identities', setup(plugin) {
-    plugin.onResolve({ filter: /.*/ }, args => ({ path: pathToFileURL(resolve(args.resolveDir, args.path)).href, external: true }));
-  } }] });
-const bundled = join(archive, 'monomorphize.mjs'); writeFileSync(bundled, bundle.outputFiles[0].text);
+const instrumented = source + '\nexport { specializeTracked, sameLookupResults, specializationKey, monomorphizeExprWith };';
+let bundledText;
+try {
+  const { build } = createRequire(join(output, '../package.json'))('esbuild');
+  const bundle = await build({ stdin: { contents: instrumented,
+    resolveDir: dirname(compiled), loader: 'js' }, bundle: true, write: false, format: 'esm', platform: 'node',
+    plugins: [{ name: 'shared-constructor-identities', setup(plugin) {
+      plugin.onResolve({ filter: /.*/ }, args => ({ path: pathToFileURL(resolve(args.resolveDir, args.path)).href, external: true }));
+    } }] });
+  bundledText = bundle.outputFiles[0].text;
+} catch {
+  bundledText = instrumented.replace(/from\s*(["'])(\.[^"']+)\1/g, (_, _quote, specifier) =>
+    'from ' + JSON.stringify(pathToFileURL(resolve(dirname(compiled), specifier)).href));
+}
+const bundled = join(archive, 'monomorphize.mjs'); writeFileSync(bundled, bundledText);
 const Mono = await import(pathToFileURL(bundled));
 const [C, M, Maybe, Ord, Set, U, FFI, Tuple] = await Promise.all([
   'PureScript.Backend.Optimizer.CoreFn/index.js', 'Data.Map/index.js', 'Data.Maybe/index.js',
@@ -43,7 +61,8 @@ const table = values => M.singleton('Fixture.choose')(values);
 const tracked = (map, expr = calls[0]) => {
   const original = JSON.stringify(expr), raw = Mono.specializeTracked('Caller')(map)(expr);
   const result = raw instanceof Tuple.Tuple ? { expr: raw.value0, lookups: raw.value1 } : raw;
-  assert.deepEqual(result.expr, Mono.monomorphizeExpr('Caller')(map)(M.empty)(expr));
+  const direct = Mono.monomorphizeExprWith('Caller')(Mono.specializationLookup(map))(M.empty)(expr);
+  assert.deepEqual(result.expr, direct);
   assert.equal(JSON.stringify(expr), original);
   return result;
 };

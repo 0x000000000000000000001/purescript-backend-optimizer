@@ -232,10 +232,17 @@ test("constraints and higher-kinded type applications substitute structurally", 
   const type = new C.ConstrainedType([
     pair(["Fixture", "Class"], [a, new C.TypeApp(variable("f"), [a])]),
   ], func([new C.TypeApp(variable("f"), [a])], new C.Array(a)));
+  // Applying an ADT head to type arguments normalizes into a saturated ADT node.
   assert.deepStrictEqual(substitute([["a", string], ["f", constructor]], type),
     new C.ConstrainedType([
-      pair(["Fixture", "Class"], [string, new C.TypeApp(constructor, [string])]),
-    ], func([new C.TypeApp(constructor, [string])], new C.Array(string))));
+      pair(["Fixture", "Class"], [string, new C.ADT("Data.Maybe.Maybe", ["Data", "Maybe", "Maybe"], [string])]),
+    ], func([new C.ADT("Data.Maybe.Maybe", ["Data", "Maybe", "Maybe"], [string])], new C.Array(string))));
+  // Substituting an unreduced higher-kinded variable preserves the TypeApp structurally.
+  const g = variable("g");
+  assert.deepStrictEqual(substitute([["a", string], ["f", g]], type),
+    new C.ConstrainedType([
+      pair(["Fixture", "Class"], [string, new C.TypeApp(g, [string])]),
+    ], func([new C.TypeApp(g, [string])], new C.Array(string))));
 });
 
 test("closed row tails and opaque primitive types are preserved", () => {
@@ -270,7 +277,9 @@ const extern = (body, directive = Sem.InlineAlways.value) => {
 };
 
 test("a cached instantiation does not bypass a later InlineNever directive", () => {
-  const body = freeze(typed(forall(["a"], func([a], a)), lambda(["value"], typed(a, local("value", 0)))));
+  // Use a non-identity polymorphic body so the identity fast-path does not bypass instantiateNeutral.
+  const body = freeze(typed(forall(["a"], func([a], new C.Array(a))),
+    lambda(["value"], new S.Lit(new C.LitArray([typed(a, local("value", 0))])))));
   const { env, name, evaluate } = extern(body);
   let calls = 0;
   env.instantiateNeutral = Memo.createBoundedMemo(2)((type, expr) => {
@@ -284,6 +293,11 @@ test("a cached instantiation does not bypass a later InlineNever directive", () 
   env.directives = Map.singleton(new Sem.EvalExtern(name))(Map.singleton(Sem.InlineRef.value)(Sem.InlineNever.value));
   assert.deepStrictEqual(evaluate(spine), new Maybe.Just(new Sem.NeutApp(new Sem.SemTypeApp(int, new Sem.NeutStop(name)), [argument])));
   assert.equal(calls, 1, "InlineNever must be checked before invoking the instantiator");
+  // Identity fast-path also respects InlineNever.
+  const idBody = freeze(typed(forall(["a"], func([a], a)), lambda(["value"], typed(a, local("value", 0)))));
+  const idExt = extern(idBody, Sem.InlineNever.value);
+  assert.deepStrictEqual(idExt.evaluate(spine),
+    new Maybe.Just(new Sem.NeutApp(new Sem.SemTypeApp(int, new Sem.NeutStop(idExt.name)), [argument])));
 });
 
 test("a same-named replacement implementation cannot reuse the previous body", () => {
@@ -300,7 +314,9 @@ test("a same-named replacement implementation cannot reuse the previous body", (
 });
 
 test("an unconsumable external TypeApp cannot be erased by the runtime spine fallback", () => {
-  const body = typed(func([a], a), lambda(["value"], typed(a, local("value", 0))));
+  // Non-identity body whose free type variable `a` is not bound by an outer ForAll.
+  const body = typed(func([a], new C.Array(a)),
+    lambda(["value"], new S.Lit(new C.LitArray([typed(a, local("value", 0))]))));
   const { evaluate } = extern(body);
   const argument = new Sem.NeutLit(new C.LitInt(1));
   assert.ok(evaluate([new Sem.ExternTypeApp(int), new Sem.ExternApp([argument])])
