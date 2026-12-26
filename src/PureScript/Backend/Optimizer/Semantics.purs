@@ -718,11 +718,15 @@ snocApp prev next = case Array.last prev of
     Array.snoc prev (ExternApp [ next ])
 
 -- | Évalue l'application d'une fonction à ses arguments (l'épine). Gère la beta-réduction si la fonction est une abstraction connue.
+-- | Top-level lambda arguments are excluded from pre-application head weight
+-- | because `argsInlineWeightFor` checks the callee's exact parameter usage
+-- | (avoiding penalizing linear single-use continuations such as `ST` / `Effect`
+-- | `do`-blocks while still capping dictionary/record chains).
 withArrayArgsWeight :: Env -> Array BackendSemantics -> Env
 withArrayArgsWeight env@(Env e) args =
   let
     limit = maxHeuristicInlineWeight + 1
-    extra = argsInlineWeight limit args
+    extra = nonLambdaArgsWeight limit args
   in
     if extra <= e.inlineWeight then env
     else Env (e { inlineWeight = min limit extra })
@@ -742,7 +746,20 @@ withListArgsWeight env@(Env e) args = case args of
     List.Nil -> acc
     List.Cons x xs
       | acc > limit -> acc
+      | isSemLambdaArg x -> goList limit acc xs
       | otherwise -> goList limit (semInlineWeight limit acc x) xs
+
+nonLambdaArgsWeight :: Int -> Spine BackendSemantics -> Int
+nonLambdaArgsWeight limit args = loop 0 0
+  where
+  n = Array.length args
+  loop i acc
+    | i >= n || acc > limit = acc
+    | otherwise = case Array.index args i of
+        Nothing -> acc
+        Just arg
+          | isSemLambdaArg arg -> loop (i + 1) acc
+          | otherwise -> loop (i + 1) (semInlineWeight limit acc arg)
 
 evalApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
 evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
@@ -3533,12 +3550,14 @@ shouldInlineExternReference _ (BackendAnalysis s) _ =
 -- | Cap chained expansions of non-tiny (`size >= 24`) `InlineAlways` / `InlineArity`
 -- | directives (e.g. synthesized `RowToList` / `Generic` / `Variant` dictionary
 -- | instances) so small/medium chains inline completely while 20-40 field chains
--- | stop cleanly before blowing up codegen.
+-- | stop cleanly before blowing up codegen. Linear single-use continuation
+-- | lambdas (`u.total <= 1`) are exempt from `argsInlineWeightFor` because
+-- | inlining the combinator never duplicates the continuation body.
 withinDirectedBudget :: Env -> BackendAnalysis -> Spine BackendSemantics -> Boolean
 withinDirectedBudget (Env e) (BackendAnalysis s) args =
   s.size < 24
     || ( e.inlineWeight + s.size <= maxHeuristicInlineWeight
-           && argsInlineWeight (maxHeuristicInlineWeight - s.size) args + s.size <= maxHeuristicInlineWeight
+           && argsInlineWeightFor (maxHeuristicInlineWeight - s.size) s.args args + s.size <= maxHeuristicInlineWeight
        )
 
 -- | Cap cumulative AST weight across chained heuristic dict/record/lambda
@@ -3553,19 +3572,30 @@ withInlineWeight w (Env e) = Env (e { inlineWeight = w })
 nextInlineWeight :: Env -> BackendAnalysis -> Spine BackendSemantics -> Int
 nextInlineWeight (Env e) (BackendAnalysis s) args =
   let
-    argsW = argsInlineWeight (maxHeuristicInlineWeight + 1) args
+    argsW = argsInlineWeightFor (maxHeuristicInlineWeight + 1) s.args args
   in
     min (maxHeuristicInlineWeight + 1) (max e.inlineWeight argsW + s.size)
 
-argsInlineWeight :: Int -> Spine BackendSemantics -> Int
-argsInlineWeight limit args = loop 0 0
+-- | Sum argument inline weights while exempting linear/dead continuation
+-- | lambdas (`u.total <= 1`, or trailing lambdas beyond the callee's formal
+-- | parameters) whose bodies are never duplicated by inlining this callee.
+argsInlineWeightFor :: Int -> Array Usage -> Spine BackendSemantics -> Int
+argsInlineWeightFor limit usages args = loop 0 0
   where
   n = Array.length args
   loop i acc
     | i >= n || acc > limit = acc
     | otherwise = case Array.index args i of
         Nothing -> acc
-        Just arg -> loop (i + 1) (semInlineWeight limit acc arg)
+        Just arg
+          | isSemLambdaArg arg ->
+              case Array.index usages i of
+                Just (Usage u) | u.total > 1 ->
+                  loop (i + 1) (semInlineWeight limit acc arg)
+                _ ->
+                  loop (i + 1) acc
+          | otherwise ->
+              loop (i + 1) (semInlineWeight limit acc arg)
 
 semInlineWeight :: Int -> Int -> BackendSemantics -> Int
 semInlineWeight limit = go 0
@@ -3650,7 +3680,7 @@ shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
   delayed = Array.length s.args > 0
   withinBudget =
     e.inlineWeight + s.size <= maxHeuristicInlineWeight
-      && argsInlineWeight (maxHeuristicInlineWeight - s.size) args + s.size <= maxHeuristicInlineWeight
+      && argsInlineWeightFor (maxHeuristicInlineWeight - s.size) s.args args + s.size <= maxHeuristicInlineWeight
 
 anyZipWith :: forall a b. (a -> b -> Boolean) -> Array a -> Array b -> Boolean
 anyZipWith p xs ys = loop 0
@@ -3890,8 +3920,12 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
     , size > 2000 && (not rewrite || size > 4000 || (prevSize > 2000 && size >= prevSize)) =
         let
           expr2 = optimizeChunk ctx env expr1
+          BackendAnalysis { size: size2, rewrite: rewrite2 } = analysisOf expr2
+          shouldContinue =
+            size2 < size
+              && (size2 <= 2000 || (size2 <= 4000 && rewrite2))
         in
-          Tuple false expr2
+          Tuple shouldContinue expr2
     | otherwise = do
         let expr2 = quote ctx (eval env expr1)
         let BackendAnalysis { rewrite } = analysisOf expr2
@@ -3916,6 +3950,9 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
               rebuild = build c
             in
               case syntax of
+                App _ _ | Just reduced <- tryReduceChunkApp c e expr ->
+                  reduced
+
                 Let ident level binding body ->
                   let
                     c' = withLevel c level
@@ -3985,6 +4022,160 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
 
           ExprRewrite _ _ ->
             quote c (eval e expr)
+
+  -- Top-down O(1) head reduction for large (> 2000 node) linear-continuation
+  -- applications (e.g. `Control.Bind.bind`, `Control.Bind.discard`, `bind_`,
+  -- `bindE`, `unsafePartial`) inside `optimizeChunk`. Evaluates only the small
+  -- head and prefix arguments with a zero-cost probe lambda, never walking the
+  -- large continuation body until after reducing the outer bind into
+  -- `EffectBind` / `Let`, keeping total work strictly O(N).
+  tryReduceChunkApp :: Ctx -> Env -> BackendExpr -> Maybe BackendExpr
+  tryReduceChunkApp c e expr = do
+    let peeled = peelChunkApp expr
+    lastItem <- Array.last peeled.items
+    lastArg <- case lastItem of
+      Left _ -> Nothing
+      Right arg -> Just arg
+    Tuple params absBody <- case untypedExpr lastArg of
+      ExprSyntax _ (Abs ps b) -> Just (Tuple ps b)
+      _ -> Nothing
+    let
+      Tuple ident lvl = NonEmptyArray.head params
+      prefixItems = Array.dropEnd 1 peeled.items
+      prefixSize =
+        (unwrap (analysisOf peeled.head)).size
+          + Foldable.foldl
+              ( \acc item -> case item of
+                  Left _ -> acc
+                  Right a -> acc + (unwrap (analysisOf a)).size
+              )
+              0
+              prefixItems
+    if unwrap lvl /= (unwrap e).localsSize || prefixSize > 2000 then
+      Nothing
+    else
+      let
+        contBody = case NonEmptyArray.fromArray (NonEmptyArray.tail params) of
+          Nothing -> absBody
+          Just restParams -> build (purely c) (Abs restParams absBody)
+        markerLevel = Level (-1)
+        probeLam = SemLam ident 0 (\v -> NeutApp (NeutLocal Nothing markerLevel) [ v ])
+        res = evalChunkSpine e peeled.head prefixItems probeLam
+      in
+        rebuildChunkContinuation markerLevel c e ident lvl contBody res
+
+  peelChunkApp :: BackendExpr -> { head :: BackendExpr, items :: Array (Either ExprType BackendExpr) }
+  peelChunkApp = peel []
+    where
+    peel acc = case _ of
+      ExprSyntax _ (Typed _ inner) -> peel acc inner
+      ExprSyntax _ (Syn.TypeApp inner ty) -> peel (Array.cons (Left ty) acc) inner
+      ExprSyntax _ (App hd tl) ->
+        let args = map Right (NonEmptyArray.toArray tl)
+        in peel (args <> acc) hd
+      other -> { head: other, items: acc }
+
+  evalChunkSpine :: Env -> BackendExpr -> Array (Either ExprType BackendExpr) -> BackendSemantics -> BackendSemantics
+  evalChunkSpine e@(Env envRec) hd prefixItems lastSem =
+    applyBatches (eval e hd) [] 0
+    where
+    n = Array.length prefixItems
+    flush cur batch =
+      if Array.null batch then cur
+      else evalApp e cur batch
+    applyBatches cur batch i
+      | i >= n =
+          evalApp e cur (Array.snoc batch lastSem)
+      | otherwise = case Array.index prefixItems i of
+          Nothing -> evalApp e cur (Array.snoc batch lastSem)
+          Just (Left ty) ->
+            let
+              cur' = flush cur batch
+              ty' = if Map.isEmpty envRec.typeSubst then ty else TypeSubstitution.substituteWith envRec.typeInfoMemo envRec.typeSubst ty
+            in
+              applyBatches (evalTypeApp e cur' ty') [] (i + 1)
+          Just (Right argExpr) ->
+            applyBatches cur (Array.snoc batch (eval e argExpr)) (i + 1)
+
+  matchProbeCall :: Level -> BackendSemantics -> Maybe BackendSemantics
+  matchProbeCall markerLevel sem = case unwrapSemTyped sem of
+    NeutApp fn [ arg ]
+      | NeutLocal _ l1 <- unwrapSemTyped fn
+      , l1 == markerLevel -> Just arg
+    _ -> Nothing
+
+  matchProbeIdentity :: Level -> Level -> BackendSemantics -> Boolean
+  matchProbeIdentity markerLevel targetLvl sem = case matchProbeCall markerLevel sem of
+    Just arg | NeutLocal _ l2 <- unwrapSemTyped arg -> l2 == targetLvl
+    _ -> false
+
+  isPureEffectCtor :: BackendSemantics -> Boolean
+  isPureEffectCtor = unwrapSemTyped >>> case _ of
+    SemTypeApp _ inner -> isPureEffectCtor inner
+    NeutPrimEffect _ -> true
+    NeutUncurriedEffectApp _ _ -> true
+    NeutVar _ -> true
+    NeutLocal _ _ -> true
+    SemRef _ sp _ | Array.all (not <<< isNotTypeApp) sp -> true
+    SemEffectPure _ -> true
+    SemEffectDefer _ -> true
+    SemEffectBind _ _ _ -> true
+    _ -> false
+
+  -- Only rebuilds shapes that keep exact contiguous De Bruijn levels
+  -- (`lvl == env.localsSize`), so subsequent `eval` passes never observe
+  -- non-contiguous levels.
+  rebuildChunkContinuation :: Level -> Ctx -> Env -> Maybe Ident -> Level -> BackendExpr -> BackendSemantics -> Maybe BackendExpr
+  rebuildChunkContinuation markerLevel = walk
+    where
+    walk c e ident lvl body = case _ of
+      SemTyped ty inner ->
+        map (\b -> build c (Typed ty b)) (walk c e ident lvl body inner)
+      SemEffectDefer inner ->
+        map (\b -> build c (EffectDefer b)) (walk (effectfully c) e ident lvl body inner)
+      SemEffectBind ebIdent ebAct k
+        | matchProbeIdentity markerLevel lvl (k (NeutLocal ebIdent lvl)) ->
+            let
+              ebAct' = quote (effectfully c) ebAct
+              body' = optimizeChunk (effectfully (withLevel c lvl)) (bindLocal e (One (NeutLocal ebIdent lvl))) body
+            in
+              Just $ build c (EffectBind ebIdent lvl ebAct' body')
+      SemLet letIdent _ letVal kLet
+        | matchProbeIdentity markerLevel lvl (kLet (NeutLocal letIdent lvl)) ->
+            let
+              letVal' = quote (purely c) letVal
+              body' = optimizeChunk (withLevel c lvl) (bindLocal e (One (NeutLocal letIdent lvl))) body
+            in
+              Just $ build c (Let letIdent lvl letVal' body')
+        | isPureEffectCtor letVal ->
+            let
+              probeEffLvl = Level (-2)
+              inner = kLet (NeutLocal letIdent probeEffLvl)
+            in
+              case unwrapSemTyped inner of
+                SemEffectBind ebIdent ebAct kBind
+                  | NeutLocal _ refLvl <- unwrapSemTyped ebAct
+                  , refLvl == probeEffLvl
+                  , matchProbeIdentity markerLevel lvl (kBind (NeutLocal ebIdent lvl)) ->
+                      let
+                        ebAct' = quote (effectfully c) letVal
+                        body' = optimizeChunk (effectfully (withLevel c lvl)) (bindLocal e (One (NeutLocal ebIdent lvl))) body
+                      in
+                        Just $ build c (EffectBind ebIdent lvl ebAct' body')
+                _ -> Nothing
+      sem
+        | Just passedVal <- matchProbeCall markerLevel sem ->
+            case unwrapSemTyped passedVal of
+              NeutLocal _ l2 | l2 == lvl ->
+                Just $ optimizeChunk c e body
+              _ ->
+                let
+                  val' = quote (purely c) passedVal
+                  body' = optimizeChunk (withLevel c lvl) (bindLocal e (One (NeutLocal ident lvl))) body
+                in
+                  Just $ build c (Let ident lvl val' body')
+      _ ->
+        Nothing
 
 -- | Gèle (freeze) une expression optimisée pour la transformer en sémantique neutre, prête à être utilisée ou inlinée par d'autres modules.
 freeze :: BackendExpr -> Tuple BackendAnalysis NeutralExpr
