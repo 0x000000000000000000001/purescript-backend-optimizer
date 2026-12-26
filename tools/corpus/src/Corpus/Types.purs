@@ -41,6 +41,13 @@ data AuditToken
 newtype Meter = Meter Number
 derive instance Newtype Meter _
 
+-- Manual newtype Ord delegating to `compare @Number` (exercises primOrdOperator/
+-- primOrdImplOperator GT lowering on NaN without matching `ordNumber` directly).
+newtype ManualNum = ManualNum Number
+derive newtype instance Eq ManualNum
+instance Ord ManualNum where
+  compare (ManualNum a) (ManualNum b) = compare a b
+
 newtype Tag = Tag String
 derive instance Newtype Tag _
 

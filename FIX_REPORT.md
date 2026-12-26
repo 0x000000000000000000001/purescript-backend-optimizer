@@ -21,9 +21,13 @@ All four mission objectives are complete, empirically reproduced before fixing, 
    - Diagnosed `shouldDistributeBranches` (`RewriteDistBranchesLet` and `RewriteDistBranchesLetBinding`) duplicating continuations $k^n$ times across multi-arm same-tag producers (`3` `Just` / `Right` arms) because it only checked `body.size <= 128`.
    - Implemented `withinBranchDistBudget` (`maxDistBranchDuplication = 32`), tracking exact leaf constructor counts (`OpIsTag` dispatch and guarded tag checks): disjoint 1-to-1 fusion (`extraDup == 0`) stays 100% fused up to `size <= 128`, tiny single-level fusion (`extraDup <= 32`, no duplicated nested `Branch`) stays fused, and multi-arm chained continuations stay strictly $O(N)$ linear.
    - Verified `-75.0%` IR reduction on 4-step direct `Maybe` chains (`853 -> 213` IR nodes), `-43.2%` on `Array.index >>= hexVal` 4-step chains (`458 -> 260`), linear scaling through length 6 for `Maybe`, `Either`, and multi-type `Record`/`ADT`/`Number`/`String`/`Boolean` chains, and bit-for-bit parity against official `purs` JS.
-4. **End-to-End Verification:**
-   - `npm run test:all`: **55/55 PASS** (including `test/pass-confluence.mjs`, `test/st-dfa-inline-cliff.mjs`, `test/branch-dist-duplication-guard.mjs`, `purs:Test.App`, `rust:cargo-test`).
-   - `npm run check:ablation`: **0 semantic bugs, 0 convergence issues** across all 27 passes on the 175-module corpus.
+4. **Adversarial Hardening Fixes (3 Post-Audit Defects Fixed & Covered by Permanent Regression Tests):**
+   - **Negative Probe-Level Leak Guard in `rebuildChunkContinuation` (`Semantics.purs`):** Guarded every quoted subexpression across all branches of `rebuildChunkContinuation` and `flattenEffectBind` with `noLeakedProbe` (`mentionsLevel` over `markerLevel = Level (-1)`, `probeEffLvl = Level (-2)`, and `probeArgLvl = Level (-3)`), returning `Nothing` on any leak. Prevents `Error: Unbound local at level -1` crashes from backend-supplied `foreignSemantics` handlers that invoke their trailing callback more than once (e.g., `k (k x)`, `bind (k x) k`, `let a = k x in k a`, `k (\y -> k y)`, etc.).
+   - **IEEE-754 `Data.Ord` `compare` `NaN` `GT` & Manual `newtype Ord` Semantics (`Semantics/Foreign.purs`):** Split `primOrdOperator` and `primOrdImplOperator` by total-order vs partial-order (`isTotalOrder :: Boolean`). Total orders (`Int`, `Boolean`, `Char`, `String`) continue lowering `OpIsTag Data.Ordering.GT` directly to `OpGt` (`a > b`). For IEEE-754 `Number` (`ordNumber` / `ordNumberImpl`), `OpIsTag Data.Ordering.GT` now lowers via `makeLet` (zero operand duplication) to exact `!(a < b) && a /= b`, preserving official PureScript `ordNumberImpl` (`x < y ? lt : x === y ? eq : gt`) semantics on `NaN` across plain `Number` `case compare NaN 0.0 of GT -> ...`, static `0.0 / 0.0` folding, and manual `newtype Ord` instances (`MyNum NaN <= MyNum 0.0 == false`, `MyNum NaN > MyNum 0.0 == true`).
+   - **Canonical Right-Associated `EffectBind` Flattening in `rebuildChunkContinuation` (`Semantics.purs`):** Upgraded `optimizeChunk` to allocate strictly contiguous output De Bruijn levels via `nextLevel c` (separating input depth `e.localsSize` from output depth `c.currentLevel`) and added right-associative `flattenEffectBind` with final `isNestedEffectBind` invariant enforcement. `STRef.modify` (with top-level functions, inline lambdas, or computed functions) in `> 4000`-node ST DFAs now flattens directly into flat `const $0 = r; const v = r = ...;` with 0 nested LHS `EffectBind` nodes, 0 extra IIFE closures, 0 residual `bindST` calls, and 100% contiguous De Bruijn levels.
+5. **End-to-End Verification:**
+   - `npm run test:all`: **55/55 PASS** (including `test/pass-confluence.mjs` 9/9, `test/st-dfa-inline-cliff.mjs` 5/5, `test/branch-dist-duplication-guard.mjs`, `purs:Test.App`, `rust:cargo-test`).
+   - `npm run check:ablation`: **0 semantic bugs, 0 convergence issues** across all 27 passes on the expanded 175-module corpus (`hash=fcb2bc90f6e5d638`).
    - `npm run check:confluence`: **0 semantic bugs, 0 convergence issues** across all 12 seeded schedules (`seed=20260401`, 8/12 exact focus confluence).
    - `npm run check:mutants`: **8/8 mutants CAUGHT** on the 175-module corpus.
 
@@ -159,22 +163,56 @@ Added `withinBranchDistBudget` and `maxDistBranchDuplication = 32` to `shouldDis
 
 ---
 
-## 5. Full Test & Verification Results
+## 5. Adversarial Hardening Fixes (Post-Audit)
+
+Three subtle edge cases surfaced by adversarial probing were reproduced empirically before fixing, resolved cleanly, and locked down with permanent regression tests:
+
+### 5.1 Negative Probe-Level Leak Guard in `rebuildChunkContinuation`
+
+- **Before-Fix Repro:** Passing a custom `foreignSemantics` handler invoking its trailing callback twice (`k (k x)`) on a `> 4000`-node continuation lambda crashed PBO with `Error: Unbound local at level -1`.
+- **Root Cause:** `rebuildChunkContinuation` quoted non-tail subexpressions (`ebAct'`, `letVal'`, `val'`) without checking whether negative probe levels (`markerLevel = Level (-1)`, `probeEffLvl = Level (-2)`) had leaked into them.
+- **Fix (`src/PureScript/Backend/Optimizer/Semantics.purs`):** Added `noLeakedProbe` using `mentionsLevel` across `markerLevel = Level (-1)`, `probeEffLvl = Level (-2)`, and `probeArgLvl = Level (-3)` on every quoted subexpression in `rebuildChunkContinuation` and `flattenEffectBind`, returning `Nothing` on any leak.
+- **After-Fix Verification:** Verified 0 crashes, 0 leaked negative levels, and contiguous De Bruijn levels across 8 adversarial handlers (`twice` `k (k x)`, `bind (k x) k`, `let a = k x in k a`, `let eff = EffectPure (k x) in bind eff k`, `let eff = EffectBind _ (k x) _ in bind eff k`, `k (\y -> k y)`, `let eff = read r in bind eff (\_ -> k eff)`, and `bind (write r (k x)) k`) in [test/st-dfa-inline-cliff.mjs](file:///Users/0x1/Documents/htdocs/blitz-24h/fix-pbo/test/st-dfa-inline-cliff.mjs).
+
+### 5.2 IEEE-754 `Data.Ord` `compare` `NaN` `GT` & Manual `newtype Ord`
+
+- **Before-Fix Repro (vs `/opt/homebrew/bin/purs` 0.15.15):** On `NaN` vs `0.0` (and `0.0` vs `NaN`, `NaN` vs `NaN`), PBO diverged from official `purs` JS on:
+  - `case compare NaN 0.0 of GT -> true; _ -> false`: `purs=true`, `pbo=false` (emitted `a > b`),
+  - `case compare NaN 0.0 of GT -> false; _ -> true`: `purs=false`, `pbo=true` (emitted `!(a > b)`),
+  - Manual `newtype ManualNum = ManualNum Number` (`instance Ord ManualNum where compare (ManualNum a) (ManualNum b) = compare a b`): `ManualNum NaN <= ManualNum 0.0` (`purs=false`, `pbo=true`) and `ManualNum NaN > ManualNum 0.0` (`purs=true`, `pbo=false`).
+- **Root Cause:** `primOrdOperator` and `primOrdImplOperator` in `Semantics/Foreign.purs` unconditionally lowered `OpIsTag Data.Ordering.GT` to `Op2 (op OpGt) a b` even when `op == OpNumberOrd`. Official PureScript `ordNumberImpl` is `x < y ? lt : x === y ? eq : gt`, so `NaN` falls through to `GT`, whereas IEEE-754 `NaN > b` is `false`.
+- **Fix (`src/PureScript/Backend/Optimizer/Semantics/Foreign.purs`):** Parameterized `primOrdOperator` and `primOrdImplOperator` via `primOrdIsTag isTotalOrder`. Total orders (`OpBooleanOrd`, `OpIntOrd`, `OpCharOrd`, `OpStringOrd`) continue lowering `OpIsTag GT` directly to `OpGt` (`a > b`). For `OpNumberOrd` (`isTotalOrder = false`), `OpIsTag GT` lowers through `makeLet` on `a` and `b` to `!(a < b) && a /= b`, preserving exact `ordNumberImpl` semantics on `NaN`, static constant folding (`compare (0.0 / 0.0) 0.0 == GT` folds to `true`), and single evaluation of non-trivial operands.
+- **Generated-Code Inspection:**
+  - Total orders (`Int`, `String`, `Boolean`, `Char`): `const cmpGtInt = a => b => a > b;` (unchanged).
+  - `Number`: `const cmpGtNum = a => b => !(a < b) && a !== b;`, `const cmpNotGtNum = a => b => !(!(a < b) && a !== b);`, and non-trivial `nonDupGt` binds each operand once (`const $0 = opaqueNum(k)(a); const $1 = opaqueNum(k)(b); return !($0 < $1) && $0 !== $1;`).
+- **Permanent Regression Tests:** Added to [test/pass-confluence.mjs](file:///Users/0x1/Documents/htdocs/blitz-24h/fix-pbo/test/pass-confluence.mjs), [tools/corpus/src/Corpus/Types.purs](file:///Users/0x1/Documents/htdocs/blitz-24h/fix-pbo/tools/corpus/src/Corpus/Types.purs), and [tools/corpus/src/Corpus/Primitives.purs](file:///Users/0x1/Documents/htdocs/blitz-24h/fix-pbo/tools/corpus/src/Corpus/Primitives.purs) (`|nanCmp=...|`, tested unnormalized against official `purs` JS across `full`, `no-opt`, all 27 ablations, and all 12 confluence schedules).
+
+### 5.3 Canonical Right-Associated `EffectBind` Flattening on `STRef.modify` in `> 4000`-Node ST DFAs
+
+- **Before-Fix Repro:** On a `> 4000`-node ST DFA containing `v <- STRef.modify incInt r`, `rebuildChunkContinuation` quoted `SemEffectBind` directly onto the LHS of the outer `EffectBind` (`nestedLhsEffectBinds = 1`), causing `backend-es` to emit an extra IIFE closure `const v = (() => { const $0 = r; return r = $0 + 1 | 0; })();`.
+- **Root Cause:** `isPureEffectCtor` accepted `SemEffectBind`, and `rebuildChunkContinuation` quoted `letVal` directly as `ebAct'` instead of right-associating nested `SemEffectBind`s.
+- **Fix (`src/PureScript/Backend/Optimizer/Semantics.purs`):** Updated `optimizeChunk` to allocate strictly contiguous output De Bruijn levels via `nextLevel c` (separating input depth `e.localsSize` from output depth `c.currentLevel` via `bindChunkParams`), and added right-associative `flattenEffectBind` plus an airtight `isNestedEffectBind` guard so `rebuildChunkContinuation` never places an `EffectBind` on the LHS of another `EffectBind`.
+- **Generated-Code Inspection:** `probeStModifyBig` and `deferredModify` now emit flat sequential statements (`const $0 = r; const v = r = $0 + 1 | 0;`) with `nestedLhsEffectBinds = 0`, 0 `bindST` calls, 0 `STRef.modify` IIFE closures, 100% contiguous De Bruijn levels, and exact runtime parity vs official `purs` JS and `no-opt` across `Int`, `Number` (`0.0`, `-0.0`, `NaN`, `+Inf`), `String`, `Boolean`, top-level `fn`, inline lambda, computed `fn`, and deferred `ST` actions run twice.
+- **Permanent Regression Test:** Added IR invariant validator (`validateIrInvariants`) and full `STRef.modify` `> 4000`-node suite in [test/st-dfa-inline-cliff.mjs](file:///Users/0x1/Documents/htdocs/blitz-24h/fix-pbo/test/st-dfa-inline-cliff.mjs).
+
+---
+
+## 6. Full Test & Verification Results
 
 All commands were executed inside `/Users/0x1/Documents/htdocs/blitz-24h/fix-pbo` with `CARGO_BUILD_JOBS=2 GOMAXPROCS=2 RAYON_NUM_THREADS=2`:
 
 | Suite / Command | Result | Key Metrics |
 |---|---|---|
 | `spago build --offline` | **PASS** | 0 warnings, 0 errors |
-| `npm run test:all` | **55/55 PASS** (0 failed, 7.25s) | 53 standalone `.mjs` tests (including `pass-confluence.mjs`, `st-dfa-inline-cliff.mjs`, `branch-dist-duplication-guard.mjs`) + `purs:Test.App` + `rust:cargo-test` |
-| `npm run check:ablation` | **PASS** (0 semantic bugs, 0 convergence issues) | 27 passes on 175-module corpus; `full` focus: `6501` IR, `387` allocs, `549` closures, `80285` JS bytes, `hash=256ac9f7b36ac9a8`; 0 diffs vs official `purs` JS |
-| `npm run check:confluence` | **PASS** (0 semantic bugs, 0 convergence issues) | 12 seeded schedules (`seed=20260401`); 8/12 exact focus confluence (`256ac9f7b36ac9a8`), 4/12 GRIN staged ordering opportunities |
+| `npm run test:all` | **55/55 PASS** (0 failed, 10.5s) | 53 standalone `.mjs` tests (including `pass-confluence.mjs` 9/9, `st-dfa-inline-cliff.mjs` 5/5, `branch-dist-duplication-guard.mjs`) + `purs:Test.App` + `rust:cargo-test` |
+| `npm run check:ablation` | **PASS** (0 semantic bugs, 0 convergence issues) | 27 passes on 175-module corpus; `full` focus: `6729` IR, `391` allocs, `553` closures, `81805` JS bytes, `hash=fcb2bc90f6e5d638`; 0 diffs vs official `purs` JS |
+| `npm run check:confluence` | **PASS** (0 semantic bugs, 0 convergence issues) | 12 seeded schedules (`seed=20260401`); 8/12 exact focus confluence (`fcb2bc90f6e5d638`), 4/12 GRIN staged ordering opportunities |
 | `npm run check:mutants` | **8/8 CAUGHT** | `num-assoc`, `int-sub-assoc`, `flip-cond-bool`, `negate-zero-sub`, `drop-effect-bind-order`, `eta-drop-arg-check`, `unpack-array-reverse`, `cond-istag-drop-eq` |
-| End-to-end `purs` JS oracle checks (`/tmp/pbo-cliff1-e2e.mjs`, `/tmp/pbo-cliff2-e2e.mjs`) | **PASS (0 diffs)** | Verified `dfa8`, `dfa14`, `comb26`, `multiUseControl`, `eqRec40`, `singleFuse`, `chainMaybe2/4/6`, `chainDirectMaybe2/4/6`, `chainEither4/6`, `chainMultiType4` against `/opt/homebrew/bin/purs` |
+| End-to-end `purs` JS oracle checks (including `OrdProbe`, `OrdTotalProbe`, `StModProbe`, and 9 adversarial leak handlers) | **PASS (0 diffs)** | Verified `dfa8`, `dfa14`, `comb26`, `multiUseControl`, `eqRec40`, `singleFuse`, `chainMaybe2/4/6`, `chainDirectMaybe2/4/6`, `chainEither4/6`, `chainMultiType4`, `OrdProbe`, `OrdTotalProbe`, `StModProbe` against `/opt/homebrew/bin/purs` |
 
 ---
 
-## 6. Remaining Items & Merge Notes
+## 7. Remaining Items & Merge Notes
 
 ### Remaining Upstream / Out-of-Scope Items
 
@@ -184,12 +222,14 @@ All commands were executed inside `/Users/0x1/Documents/htdocs/blitz-24h/fix-pbo
 
 ### Merge Notes for `blitz-fix/pbo`
 
-Branch `blitz-fix/pbo` is cleanly based on `faaa1e9` (`origin/main`) with 5 atomic, verified commits (plus this report commit):
+Branch `blitz-fix/pbo` is cleanly based on `faaa1e9` (`origin/main`) with atomic, verified commits:
 
 1. `e85fd8c` `test: unify PBO test:all runner and update stale test harnesses`
 2. `3bfcc9b` `fix(pbo,backend-es): port 11 semantic fixes for IEEE-754, Int32, unary negation, Euclidean intMod, and tcorefn Typed unwrapping`
 3. `199021e` `feat(verify): port 27-pass ablation/confluence harness, CI gate, and multi-type corpus`
 4. `aff2eee` `perf(semantics): exempt linear continuation lambdas from inlineWeight and flatten large ST/Effect DFAs in optimizeChunk`
 5. `b93747b` `perf(semantics): guard shouldDistributeBranches against exponential branch duplication in chained Maybe/Either binds`
+6. `1cdb195` `docs: add FIX_REPORT.md for blitz-fix/pbo`
+7. Hardening commit: `fix(semantics,foreign): guard rebuildChunkContinuation probe leaks, right-associate EffectBind flattening, and preserve Number compare NaN GT semantics`
 
 Merge cleanly via fast-forward or standard merge onto `main` (`faaa1e9`). Note: `spago.lock` and `spago.yaml` were intentionally left untouched at `faaa1e9` to avoid Spago 1.0.3 lockfile churn.

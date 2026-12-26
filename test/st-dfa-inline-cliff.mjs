@@ -126,6 +126,7 @@ const stPure = (v) => app(vMod("Control.Monad.ST.Internal", "pure_"), v);
 const stNew = (v) => app(vMod("Control.Monad.ST.Internal", "new"), v);
 const stRead = (r) => app(vMod("Control.Monad.ST.Internal", "read"), r);
 const stWrite = (v, r) => app(vMod("Control.Monad.ST.Internal", "write"), v, r);
+const stModify = (fn, r) => app(vMod("Control.Monad.ST.Internal", "modify"), fn, r);
 const stWhile = (cond, body) => app(vMod("Control.Monad.ST.Internal", "while"), cond, body);
 const stRun = (eff) => app(vMod("Control.Monad.ST.Internal", "run"), eff);
 const arrLen = (xs) => app(vMod("Data.Array", "length"), xs);
@@ -174,7 +175,7 @@ function baseStdlibModules() {
         new C.Binding(ann(), "bindST", litRec([["bind", vMod("Control.Monad.ST.Internal", "bind_")]])),
       ),
     ],
-    ["bind_", "pure_", "new", "read", "write", "while", "run"],
+    ["bind_", "pure_", "new", "read", "write", "modify", "while", "run"],
   );
   const dataOrd = makeModule(
     "Data.Ord",
@@ -230,12 +231,13 @@ const FOREIGN_JS = {
     "export { new_ as new };\n" +
     "export const read = r => () => r.value;\n" +
     "export const write = a => r => () => (r.value = a);\n" +
+    "export const modify = f => r => () => (r.value = f(r.value));\n" +
     "export const while_ = f => a => () => { while (f()) { a(); } };\n" +
     "export { while_ as while };\n" +
     "export const run = f => f();\n",
 };
 
-function compileAndEmit(modules, { optimizeEnabled = true } = {}) {
+function compileAndEmit(modules, { optimizeEnabled = true, extraForeignSemantics = DataMap.empty } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "pbo-cliff1-test-"));
   tmpDirs.push(dir);
   const outEs = join(dir, "out-es");
@@ -248,8 +250,9 @@ function compileAndEmit(modules, { optimizeEnabled = true } = {}) {
   const directives = optimizeEnabled
     ? Directives.parseDirectiveFile(Defaults.defaultDirectives).directives
     : DataMap.empty;
+  const baseForeign = DataMap.union(ordQual)(Foreign.coreForeignSemantics)(EsForeign.esForeignSemantics);
   const foreignSemantics = optimizeEnabled
-    ? DataMap.union(ordQual)(Foreign.coreForeignSemantics)(EsForeign.esForeignSemantics)
+    ? DataMap.union(ordQual)(extraForeignSemantics)(baseForeign)
     : DataMap.empty;
   const profile = optimizeEnabled ? Sem.Release.value : Sem.Dev.value;
 
@@ -327,6 +330,72 @@ function findBinding(bm, name) {
     }
   }
   throw new Error(`Binding ${name} not found in ${bm.name}`);
+}
+
+function validateIrInvariants(expr, label) {
+  let nestedLhsEffectBinds = 0;
+  function walk(node, depth) {
+    if (!node || typeof node !== "object") return;
+    if (node instanceof Syn.Local) {
+      const lvl = node.value1;
+      assert.ok(lvl >= 0 && lvl < depth, `${label}: Local level ${lvl} out of range [0, ${depth})`);
+      return;
+    }
+    if (node instanceof Syn.Typed) {
+      walk(node.value1, depth);
+      return;
+    }
+    if (node instanceof Syn.TypeApp) {
+      walk(node.value0, depth);
+      return;
+    }
+    if (node instanceof Syn.Let) {
+      assert.equal(node.value1, depth, `${label}: Let level ${node.value1} != depth ${depth}`);
+      walk(node.value2, depth);
+      walk(node.value3, depth + 1);
+      return;
+    }
+    if (node instanceof Syn.LetRec) {
+      assert.equal(node.value0, depth, `${label}: LetRec level ${node.value0} != depth ${depth}`);
+      for (const tup of node.value1) walk(tup.value1, depth + 1);
+      walk(node.value2, depth + 1);
+      return;
+    }
+    if (node instanceof Syn.EffectBind) {
+      assert.equal(node.value1, depth, `${label}: EffectBind level ${node.value1} != depth ${depth}`);
+      let lhs = node.value2;
+      while (lhs instanceof Syn.Typed || lhs instanceof Syn.EffectDefer) {
+        lhs = lhs instanceof Syn.Typed ? lhs.value1 : lhs.value0;
+      }
+      if (lhs instanceof Syn.EffectBind) nestedLhsEffectBinds++;
+      walk(node.value2, depth);
+      walk(node.value3, depth + 1);
+      return;
+    }
+    if (node instanceof Syn.Abs || node instanceof Syn.UncurriedAbs || node instanceof Syn.UncurriedEffectAbs) {
+      let d = depth;
+      for (const tup of node.value0) {
+        assert.equal(tup.value1, d, `${label}: Abs param level ${tup.value1} != depth ${d}`);
+        d++;
+      }
+      walk(node.value1, d);
+      return;
+    }
+    if (node instanceof Syn.Branch) {
+      for (const pair of node.value0) {
+        walk(pair.value0, depth);
+        walk(pair.value1, depth);
+      }
+      walk(node.value1, depth);
+      return;
+    }
+    for (const v of Object.values(node)) {
+      if (Array.isArray(v)) v.forEach((x) => walk(x, depth));
+      else if (v && typeof v === "object") walk(v, depth);
+    }
+  }
+  walk(expr, 0);
+  return { nestedLhsEffectBinds };
 }
 
 function buildDfaExpr(numStates) {
@@ -523,6 +592,8 @@ test("multi-state ST DFAs (8-state and 14-state, >4000 nodes) flatten completely
   for (const fnName of ["dfa8", "dfa14"]) {
     const expr = findBinding(bm, fnName);
     assert.equal(countVarMatches(expr, isBindVar), 0, `${fnName} must have 0 residual bind/bindST calls in IR`);
+    const { nestedLhsEffectBinds } = validateIrInvariants(expr, `FixtureDfa.${fnName}`);
+    assert.equal(nestedLhsEffectBinds, 0, `${fnName} must have 0 nested LHS EffectBind nodes`);
   }
   const js = opt.emittedJs.get("FixtureDfa");
   assert.equal((js.match(/bindST|bind_|Control\$dBind/g) || []).length, 0, "FixtureDfa JS must have 0 bindST calls");
@@ -755,4 +826,268 @@ test("chained record/dictionary expansions still cap at maxHeuristicInlineWeight
   const optMod = await import(pathToFileURL(join(opt.outEs, "DictChainCaller", "index.js")).href);
   const rawMod = await import(pathToFileURL(join(noOpt.outEs, "DictChainCaller", "index.js")).href);
   assert.strictEqual(optMod.runChain(5), rawMod.runChain(5), "runChain runtime parity");
+});
+
+test("rebuildChunkContinuation rejects negative probe-level leaks from multi-call foreignSemantics handlers", () => {
+  const ordQual = C.ordQualified(C.ordIdent);
+  const mkTree = (v, depth) =>
+    depth === 0 ? intAdd(v, litInt(1)) : intAdd(mkTree(v, depth - 1), mkTree(v, depth - 1));
+  const bigCont = abs(["x"], mkTree(vLocal("x"), 11)); // >4000 nodes
+
+  const handlers = [
+    ["twice", (env, x, k) => Sem.evalApp(env)(k)([Sem.evalApp(env)(k)([x])])],
+    ["bindKxK", (env, x, k) => new Sem.SemEffectBind(nothing, Sem.evalApp(env)(k)([x]), (v) => Sem.evalApp(env)(k)([v]))],
+    ["letKxK", (env, x, k) => new Sem.SemLet(nothing, 0, Sem.evalApp(env)(k)([x]), (v) => Sem.evalApp(env)(k)([v]))],
+    [
+      "letPureKxBindK",
+      (env, x, k) =>
+        new Sem.SemLet(
+          nothing,
+          0,
+          new Sem.SemEffectPure(Sem.evalApp(env)(k)([x])),
+          (eff) => new Sem.SemEffectBind(nothing, eff, (v) => Sem.evalApp(env)(k)([v])),
+        ),
+    ],
+    [
+      "letBindKxBindK",
+      (env, x, k) =>
+        new Sem.SemLet(
+          nothing,
+          0,
+          new Sem.SemEffectBind(nothing, Sem.evalApp(env)(k)([x]), (v) => new Sem.NeutPrimEffect(new Syn.EffectRefRead(v))),
+          (eff) => new Sem.SemEffectBind(nothing, eff, (v) => Sem.evalApp(env)(k)([v])),
+        ),
+    ],
+    ["captureK", (env, _x, k) => Sem.evalApp(env)(k)([new Sem.SemLam(nothing, 0, (y) => Sem.evalApp(env)(k)([y]))])],
+    [
+      "leakProbeEff",
+      (env, x, k) =>
+        new Sem.SemLet(
+          nothing,
+          0,
+          new Sem.NeutPrimEffect(new Syn.EffectRefRead(x)),
+          (eff) => new Sem.SemEffectBind(nothing, eff, (_v) => Sem.evalApp(env)(k)([eff])),
+        ),
+    ],
+    [
+      "bindWriteKxK",
+      (env, x, k) =>
+        new Sem.SemEffectBind(
+          nothing,
+          new Sem.NeutPrimEffect(new Syn.EffectRefWrite(x, Sem.evalApp(env)(k)([x]))),
+          (v) => Sem.evalApp(env)(k)([v]),
+        ),
+    ],
+  ];
+
+  for (const [name, fn] of handlers) {
+    const q = qMod("AdvForeign", name);
+    const extraForeignSemantics = DataMap.insert(ordQual)(q)(
+      (env) => () => (spine) => {
+        if (spine.length === 1 && spine[0] instanceof Sem.ExternApp && spine[0].value0.length === 2) {
+          const [x, k] = spine[0].value0;
+          return just(fn(env, x, k));
+        }
+        return nothing;
+      },
+    )(DataMap.empty);
+
+    const mods = [
+      ...baseStdlibModules(),
+      makeModule("AdvForeign", [], [name]),
+      makeModule("AdvProbe", [
+        new C.NonRec(new C.Binding(ann(), "entry", abs(["n"], app(vMod("AdvForeign", name), vLocal("n"), bigCont)))),
+      ]),
+    ];
+
+    const opt = compileAndEmit(mods, { optimizeEnabled: true, extraForeignSemantics });
+    const expr = findBinding(opt.backendMods.get("AdvProbe"), "entry");
+    const { nestedLhsEffectBinds } = validateIrInvariants(expr, `AdvProbe.${name}`);
+    assert.equal(nestedLhsEffectBinds, 0, `${name}: must have 0 nested LHS EffectBinds`);
+  }
+});
+
+test("STRef.modify in >4000-node ST DFAs flattens right-associatively with 0 nested LHS EffectBinds and exact runtime parity", async () => {
+  const helperMod = makeModule("ModifyHelper", [
+    new C.NonRec(new C.Binding(ann(), "incInt", abs(["x"], intAdd(vLocal("x"), litInt(1))))),
+    new C.NonRec(new C.Binding(ann(), "addHalf", abs(["x"], numAdd(vLocal("x"), litNum(0.5))))),
+    new C.NonRec(new C.Binding(ann(), "makeInc", abs(["k", "x"], intAdd(vLocal("x"), vLocal("k"))))),
+  ]);
+
+  // Balanced >4000-node pure branch body keeping outer ST function >4000 nodes even after chunking.
+  const mkBigDispatch = (nArms, varExpr) => {
+    let cur = intAdd(varExpr, litInt(nArms));
+    for (let i = nArms - 1; i >= 0; i--) {
+      cur = ifThenElse(
+        eqInt(intMod(vLocal("seed"), litInt(nArms)), litInt(i)),
+        intAdd(
+          intAdd(intAdd(varExpr, vLocal("v1")), intAdd(vLocal("v2"), litInt(i * 3))),
+          intAdd(intMul(vLocal("v3"), litInt(2)), intAdd(vLocal("seed"), litInt(i + 1))),
+        ),
+        cur,
+      );
+    }
+    return cur;
+  };
+
+  const probeStModifyBig = abs(
+    ["seed", "numSeed", "strSeed"],
+    stRun(
+      stBind(
+        stNew(vLocal("seed")),
+        "rInt",
+        stBind(
+          stNew(vLocal("numSeed")),
+          "rNum",
+          stBind(
+            stNew(vLocal("strSeed")),
+            "rStr",
+            stBind(
+              stNew(litBool(false)),
+              "rBool",
+              stBind(
+                stModify(vMod("ModifyHelper", "incInt"), vLocal("rInt")),
+                "v1",
+                stBind(
+                  stModify(abs(["x"], intAdd(intMul(vLocal("x"), litInt(2)), litInt(3))), vLocal("rInt")),
+                  "v2",
+                  stBind(
+                    stModify(app(vMod("ModifyHelper", "makeInc"), vLocal("seed")), vLocal("rInt")),
+                    "v3",
+                    stBind(
+                      stModify(vMod("ModifyHelper", "addHalf"), vLocal("rNum")),
+                      "vn",
+                      stBind(
+                        stModify(abs(["s"], strCat(vLocal("s"), litStr("!"))), vLocal("rStr")),
+                        "vs",
+                        stBind(
+                          stModify(abs(["b"], boolNot(vLocal("b"))), vLocal("rBool")),
+                          "vb",
+                          stBind(
+                            stRead(vLocal("rInt")),
+                            "fi",
+                            stBind(
+                              stRead(vLocal("rNum")),
+                              "fn",
+                              stBind(
+                                stRead(vLocal("rStr")),
+                                "fs",
+                                stBind(
+                                  stRead(vLocal("rBool")),
+                                  "fb",
+                                  stPure(
+                                    litRec([
+                                      ["i", intAdd(vLocal("fi"), mkBigDispatch(160, vLocal("v1")))],
+                                      ["n", numAdd(vLocal("fn"), vLocal("vn"))],
+                                      ["s", strCat(vLocal("fs"), strCat(litStr(":"), vLocal("vs")))],
+                                      ["b", vLocal("fb")],
+                                      ["vb", vLocal("vb")],
+                                    ]),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  // Top-level deferred ST action starting directly with STRef.modify (c.effect == false).
+  const deferredModify = abs(
+    ["r", "seed"],
+    stBind(
+      stModify(vMod("ModifyHelper", "incInt"), vLocal("r")),
+      "v1",
+      stBind(
+        stModify(app(vMod("ModifyHelper", "makeInc"), vLocal("seed")), vLocal("r")),
+        "v2",
+        letNonRec("v3", intAdd(vLocal("v1"), vLocal("v2")), stPure(mkBigDispatch(160, vLocal("v3")))),
+      ),
+    ),
+  );
+
+  const runDeferredTwice = abs(
+    ["init", "seed"],
+    stRun(
+      stBind(
+        stNew(vLocal("init")),
+        "r",
+        letNonRec(
+          "act",
+          app(vMod("ModifyDfa", "deferredModify"), vLocal("r"), vLocal("seed")),
+          stBind(
+            vLocal("act"),
+            "a",
+            stBind(
+              vLocal("act"),
+              "b",
+              stBind(stRead(vLocal("r")), "fin", stPure(litRec([["a", vLocal("a")], ["b", vLocal("b")], ["fin", vLocal("fin")]]))),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+
+  const modDfa = makeModule("ModifyDfa", [
+    new C.NonRec(new C.Binding(ann(), "probeStModifyBig", probeStModifyBig)),
+    new C.NonRec(new C.Binding(ann(), "deferredModify", deferredModify)),
+    new C.NonRec(new C.Binding(ann(), "runDeferredTwice", runDeferredTwice)),
+  ]);
+
+  const mods = [...baseStdlibModules(), helperMod, modDfa];
+  const opt = compileAndEmit(mods, { optimizeEnabled: true });
+  const noOpt = compileAndEmit(mods, { optimizeEnabled: false });
+
+  const bm = opt.backendMods.get("ModifyDfa");
+  const isBindVar = (q) =>
+    (q.value0 instanceof DataMaybe.Just &&
+      q.value0.value0 === "Control.Bind" &&
+      (q.value1 === "bind" || q.value1 === "discard")) ||
+    (q.value0 instanceof DataMaybe.Just &&
+      q.value0.value0 === "Control.Monad.ST.Internal" &&
+      (q.value1 === "bind_" || q.value1 === "bindST"));
+
+  for (const fnName of ["probeStModifyBig", "deferredModify", "runDeferredTwice"]) {
+    const expr = findBinding(bm, fnName);
+    const { nestedLhsEffectBinds } = validateIrInvariants(expr, `ModifyDfa.${fnName}`);
+    assert.equal(nestedLhsEffectBinds, 0, `${fnName} must have 0 nested LHS EffectBind nodes`);
+    assert.equal(countVarMatches(expr, isBindVar), 0, `${fnName} must have 0 residual bind/bindST calls`);
+  }
+  const js = opt.emittedJs.get("ModifyDfa");
+  assert.equal((js.match(/bindST|bind_|Control\$dBind/g) || []).length, 0, "ModifyDfa JS must have 0 bindST calls");
+  assert.equal(
+    (js.match(/\(\(\) => \{\s*const \$\d+ = r(?:Int|Num|Str|Bool)?(?:\.value)?;\s*return r/g) || []).length,
+    0,
+    "ModifyDfa JS must not wrap STRef.modify in an extra IIFE closure",
+  );
+
+  const optMod = await import(pathToFileURL(join(opt.outEs, "ModifyDfa", "index.js")).href);
+  const rawMod = await import(pathToFileURL(join(noOpt.outEs, "ModifyDfa", "index.js")).href);
+  for (const [seed, numSeed, strSeed] of [
+    [5, 0.0, "hi"],
+    [42, -0.0, "abc"],
+    [159, Number.NaN, "nan"],
+    [0, Number.POSITIVE_INFINITY, "inf"],
+  ]) {
+    const a = optMod.probeStModifyBig(seed)(numSeed)(strSeed);
+    const b = rawMod.probeStModifyBig(seed)(numSeed)(strSeed);
+    assert.strictEqual(a.i, b.i);
+    assert.strictEqual(Object.is(a.n, b.n) || (Number.isNaN(a.n) && Number.isNaN(b.n)), true);
+    assert.strictEqual(a.s, b.s);
+    assert.strictEqual(a.b, b.b);
+    assert.strictEqual(a.vb, b.vb);
+  }
+  for (const [init, seed] of [[10, 3], [0, 77], [-4, 159]]) {
+    assert.deepStrictEqual(optMod.runDeferredTwice(init)(seed), rawMod.runDeferredTwice(init)(seed));
+  }
 });

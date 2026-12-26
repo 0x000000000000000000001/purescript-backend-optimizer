@@ -78,6 +78,8 @@ const bindNull = () => new C.BinderNull(ann());
 const bindBool = (b) => new C.BinderLit(ann(), new C.LitBoolean(b));
 const bindCtor = (ty, ctor, ct, fields, subs) =>
   new C.BinderConstructor(ann(nothing, just(new C.IsConstructor(ct, fields))), qMod("ConfluenceFixture", ty), qMod("ConfluenceFixture", ctor), subs);
+const bindOrdering = (ctor) =>
+  new C.BinderConstructor(ann(nothing, just(new C.IsConstructor(C.SumType.value, []))), qMod("Data.Ordering", "Ordering"), qMod("Data.Ordering", ctor), []);
 const caseOf = (scrut, alts) =>
   new C.ExprCase(ann(), [scrut], alts.map(([b, e]) => new C.CaseAlternative([b], new C.Unconditional(e))));
 
@@ -97,6 +99,25 @@ const numLt = (a, b) => app(vMod("Data.Ord", "lessThan"), vMod("Data.Ord", "ordN
 const numLte = (a, b) => app(vMod("Data.Ord", "lessThanOrEq"), vMod("Data.Ord", "ordNumber"), a, b);
 const numGt = (a, b) => app(vMod("Data.Ord", "greaterThan"), vMod("Data.Ord", "ordNumber"), a, b);
 const numGte = (a, b) => app(vMod("Data.Ord", "greaterThanOrEq"), vMod("Data.Ord", "ordNumber"), a, b);
+const numCompareDict = (a, b) => app(acc(vMod("Data.Ord", "ordNumber"), "compare"), a, b);
+const numCompareImpl = (a, b) =>
+  app(
+    vMod("Data.Ord", "ordNumberImpl"),
+    vMod("Data.Ordering", "LT"),
+    vMod("Data.Ordering", "EQ"),
+    vMod("Data.Ordering", "GT"),
+    a,
+    b,
+  );
+const intCompareImpl = (a, b) =>
+  app(
+    vMod("Data.Ord", "ordIntImpl"),
+    vMod("Data.Ordering", "LT"),
+    vMod("Data.Ordering", "EQ"),
+    vMod("Data.Ordering", "GT"),
+    a,
+    b,
+  );
 const arrUnsafeIndex = (arr, idx) =>
   app(vMod("Data.Function.Uncurried", "runFn2"), vMod("Data.Array", "unsafeIndexImpl"), arr, idx);
 const strCat = (a, b) => app(vMod("Data.Semigroup", "concatString"), a, b);
@@ -181,6 +202,16 @@ function buildFixtureModule() {
     ["decL", numAdd(numAdd(litNum(0.1), litNum(0.2)), litNum(0.3))],
     ["decR", numAdd(litNum(0.1), numAdd(litNum(0.2), litNum(0.3)))],
     ["divZero", numDiv(litNum(1.0), vLocal("nz"))],
+    ["cmpDictNanIsGt", caseOf(numCompareDict(vLocal("nan"), litNum(0.0)), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpDictNanNotGt", caseOf(numCompareDict(vLocal("nan"), litNum(0.0)), [[bindOrdering("GT"), litBool(false)], [bindNull(), litBool(true)]])],
+    ["cmpImplNanIsGt", caseOf(numCompareImpl(vLocal("nan"), litNum(0.0)), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplNanNotGt", caseOf(numCompareImpl(vLocal("nan"), litNum(0.0)), [[bindOrdering("GT"), litBool(false)], [bindNull(), litBool(true)]])],
+    ["cmpImplNanZeroIsGt", caseOf(numCompareImpl(litNum(0.0), vLocal("nan")), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplNanSelfIsGt", caseOf(numCompareImpl(vLocal("nan"), vLocal("nan")), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplZeroNegZeroGt", caseOf(numCompareImpl(vLocal("z"), vLocal("nz")), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplNonTrivGt", caseOf(numCompareImpl(numAdd(vLocal("nan"), litNum(0.0)), numAdd(vLocal("z"), litNum(0.0))), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplStaticNanGt", caseOf(numCompareImpl(numDiv(litNum(0.0), litNum(0.0)), litNum(0.0)), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
+    ["cmpImplIntGt", caseOf(intCompareImpl(litInt(5), litInt(2)), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]])],
   ]));
 
   // 3. String UTF-16 & associative concat
@@ -378,9 +409,55 @@ function buildFixtureModule() {
   };
 }
 
+const orderingMod = {
+  name: "Data.Ordering",
+  path: "Data.Ordering.purs",
+  span: C.emptySpan,
+  imports: [],
+  exports: ["LT", "EQ", "GT"],
+  reExports: DataMap.empty,
+  dataDecls: [
+    {
+      name: "Ordering",
+      typeVars: [],
+      constructors: [
+        { name: "LT", fields: [] },
+        { name: "EQ", fields: [] },
+        { name: "GT", fields: [] },
+      ],
+    },
+  ],
+  classDecls: [],
+  foreign: DataMap.empty,
+  comments: [],
+  decls: [
+    new C.NonRec(new C.Binding(ann(), "LT", new C.ExprConstructor(ann(), "Ordering", "LT", []))),
+    new C.NonRec(new C.Binding(ann(), "EQ", new C.ExprConstructor(ann(), "Ordering", "EQ", []))),
+    new C.NonRec(new C.Binding(ann(), "GT", new C.ExprConstructor(ann(), "Ordering", "GT", []))),
+  ],
+};
+
 const fixtureMod = buildFixtureModule();
 const ordQual = C.ordQualified(C.ordIdent);
 const fullForeign = DataMap.union(ordQual)(Foreign.coreForeignSemantics)(EsForeign.esForeignSemantics);
+
+Sem.__pboSetConfig(defaultPassConfig({ name: "ordering-init", enabled: { monomorphize: false } }));
+const orderingBackend = Convert.toBackendModuleWithLookupsAndProfile(Sem.Release.value)(Convert.lookupPurmetaImplementation)(Sem.lookupDirective)(orderingMod)({
+  instantiateNeutral: Sem.instantiateNeutralType,
+  analyzeCustom: () => () => nothing,
+  currentModule: "Data.Ordering",
+  currentLevel: 0,
+  toLevel: DataMap.empty,
+  implementations: DataMap.empty,
+  moduleImplementations: DataMap.empty,
+  optimizationSteps: [],
+  directives: DataMap.empty,
+  dataTypes: DataMap.empty,
+  foreignSemantics: DataMap.empty,
+  rewriteLimit: 10,
+  traceIdents: DataSet.empty,
+}).value1;
+const orderingImpls = orderingBackend.implementations;
 
 // Runtime stubs matching official PureScript semantics for the un-lowered foreign functions.
 function makeHostStubs(effectLog) {
@@ -403,8 +480,18 @@ function makeHostStubs(effectLog) {
       ringNumber: { tag: "ringNumber" },
       negate: (dict) => (x) => (dict.tag === "ringInt" ? (-x) | 0 : -x),
     },
+    Data$dOrdering: {
+      LT: "LT",
+      EQ: "EQ",
+      GT: "GT",
+    },
     Data$dOrd: {
-      ordNumber: { tag: "ordNumber" },
+      ordNumber: {
+        tag: "ordNumber",
+        compare: (a) => (b) => (a < b ? "LT" : a === b ? "EQ" : "GT"),
+      },
+      ordNumberImpl: (lt) => (eq) => (gt) => (a) => (b) => (a < b ? lt : a === b ? eq : gt),
+      ordIntImpl: (lt) => (eq) => (gt) => (a) => (b) => (a < b ? lt : a === b ? eq : gt),
       lessThan: () => (a) => (b) => a < b,
       lessThanOrEq: () => (a) => (b) => a <= b,
       greaterThan: () => (a) => (b) => a > b,
@@ -468,7 +555,7 @@ function compileAndEval(passCfg) {
     currentModule: "ConfluenceFixture",
     currentLevel: 0,
     toLevel: DataMap.empty,
-    implementations: DataMap.empty,
+    implementations: orderingImpls,
     moduleImplementations: DataMap.empty,
     optimizationSteps: [],
     directives: DataMap.empty,
@@ -482,7 +569,8 @@ function compileAndEval(passCfg) {
   const stats = Sem.__pboGetStats();
   const irMetrics = measureIrMetrics([backendMod], Syn, C);
 
-  const doc = Es.codegenModule({ intTags: false })(backendMod.implementations)(backendMod);
+  const allImpls = DataMap.union(ordQual)(backendMod.implementations)(orderingImpls);
+  const doc = Es.codegenModule({ intTags: false })(allImpls)(backendMod);
   let jsCode = Dodo.print(Dodo.plainText)(Dodo.twoSpaces)(doc);
   // Strip ESM imports/exports and evaluate directly against our host stubs.
   jsCode = jsCode
@@ -584,6 +672,16 @@ test("full optimization matches no-opt baseline across all multi-type scenarios"
   assert.equal(fullResult.output.num.decR, "0.6");
   assert.equal(fullResult.output.num.nanEqSelf, false);
   assert.equal(fullResult.output.num.divZero, "-Inf");
+  assert.equal(fullResult.output.num.cmpDictNanIsGt, true);
+  assert.equal(fullResult.output.num.cmpDictNanNotGt, false);
+  assert.equal(fullResult.output.num.cmpImplNanIsGt, true);
+  assert.equal(fullResult.output.num.cmpImplNanNotGt, false);
+  assert.equal(fullResult.output.num.cmpImplNanZeroIsGt, true);
+  assert.equal(fullResult.output.num.cmpImplNanSelfIsGt, true);
+  assert.equal(fullResult.output.num.cmpImplZeroNegZeroGt, false);
+  assert.equal(fullResult.output.num.cmpImplNonTrivGt, true);
+  assert.equal(fullResult.output.num.cmpImplStaticNanGt, true);
+  assert.equal(fullResult.output.num.cmpImplIntGt, true);
   assert.equal(fullResult.output.adtT.sameScrutTag, false);
   assert.equal(fullResult.output.adtT.multiScrutTag, false);
   assert.equal(fullResult.output.adtFailLoop.multiScrutTag, true);
@@ -928,4 +1026,84 @@ test("isKnownForeignMagicOnlyDiff rejects IEEE-754 corruption alongside magic-in
 
   // Corrupting another test alongside magic fallback: MUST NOT be waived!
   assert.equal(isKnownForeignMagicOnlyDiff(expected, mkRuntime(validFallbackLine, "int[BAD]")), false);
+});
+
+test("primOrdOperator and primOrdImplOperator preserve NaN GT semantics while total orders keep OpGt and non-trivial operands are not duplicated", () => {
+  const mkOrdProbeMod = () => ({
+    name: "OrdGtProbe",
+    path: "OrdGtProbe.purs",
+    span: C.emptySpan,
+    imports: [],
+    exports: ["cmpGtNum", "cmpNotGtNum", "cmpGtNumNonTriv", "cmpGtInt", "cmpGtStr", "cmpGtBool", "cmpGtChar"],
+    reExports: DataMap.empty,
+    dataDecls: [],
+    classDecls: [],
+    foreign: DataMap.empty,
+    comments: [],
+    decls: [
+      new C.NonRec(new C.Binding(ann(), "cmpGtNum", abs(["a", "b"],
+        caseOf(numCompareImpl(vLocal("a"), vLocal("b")), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]]),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpNotGtNum", abs(["a", "b"],
+        caseOf(numCompareDict(vLocal("a"), vLocal("b")), [[bindOrdering("GT"), litBool(false)], [bindNull(), litBool(true)]]),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpGtNumNonTriv", abs(["a", "b"],
+        caseOf(
+          numCompareImpl(app(vMod("Host", "opaqueNum"), vLocal("a")), app(vMod("Host", "opaqueNum"), vLocal("b"))),
+          [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]],
+        ),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpGtInt", abs(["a", "b"],
+        caseOf(intCompareImpl(vLocal("a"), vLocal("b")), [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]]),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpGtStr", abs(["a", "b"],
+        caseOf(
+          app(vMod("Data.Ord", "ordStringImpl"), vMod("Data.Ordering", "LT"), vMod("Data.Ordering", "EQ"), vMod("Data.Ordering", "GT"), vLocal("a"), vLocal("b")),
+          [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]],
+        ),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpGtBool", abs(["a", "b"],
+        caseOf(
+          app(vMod("Data.Ord", "ordBooleanImpl"), vMod("Data.Ordering", "LT"), vMod("Data.Ordering", "EQ"), vMod("Data.Ordering", "GT"), vLocal("a"), vLocal("b")),
+          [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]],
+        ),
+      ))),
+      new C.NonRec(new C.Binding(ann(), "cmpGtChar", abs(["a", "b"],
+        caseOf(
+          app(vMod("Data.Ord", "ordCharImpl"), vMod("Data.Ordering", "LT"), vMod("Data.Ordering", "EQ"), vMod("Data.Ordering", "GT"), vLocal("a"), vLocal("b")),
+          [[bindOrdering("GT"), litBool(true)], [bindNull(), litBool(false)]],
+        ),
+      ))),
+    ],
+  });
+
+  Sem.__pboSetConfig(defaultPassConfig({ name: "ord-gt-probe", enabled: { monomorphize: false } }));
+  const bm = Convert.toBackendModuleWithLookupsAndProfile(Sem.Release.value)(Convert.lookupPurmetaImplementation)(Sem.lookupDirective)(mkOrdProbeMod())({
+    instantiateNeutral: Sem.instantiateNeutralType,
+    analyzeCustom: () => () => nothing,
+    currentModule: "OrdGtProbe",
+    currentLevel: 0,
+    toLevel: DataMap.empty,
+    implementations: orderingImpls,
+    moduleImplementations: DataMap.empty,
+    optimizationSteps: [],
+    directives: DataMap.empty,
+    dataTypes: DataMap.empty,
+    foreignSemantics: fullForeign,
+    rewriteLimit: 100,
+    traceIdents: DataSet.empty,
+  }).value1;
+
+  const doc = Es.codegenModule({ intTags: false })(DataMap.union(ordQual)(bm.implementations)(orderingImpls))(bm);
+  const js = Dodo.print(Dodo.plainText)(Dodo.twoSpaces)(doc);
+
+  assert.ok(js.includes("const cmpGtInt = a => b => a > b;"), `cmpGtInt must keep direct >:\n${js}`);
+  assert.ok(js.includes("const cmpGtStr = a => b => a > b;"), `cmpGtStr must keep direct >:\n${js}`);
+  assert.ok(js.includes("const cmpGtBool = a => b => a > b;"), `cmpGtBool must keep direct >:\n${js}`);
+  assert.ok(js.includes("const cmpGtChar = a => b => a > b;"), `cmpGtChar must keep direct >:\n${js}`);
+  assert.ok(js.includes("const cmpGtNum = a => b => !(a < b) && a !== b;"), `cmpGtNum must emit !(a < b) && a !== b:\n${js}`);
+  assert.ok(js.includes("const cmpNotGtNum = a => b => !(!(a < b) && a !== b);"), `cmpNotGtNum must negate !(a < b) && a !== b:\n${js}`);
+
+  const nonTrivLine = js.slice(js.indexOf("const cmpGtNumNonTriv"), js.indexOf("const cmpGtInt"));
+  assert.equal((nonTrivLine.match(/opaqueNum\(/g) || []).length, 2, `cmpGtNumNonTriv must evaluate each operand once:\n${nonTrivLine}`);
 });

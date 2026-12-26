@@ -4107,9 +4107,26 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
         let BackendAnalysis { rewrite } = analysisOf expr2
         Tuple rewrite expr2
 
-  withLevel :: Ctx -> Level -> Ctx
-  withLevel (Ctx c) (Level lvl) = Ctx c { currentLevel = max c.currentLevel (lvl + 1) }
+  bindChunkParams
+    :: Ctx
+    -> Env
+    -> Array (Tuple (Maybe Ident) Level)
+    -> { c :: Ctx, e :: Env, params :: Array (Tuple (Maybe Ident) Level) }
+  bindChunkParams c0 e0 = Foldable.foldl step { c: c0, e: e0, params: [] }
+    where
+    step acc (Tuple ident _) =
+      let
+        Tuple outLvl cNext = nextLevel acc.c
+      in
+        { c: cNext
+        , e: bindLocal acc.e (One (NeutLocal ident outLvl))
+        , params: Array.snoc acc.params (Tuple ident outLvl)
+        }
 
+  -- `e` maps input De Bruijn levels (`0 .. e.localsSize - 1`) to output
+  -- semantics (`< c.currentLevel`), while `c.currentLevel` allocates fresh
+  -- contiguous output levels even when `rebuildChunkContinuation` flattens
+  -- multi-bind effects right-associatively.
   optimizeChunk :: Ctx -> Env -> BackendExpr -> BackendExpr
   optimizeChunk c e expr =
     let
@@ -4129,57 +4146,56 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
                 App _ _ | Just reduced <- tryReduceChunkApp c e expr ->
                   reduced
 
-                Let ident level binding body ->
+                Let ident _ binding body ->
                   let
-                    c' = withLevel c level
+                    Tuple outLvl c' = nextLevel c
                     binding' = optimizeChunk (purely c) e binding
-                    e' = bindLocal e (One (NeutLocal ident level))
+                    e' = bindLocal e (One (NeutLocal ident outLvl))
                     body' = optimizeChunk c' e' body
                   in
-                    rebuild (Let ident level binding' body')
+                    rebuild (Let ident outLvl binding' body')
 
-                LetRec level bindings body ->
+                LetRec _ bindings body ->
                   let
-                    c' = withLevel c level
-                    neutBindings = (\(Tuple ident _) -> Tuple ident $ defer \_ -> NeutLocal (Just ident) level) <$> bindings
+                    Tuple outLvl c' = nextLevel c
+                    neutBindings = (\(Tuple ident _) -> Tuple ident $ defer \_ -> NeutLocal (Just ident) outLvl) <$> bindings
                     e' = bindLocal e (Group neutBindings)
                     bindings' = map (\(Tuple ident b) -> Tuple ident (optimizeChunk (purely c') e' b)) bindings
                     body' = optimizeChunk c' e' body
                   in
-                    rebuild (LetRec level bindings' body')
+                    rebuild (LetRec outLvl bindings' body')
 
-                EffectBind ident level binding body ->
+                EffectBind ident _ binding body ->
                   let
-                    c' = withLevel c level
-                    binding' = optimizeChunk (effectfully c) e binding
-                    e' = bindLocal e (One (NeutLocal ident level))
-                    body' = optimizeChunk (effectfully c') e' body
+                    cEff = effectfully c
+                    Tuple outLvl c' = nextLevel cEff
+                    binding' = optimizeChunk cEff e binding
+                    e' = bindLocal e (One (NeutLocal ident outLvl))
+                    body' = optimizeChunk c' e' body
                   in
-                    rebuild (EffectBind ident level binding' body')
+                    rebuild (EffectBind ident outLvl binding' body')
 
                 Abs idents body ->
                   let
-                    c' = Foldable.foldl (\acc (Tuple _ level) -> withLevel acc level) c idents
-                    e' = Foldable.foldl (\acc (Tuple ident level) -> bindLocal acc (One (NeutLocal ident level))) e idents
-                    body' = optimizeChunk (purely c') e' body
+                    res = bindChunkParams c e (NonEmptyArray.toArray idents)
+                    outIdents = fromMaybe idents (NonEmptyArray.fromArray res.params)
+                    body' = optimizeChunk (purely res.c) res.e body
                   in
-                    rebuild (Abs idents body')
+                    rebuild (Abs outIdents body')
 
                 UncurriedAbs idents body ->
                   let
-                    c' = Foldable.foldl (\acc (Tuple _ level) -> withLevel acc level) c idents
-                    e' = Foldable.foldl (\acc (Tuple ident level) -> bindLocal acc (One (NeutLocal ident level))) e idents
-                    body' = optimizeChunk (purely c') e' body
+                    res = bindChunkParams c e idents
+                    body' = optimizeChunk (purely res.c) res.e body
                   in
-                    rebuild (UncurriedAbs idents body')
+                    rebuild (UncurriedAbs res.params body')
 
                 UncurriedEffectAbs idents body ->
                   let
-                    c' = Foldable.foldl (\acc (Tuple _ level) -> withLevel acc level) c idents
-                    e' = Foldable.foldl (\acc (Tuple ident level) -> bindLocal acc (One (NeutLocal ident level))) e idents
-                    body' = optimizeChunk (purely c') e' body
+                    res = bindChunkParams c e idents
+                    body' = optimizeChunk (purely res.c) res.e body
                   in
-                    rebuild (UncurriedEffectAbs idents body')
+                    rebuild (UncurriedEffectAbs res.params body')
 
                 Branch branches def ->
                   let
@@ -4238,7 +4254,7 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
         probeLam = SemLam ident 0 (\v -> NeutApp (NeutLocal Nothing markerLevel) [ v ])
         res = evalChunkSpine e peeled.head prefixItems probeLam
       in
-        rebuildChunkContinuation markerLevel c e ident lvl contBody res
+        rebuildChunkContinuation markerLevel c e ident contBody res
 
   peelChunkApp :: BackendExpr -> { head :: BackendExpr, items :: Array (Either ExprType BackendExpr) }
   peelChunkApp = peel []
@@ -4298,58 +4314,164 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
     SemEffectBind _ _ _ -> true
     _ -> false
 
-  -- Only rebuilds shapes that keep exact contiguous De Bruijn levels
-  -- (`lvl == env.localsSize`), so subsequent `eval` passes never observe
-  -- non-contiguous levels.
-  rebuildChunkContinuation :: Level -> Ctx -> Env -> Maybe Ident -> Level -> BackendExpr -> BackendSemantics -> Maybe BackendExpr
-  rebuildChunkContinuation markerLevel = walk
+  -- Rebuilds linear continuation shapes while maintaining contiguous output
+  -- De Bruijn levels (`c.currentLevel`), right-associating any nested
+  -- `SemEffectBind` (e.g. `STRef.modify`), and rejecting any quoted expression
+  -- that leaks a negative probe level (`markerLevel`, `probeEffLvl`,
+  -- `probeArgLvl`).
+  rebuildChunkContinuation :: Level -> Ctx -> Env -> Maybe Ident -> BackendExpr -> BackendSemantics -> Maybe BackendExpr
+  rebuildChunkContinuation markerLevel = walk 16
     where
-    walk c e ident lvl body = case _ of
+    probeEffLvl = Level (-2)
+    probeArgLvl = Level (-3)
+
+    noLeakedProbe :: BackendExpr -> Boolean
+    noLeakedProbe expr =
+      not (mentionsLevel markerLevel expr)
+        && not (mentionsLevel probeEffLvl expr)
+        && not (mentionsLevel probeArgLvl expr)
+
+    isEffectContainer :: BackendSemantics -> Boolean
+    isEffectContainer = unwrapSemTyped >>> case _ of
+      SemTypeApp _ inner -> isEffectContainer inner
+      SemEffectDefer _ -> true
+      SemEffectBind _ _ _ -> true
+      SemEffectPure _ -> true
+      SemLet _ _ _ _ -> true
+      _ -> false
+
+    isNestedEffectBind :: BackendExpr -> Boolean
+    isNestedEffectBind = unwrapBackendExpr >>> case _ of
+      ExprSyntax _ (EffectBind _ _ _ _) -> true
+      ExprSyntax _ (EffectDefer inner) -> isNestedEffectBind inner
+      _ -> false
+
+    flattenEffectBind
+      :: Int
+      -> Ctx
+      -> Env
+      -> Maybe Ident
+      -> BackendExpr
+      -> BackendSemantics
+      -> Maybe BackendExpr
+    flattenEffectBind maxDepth c0 e finalIdent contBody rootAct =
+      goAct maxDepth c0 rootAct finalIdent \cFinal outLvl ->
+        Just $ optimizeChunk cFinal (bindLocal e (One (NeutLocal finalIdent outLvl))) contBody
+      where
+      isEffectCtx (Ctx rec) = rec.effect
+
+      goAct :: Int -> Ctx -> BackendSemantics -> Maybe Ident -> (Ctx -> Level -> Maybe BackendExpr) -> Maybe BackendExpr
+      goAct depth cCur sem bindIdent kCont
+        | depth <= 0 = Nothing
+        | otherwise = case sem of
+            SemTyped _ inner | isEffectContainer inner ->
+              goAct (depth - 1) cCur inner bindIdent kCont
+            SemTypeApp _ inner | isEffectContainer inner ->
+              goAct (depth - 1) cCur inner bindIdent kCont
+            SemEffectDefer inner ->
+              map (\b -> build cCur (EffectDefer b)) (goAct (depth - 1) (effectfully cCur) inner bindIdent kCont)
+            SemEffectBind innerIdent innerAct kInner ->
+              goAct (depth - 1) cCur innerAct innerIdent \cMid innerLvl ->
+                goAct (depth - 1) cMid (kInner (NeutLocal innerIdent innerLvl)) bindIdent kCont
+            SemLet innerIdent _ innerVal kInner ->
+              let
+                innerVal' = quote (purely cCur) innerVal
+              in
+                if not (noLeakedProbe innerVal') || isNestedEffectBind innerVal' then
+                  Nothing
+                else
+                  let
+                    cEff = effectfully cCur
+                    Tuple innerLvl cMid = nextLevel cEff
+                    wrapLet b =
+                      if isEffectCtx cCur then
+                        build cCur (Let innerIdent innerLvl innerVal' b)
+                      else
+                        build cCur (EffectDefer (build cEff (Let innerIdent innerLvl innerVal' b)))
+                  in
+                    map wrapLet (goAct (depth - 1) cMid (kInner (NeutLocal innerIdent innerLvl)) bindIdent kCont)
+            SemEffectPure val ->
+              let
+                val' = quote (purely cCur) val
+              in
+                if not (noLeakedProbe val') then
+                  Nothing
+                else
+                  let
+                    cEff = effectfully cCur
+                    Tuple outLvl cNext = nextLevel cEff
+                    wrapPure b =
+                      if isEffectCtx cCur then
+                        build cCur (Let bindIdent outLvl val' b)
+                      else
+                        build cCur (EffectDefer (build cEff (Let bindIdent outLvl val' b)))
+                  in
+                    map wrapPure (kCont cNext outLvl)
+            _ ->
+              let
+                cEff = effectfully cCur
+                act' = quote cEff sem
+              in
+                if not (noLeakedProbe act') || isNestedEffectBind act' then
+                  Nothing
+                else
+                  let
+                    Tuple outLvl cNext = nextLevel cEff
+                  in
+                    map (\b -> build cCur (EffectBind bindIdent outLvl act' b)) (kCont cNext outLvl)
+
+    walk depth c e ident body = case _ of
       SemTyped ty inner ->
-        map (\b -> build c (Typed ty b)) (walk c e ident lvl body inner)
+        map (\b -> build c (Typed ty b)) (walk depth c e ident body inner)
       SemEffectDefer inner ->
-        map (\b -> build c (EffectDefer b)) (walk (effectfully c) e ident lvl body inner)
+        map (\b -> build c (EffectDefer b)) (walk depth (effectfully c) e ident body inner)
       SemEffectBind ebIdent ebAct k
-        | matchProbeIdentity markerLevel lvl (k (NeutLocal ebIdent lvl)) ->
-            let
-              ebAct' = quote (effectfully c) ebAct
-              body' = optimizeChunk (effectfully (withLevel c lvl)) (bindLocal e (One (NeutLocal ebIdent lvl))) body
-            in
-              Just $ build c (EffectBind ebIdent lvl ebAct' body')
+        | matchProbeIdentity markerLevel probeArgLvl (k (NeutLocal ebIdent probeArgLvl)) ->
+            flattenEffectBind 32 c e ebIdent body ebAct
       SemLet letIdent _ letVal kLet
-        | matchProbeIdentity markerLevel lvl (kLet (NeutLocal letIdent lvl)) ->
+        | matchProbeIdentity markerLevel probeArgLvl (kLet (NeutLocal letIdent probeArgLvl)) ->
             let
               letVal' = quote (purely c) letVal
-              body' = optimizeChunk (withLevel c lvl) (bindLocal e (One (NeutLocal letIdent lvl))) body
             in
-              Just $ build c (Let letIdent lvl letVal' body')
-        | isPureEffectCtor letVal ->
+              if not (noLeakedProbe letVal') then
+                Nothing
+              else
+                let
+                  Tuple outLvl c' = nextLevel c
+                  body' = optimizeChunk c' (bindLocal e (One (NeutLocal letIdent outLvl))) body
+                in
+                  Just $ build c (Let letIdent outLvl letVal' body')
+        | isPureEffectCtor letVal
+        , SemEffectBind ebIdent ebAct kBind <- unwrapSemTyped (kLet (NeutLocal letIdent probeEffLvl))
+        , NeutLocal _ refLvl <- unwrapSemTyped ebAct
+        , refLvl == probeEffLvl
+        , matchProbeIdentity markerLevel probeArgLvl (kBind (NeutLocal ebIdent probeArgLvl)) ->
+            flattenEffectBind 32 c e ebIdent body letVal
+        | depth > 0 ->
             let
-              probeEffLvl = Level (-2)
-              inner = kLet (NeutLocal letIdent probeEffLvl)
+              letVal' = quote (purely c) letVal
             in
-              case unwrapSemTyped inner of
-                SemEffectBind ebIdent ebAct kBind
-                  | NeutLocal _ refLvl <- unwrapSemTyped ebAct
-                  , refLvl == probeEffLvl
-                  , matchProbeIdentity markerLevel lvl (kBind (NeutLocal ebIdent lvl)) ->
-                      let
-                        ebAct' = quote (effectfully c) letVal
-                        body' = optimizeChunk (effectfully (withLevel c lvl)) (bindLocal e (One (NeutLocal ebIdent lvl))) body
-                      in
-                        Just $ build c (EffectBind ebIdent lvl ebAct' body')
-                _ -> Nothing
+              if not (noLeakedProbe letVal') || isNestedEffectBind letVal' then
+                Nothing
+              else
+                let
+                  Tuple letLvl c' = nextLevel c
+                in
+                  map (\b -> build c (Let letIdent letLvl letVal' b))
+                    (walk (depth - 1) c' e ident body (kLet (NeutLocal letIdent letLvl)))
       sem
         | Just passedVal <- matchProbeCall markerLevel sem ->
-            case unwrapSemTyped passedVal of
-              NeutLocal _ l2 | l2 == lvl ->
-                Just $ optimizeChunk c e body
-              _ ->
+            let
+              val' = quote (purely c) passedVal
+            in
+              if not (noLeakedProbe val') then
+                Nothing
+              else
                 let
-                  val' = quote (purely c) passedVal
-                  body' = optimizeChunk (withLevel c lvl) (bindLocal e (One (NeutLocal ident lvl))) body
+                  Tuple outLvl c' = nextLevel c
+                  body' = optimizeChunk c' (bindLocal e (One (NeutLocal ident outLvl))) body
                 in
-                  Just $ build c (Let ident lvl val' body')
+                  Just $ build c (Let ident outLvl val' body')
       _ ->
         Nothing
 

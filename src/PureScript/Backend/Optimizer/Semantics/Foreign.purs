@@ -279,34 +279,34 @@ primOrdRelationOp ordOp env _ = case _ of
     _ -> true
 
 data_ord_ordBoolean :: ForeignSemantics
-data_ord_ordBoolean = Tuple (qualified "Data.Ord" "ordBoolean") $ primOrdOperator OpBooleanOrd
+data_ord_ordBoolean = Tuple (qualified "Data.Ord" "ordBoolean") $ primOrdOperator true OpBooleanOrd
 
 data_ord_ordBooleanImpl :: ForeignSemantics
-data_ord_ordBooleanImpl = Tuple (qualified "Data.Ord" "ordBooleanImpl") $ primOrdImplOperator OpBooleanOrd
+data_ord_ordBooleanImpl = Tuple (qualified "Data.Ord" "ordBooleanImpl") $ primOrdImplOperator true OpBooleanOrd
 
 data_ord_ordInt :: ForeignSemantics
-data_ord_ordInt = Tuple (qualified "Data.Ord" "ordInt") $ primOrdOperator OpIntOrd
+data_ord_ordInt = Tuple (qualified "Data.Ord" "ordInt") $ primOrdOperator true OpIntOrd
 
 data_ord_ordIntImpl :: ForeignSemantics
-data_ord_ordIntImpl = Tuple (qualified "Data.Ord" "ordIntImpl") $ primOrdImplOperator OpIntOrd
+data_ord_ordIntImpl = Tuple (qualified "Data.Ord" "ordIntImpl") $ primOrdImplOperator true OpIntOrd
 
 data_ord_ordNumber :: ForeignSemantics
-data_ord_ordNumber = Tuple (qualified "Data.Ord" "ordNumber") $ primOrdOperator OpNumberOrd
+data_ord_ordNumber = Tuple (qualified "Data.Ord" "ordNumber") $ primOrdOperator false OpNumberOrd
 
 data_ord_ordNumberImpl :: ForeignSemantics
-data_ord_ordNumberImpl = Tuple (qualified "Data.Ord" "ordNumberImpl") $ primOrdImplOperator OpNumberOrd
+data_ord_ordNumberImpl = Tuple (qualified "Data.Ord" "ordNumberImpl") $ primOrdImplOperator false OpNumberOrd
 
 data_ord_ordChar :: ForeignSemantics
-data_ord_ordChar = Tuple (qualified "Data.Ord" "ordChar") $ primOrdOperator OpCharOrd
+data_ord_ordChar = Tuple (qualified "Data.Ord" "ordChar") $ primOrdOperator true OpCharOrd
 
 data_ord_ordCharImpl :: ForeignSemantics
-data_ord_ordCharImpl = Tuple (qualified "Data.Ord" "ordCharImpl") $ primOrdImplOperator OpCharOrd
+data_ord_ordCharImpl = Tuple (qualified "Data.Ord" "ordCharImpl") $ primOrdImplOperator true OpCharOrd
 
 data_ord_ordString :: ForeignSemantics
-data_ord_ordString = Tuple (qualified "Data.Ord" "ordString") $ primOrdOperator OpStringOrd
+data_ord_ordString = Tuple (qualified "Data.Ord" "ordString") $ primOrdOperator true OpStringOrd
 
 data_ord_ordStringImpl :: ForeignSemantics
-data_ord_ordStringImpl = Tuple (qualified "Data.Ord" "ordStringImpl") $ primOrdImplOperator OpStringOrd
+data_ord_ordStringImpl = Tuple (qualified "Data.Ord" "ordStringImpl") $ primOrdImplOperator true OpStringOrd
 
 data_semiring_intAdd :: ForeignSemantics
 data_semiring_intAdd = Tuple (qualified "Data.Semiring" "intAdd") $ primBinaryOperator (OpIntNum OpAdd)
@@ -558,27 +558,47 @@ primUnaryOperator op env _ = case _ of
   _ ->
     Nothing
 
-primOrdOperator :: (BackendOperatorOrd -> BackendOperator2) -> ForeignEval
-primOrdOperator op env _ = case _ of
-  [ ExternAccessor (GetProp "compare"), ExternApp [ a, b ], ExternPrimOp (OpIsTag tag) ]
-    | isQualified "Data.Ordering" "LT" tag ->
-        Just $ evalPrimOp env $ Op2 (op OpLt) a b
-    | isQualified "Data.Ordering" "GT" tag ->
+-- Official PureScript `ordNumberImpl` is `x < y ? lt : x === y ? eq : gt`.
+-- For total orders (Int, Boolean, Char, String), `GT` is equivalent to `a > b`.
+-- For IEEE-754 Number, `NaN` falls through to `GT` while `NaN > b` is `false`;
+-- `!(a < b) && a /= b` preserves exact `ordNumberImpl` semantics on `NaN`
+-- without duplicating non-trivial operands.
+primOrdIsTag
+  :: Boolean
+  -> (BackendOperatorOrd -> BackendOperator2)
+  -> Env
+  -> Qualified Ident
+  -> BackendSemantics
+  -> BackendSemantics
+  -> Maybe BackendSemantics
+primOrdIsTag isTotalOrder op env tag a b
+  | isQualified "Data.Ordering" "LT" tag =
+      Just $ evalPrimOp env $ Op2 (op OpLt) a b
+  | isQualified "Data.Ordering" "EQ" tag =
+      Just $ evalPrimOp env $ Op2 (op OpEq) a b
+  | isQualified "Data.Ordering" "GT" tag =
+      if isTotalOrder then
         Just $ evalPrimOp env $ Op2 (op OpGt) a b
-    | isQualified "Data.Ordering" "EQ" tag ->
-        Just $ evalPrimOp env $ Op2 (op OpEq) a b
+      else
+        Just $ makeLet Nothing a \a' ->
+          makeLet Nothing b \b' ->
+            evalPrimOp env $ Op2 OpBooleanAnd
+              (evalPrimOp env $ Op1 OpBooleanNot $ evalPrimOp env $ Op2 (op OpLt) a' b')
+              (evalPrimOp env $ Op2 (op OpNotEq) a' b')
+  | otherwise =
+      Nothing
+
+primOrdOperator :: Boolean -> (BackendOperatorOrd -> BackendOperator2) -> ForeignEval
+primOrdOperator isTotalOrder op env _ = case _ of
+  [ ExternAccessor (GetProp "compare"), ExternApp [ a, b ], ExternPrimOp (OpIsTag tag) ] ->
+    primOrdIsTag isTotalOrder op env tag a b
   _ ->
     Nothing
 
-primOrdImplOperator :: (BackendOperatorOrd -> BackendOperator2) -> ForeignEval
-primOrdImplOperator op env _ = case _ of
-  [ ExternApp [ _, _, _, a, b ], ExternPrimOp (OpIsTag tag) ]
-    | isQualified "Data.Ordering" "LT" tag ->
-        Just $ evalPrimOp env $ Op2 (op OpLt) a b
-    | isQualified "Data.Ordering" "GT" tag ->
-        Just $ evalPrimOp env $ Op2 (op OpGt) a b
-    | isQualified "Data.Ordering" "EQ" tag ->
-        Just $ evalPrimOp env $ Op2 (op OpEq) a b
+primOrdImplOperator :: Boolean -> (BackendOperatorOrd -> BackendOperator2) -> ForeignEval
+primOrdImplOperator isTotalOrder op env _ = case _ of
+  [ ExternApp [ _, _, _, a, b ], ExternPrimOp (OpIsTag tag) ] ->
+    primOrdIsTag isTotalOrder op env tag a b
   _ ->
     Nothing
 

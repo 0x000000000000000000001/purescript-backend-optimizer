@@ -4,7 +4,7 @@ import Prelude
 
 import Control.Monad.ST as ST
 import Control.Monad.ST.Ref as STRef
-import Corpus.Types (Box(..), Color(..), Expr(..), Meter(..), Score(..), Step(..), Tag(..), Triple(..), WrappedScore(..), applyTwice, chooseBranch, digest, magicBool, magicInt, magicNum, magicStr, makeActiveToken, makeSubOp, makeUnaryOp, mapBox, pickColor, pipe3, readActiveTokenId, stepToMaybe, unboxSum)
+import Corpus.Types (Box(..), Color(..), Expr(..), ManualNum(..), Meter(..), Score(..), Step(..), Tag(..), Triple(..), WrappedScore(..), applyTwice, chooseBranch, digest, magicBool, magicInt, magicNum, magicStr, makeActiveToken, makeSubOp, makeUnaryOp, mapBox, pickColor, pipe3, readActiveTokenId, stepToMaybe, unboxSum)
 import Data.Array as Array
 import Data.Foldable (foldl)
 import Data.Int as Int
@@ -103,6 +103,52 @@ testNumbersIEEE754 inp =
       <> "/" <> show (nan < 0.0) <> "/" <> show (nan <= 0.0) <> "/" <> show (nan > 0.0) <> "/" <> show (nan >= 0.0)
       <> "/" <> show (not (nan < 0.0)) <> "/" <> show (not (nan <= 0.0)) <> "/" <> show (not (nan > 0.0)) <> "/" <> show (not (nan >= 0.0))
       <> "/" <> show (compare nan 0.0)
+    -- Direct `compare` GT pattern matches and manual newtype Ord delegation on NaN
+    -- (must match official `purs` JS in ALL modes without magic-inliner waivers).
+    cmpGtNan0 = case compare nan 0.0 of
+      GT -> true
+      _ -> false
+    cmpNotGtNan0 = case compare nan 0.0 of
+      GT -> false
+      _ -> true
+    cmpGt0Nan = case compare 0.0 nan of
+      GT -> true
+      _ -> false
+    cmpGtNanNan = case compare nan nan of
+      GT -> true
+      _ -> false
+    cmpGtZNz = case compare z nz of
+      GT -> true
+      _ -> false
+    cmpGtNonTriv = case compare (nan + 0.0) (z + 0.0) of
+      GT -> true
+      _ -> false
+    cmpGtInt = case compare inp.seed inp.n of
+      GT -> true
+      _ -> false
+    cmpGtStr = case compare inp.text "m" of
+      GT -> true
+      _ -> false
+    cmpGtBool = case compare inp.flag false of
+      GT -> true
+      _ -> false
+    sNanCmp =
+      show cmpGtNan0
+        <> "/" <> show cmpNotGtNan0
+        <> "/" <> show cmpGt0Nan
+        <> "/" <> show cmpGtNanNan
+        <> "/" <> show cmpGtZNz
+        <> "/" <> show cmpGtNonTriv
+        <> "/" <> show (ManualNum nan < ManualNum 0.0)
+        <> "/" <> show (ManualNum nan <= ManualNum 0.0)
+        <> "/" <> show (ManualNum nan > ManualNum 0.0)
+        <> "/" <> show (ManualNum nan >= ManualNum 0.0)
+        <> "/" <> show (ManualNum 1.0 <= ManualNum 2.0)
+        <> "/" <> show (ManualNum 2.0 > ManualNum 1.0)
+        <> "/" <> show (ManualNum z <= ManualNum nz)
+        <> "/" <> show cmpGtInt
+        <> "/" <> show cmpGtStr
+        <> "/" <> show cmpGtBool
     sNanProp = digest (nan + 1.0) <> "/" <> digest (inf + ninf)
     sInfOrd = show (inf > 1.0e308) <> "/" <> show (ninf < -1.0e308)
     -- Strict IEEE-754 non-associativity probes: (1e16 + (-1e16)) + 1.0 == 1.0 vs 1e16 + ((-1e16) + 1.0) == 0.0
@@ -117,7 +163,7 @@ testNumbersIEEE754 inp =
     foldL = foldl (+) 0.0 xs + magicNum
   in
     "num[negZ=" <> sNegZ <> ",negZLit=" <> sNegZLit <> "," <> sNegNZ <> "," <> sZeroSubZ <> "," <> sZeroSubNZ <> "," <> sNegZeroSubZ <> "," <> sSumPN <> "," <> sSumNN <> "," <> sMulNZ <> "," <> sEqZero
-      <> "|nanOrd=" <> sNanOrd <> "|" <> sNanProp <> "|" <> sInfOrd
+      <> "|nanOrd=" <> sNanOrd <> "|nanCmp=" <> sNanCmp <> "|" <> sNanProp <> "|" <> sInfOrd
       <> "|" <> digest nonAssoc1L <> "/" <> digest nonAssoc1R <> "/" <> digest nonAssoc2L <> "/" <> digest nonAssoc2R <> "/" <> nonAssocDiff
       <> "|" <> digest foldL <> "]"
 
