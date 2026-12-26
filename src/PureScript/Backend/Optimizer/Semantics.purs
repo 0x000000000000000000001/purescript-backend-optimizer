@@ -82,7 +82,7 @@ import Data.Set as Set
 import Data.String as String
 import Data.String.CodeUnits as CodeUnits
 import Data.String.Pattern (Pattern(..))
-import Data.Tuple (Tuple(..), fst, snd)
+import Data.Tuple (Tuple(..), snd)
 import Partial.Unsafe (unsafeCrashWith)
 import PureScript.Backend.Optimizer.Analysis (class HasAnalysis, BackendAnalysis(..), Capture(..), Complexity(..), ResultTerm(..), Usage(..), analysisOf, bound, bump, capture, complex, updated, withRewrite)
 import PureScript.Backend.Optimizer.CoreFn (ConstructorType, ExprType(..), Ident(..), Literal(..), ModuleName(..), Prop(..), ProperName, Qualified(..), compareIdents, compareQualifiedIdent, eqIdents, eqQualifiedIdent, findProp, propKey, propValue)
@@ -392,11 +392,6 @@ addStop (Env env) ref acc = Env env
       env.directives
   }
 
--- | Classe de types caractérisant les structures capables d'être réduites en 'BackendSemantics'.
-class Eval f where
-  eval :: Env -> f -> BackendSemantics
-  hasFreeTypeVars :: Array String -> f -> Boolean
-
 eraseTypeVars :: Array String -> Map String ExprType
 eraseTypeVars = foldl (\acc v -> Map.insert v Any acc) Map.empty
 
@@ -410,303 +405,532 @@ applyScopeSubst base origVars extVars argSub =
       | origVar /= extVar -> Map.insert origVar (TypeVar extVar) acc
       | otherwise -> acc
 
-instance Eval f => Eval (BackendSyntax f) where
-  hasFreeTypeVars targets
-    | Array.null targets = const false
-    | otherwise = case _ of
-        Typed (ForAll vars bodyTy) inner ->
-          let
-            rem = Array.filter (\v -> not (Array.elem v vars)) targets
-          in
-            not (Array.null rem)
-              && (TypeSubstitution.hasFreeTypeVars rem bodyTy || hasFreeTypeVars rem inner)
-        Typed ty inner ->
-          TypeSubstitution.hasFreeTypeVars targets ty || hasFreeTypeVars targets inner
-        Syn.TypeApp hd ty ->
-          TypeSubstitution.hasFreeTypeVars targets ty || hasFreeTypeVars targets hd
-        Var _ -> false
-        Local _ _ -> false
-        CtorDef _ _ _ _ -> false
-        PrimUndefined -> false
-        Fail _ -> false
-        other ->
-          Foldable.any (hasFreeTypeVars targets) other
+syntaxAnySem :: forall a. (a -> Boolean) -> BackendSyntax a -> Boolean
+syntaxAnySem p = case _ of
+  Var _ -> false
+  Local _ _ -> false
+  CtorDef _ _ _ _ -> false
+  PrimUndefined -> false
+  Fail _ -> false
+  Lit lit -> case lit of
+    LitArray xs -> Array.any p xs
+    LitRecord ps -> Array.any (\(Prop _ v) -> p v) ps
+    _ -> false
+  App f xs -> p f || NonEmptyArray.any p xs
+  Syn.TypeApp e _ -> p e
+  Typed _ e -> p e
+  Abs _ b -> p b
+  UncurriedAbs _ b -> p b
+  UncurriedEffectAbs _ b -> p b
+  UncurriedApp f xs -> p f || Array.any p xs
+  UncurriedEffectApp f xs -> p f || Array.any p xs
+  Accessor e _ -> p e
+  Update e ps -> p e || Array.any (\(Prop _ v) -> p v) ps
+  CtorSaturated _ _ _ _ fs -> Array.any (\(Tuple _ v) -> p v) fs
+  LetRec _ bs b -> NonEmptyArray.any (\(Tuple _ v) -> p v) bs || p b
+  Let _ _ v b -> p v || p b
+  EffectBind _ _ v b -> p v || p b
+  EffectPure e -> p e
+  EffectDefer e -> p e
+  Branch ps d -> NonEmptyArray.any (\(Pair c b) -> p c || p b) ps || p d
+  PrimOp op -> case op of
+    Op1 _ a -> p a
+    Op2 _ a b -> p a || p b
+  PrimEffect eff -> case eff of
+    EffectRefNew a -> p a
+    EffectRefRead a -> p a
+    EffectRefWrite a b -> p a || p b
 
-  eval env@(Env e) = case _ of
-    Var qual ->
-      case e.evalExternSpine env qual [] of
-        Just sem ->
-          sem
-        Nothing ->
-          SemRef (EvalExtern qual) [] $ defer \_ ->
-            case e.evalExternRef env qual of
-              Just sem ->
-                deref sem
-              Nothing ->
-                NeutVar qual
-    Local ident lvl ->
-      case lookupLocal env lvl of
-        Just (One sem) -> sem
-        Just (Group group) | Just sem <- flip Tuple.lookup group =<< ident ->
-          force sem
-        _ ->
-          unsafeCrashWith $ "Unbound local at level " <> show (unwrap lvl)
-    App hd tl ->
-      let
-        evaledArgs = NonEmptyArray.toArray (eval env <$> tl)
-        hdEnv = withArrayArgsWeight env evaledArgs
-      in
-        evalApp env (eval hdEnv hd) evaledArgs
-    Syn.TypeApp hd ty ->
-      let
-        ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst ty
-      in
-        evalTypeApp env (eval env hd) ty'
-    UncurriedApp hd tl ->
-      let
-        evaledArgs = eval env <$> tl
-        hdEnv = withArrayArgsWeight env evaledArgs
-      in
-        evalUncurriedApp env (eval hdEnv hd) evaledArgs
-    UncurriedAbs idents body -> do
-      let
-        loop env' = case _ of
-          List.Nil ->
-            MkFnApplied (eval env' body)
-          List.Cons a as ->
+mapLitDirect :: forall a b. (a -> b) -> Literal a -> Literal b
+mapLitDirect f = case _ of
+  LitInt n -> LitInt n
+  LitNumber n -> LitNumber n
+  LitString s -> LitString s
+  LitChar c -> LitChar c
+  LitBoolean b -> LitBoolean b
+  LitArray xs -> LitArray (map f xs)
+  LitRecord ps -> LitRecord (map (\(Prop k v) -> Prop k (f v)) ps)
+
+mapPrimOpDirect :: forall a b. (a -> b) -> BackendOperator a -> BackendOperator b
+mapPrimOpDirect f = case _ of
+  Op1 op a -> Op1 op (f a)
+  Op2 op a b -> Op2 op (f a) (f b)
+
+mapPrimEffectDirect :: forall a b. (a -> b) -> BackendEffect a -> BackendEffect b
+mapPrimEffectDirect f = case _ of
+  EffectRefNew a -> EffectRefNew (f a)
+  EffectRefRead a -> EffectRefRead (f a)
+  EffectRefWrite a b -> EffectRefWrite (f a) (f b)
+
+mapSyntaxDirect :: forall a b. (a -> b) -> BackendSyntax a -> BackendSyntax b
+mapSyntaxDirect f = case _ of
+  Var q -> Var q
+  Local id lvl -> Local id lvl
+  Lit lit -> Lit (mapLitDirect f lit)
+  App hd tl -> App (f hd) (map f tl)
+  Syn.TypeApp hd ty -> Syn.TypeApp (f hd) ty
+  Typed ty inner -> Typed ty (f inner)
+  Abs args body -> Abs args (f body)
+  UncurriedApp hd tl -> UncurriedApp (f hd) (map f tl)
+  UncurriedAbs args body -> UncurriedAbs args (f body)
+  UncurriedEffectApp hd tl -> UncurriedEffectApp (f hd) (map f tl)
+  UncurriedEffectAbs args body -> UncurriedEffectAbs args (f body)
+  Accessor a acc -> Accessor (f a) acc
+  Update a ps -> Update (f a) (map (\(Prop k v) -> Prop k (f v)) ps)
+  CtorSaturated q ct ty tag fs -> CtorSaturated q ct ty tag (map (\(Tuple k v) -> Tuple k (f v)) fs)
+  CtorDef ct ty tag fs -> CtorDef ct ty tag fs
+  LetRec lvl bs body -> LetRec lvl (map (\(Tuple k v) -> Tuple k (f v)) bs) (f body)
+  Let id lvl a b -> Let id lvl (f a) (f b)
+  EffectBind id lvl a b -> EffectBind id lvl (f a) (f b)
+  EffectPure a -> EffectPure (f a)
+  EffectDefer a -> EffectDefer (f a)
+  Branch ps d -> Branch (map (\(Pair c b) -> Pair (f c) (f b)) ps) (f d)
+  PrimOp op -> PrimOp (mapPrimOpDirect f op)
+  PrimEffect eff -> PrimEffect (mapPrimEffectDirect f eff)
+  PrimUndefined -> PrimUndefined
+  Fail msg -> Fail msg
+
+hasFreeTypeVarsSyntax :: forall f. (Array String -> f -> Boolean) -> Array String -> BackendSyntax f -> Boolean
+hasFreeTypeVarsSyntax recur targets
+  | Array.null targets = const false
+  | otherwise = case _ of
+      Typed (ForAll vars bodyTy) inner ->
+        let
+          rem = Array.filter (\v -> not (Array.elem v vars)) targets
+        in
+          not (Array.null rem)
+            && (TypeSubstitution.hasFreeTypeVars rem bodyTy || recur rem inner)
+      Typed ty inner ->
+        TypeSubstitution.hasFreeTypeVars targets ty || recur targets inner
+      Syn.TypeApp hd ty ->
+        TypeSubstitution.hasFreeTypeVars targets ty || recur targets hd
+      Var _ -> false
+      Local _ _ -> false
+      CtorDef _ _ _ _ -> false
+      PrimUndefined -> false
+      Fail _ -> false
+      other ->
+        syntaxAnySem (recur targets) other
+
+evalSyntaxBackend :: Env -> BackendSyntax BackendExpr -> BackendSemantics
+evalSyntaxBackend env@(Env e) = case _ of
+  Var qual ->
+    case e.evalExternSpine env qual [] of
+      Just sem -> sem
+      Nothing ->
+        SemRef (EvalExtern qual) [] $ defer \_ ->
+          case e.evalExternRef env qual of
+            Just sem -> deref sem
+            Nothing -> NeutVar qual
+  Local ident lvl ->
+    case lookupLocal env lvl of
+      Just (One sem) -> sem
+      Just (Group group) | Just sem <- flip Tuple.lookup group =<< ident ->
+        force sem
+      _ ->
+        unsafeCrashWith $ "Unbound local at level " <> show (unwrap lvl)
+  App hd tl ->
+    let
+      evaledArgs = map (evalBackendExpr env) (NonEmptyArray.toArray tl)
+      hdEnv = withArrayArgsWeight env evaledArgs
+    in
+      evalApp env (evalBackendExpr hdEnv hd) evaledArgs
+  Syn.TypeApp hd ty ->
+    let
+      ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst ty
+    in
+      evalTypeApp env (evalBackendExpr env hd) ty'
+  UncurriedApp hd tl ->
+    let
+      evaledArgs = map (evalBackendExpr env) tl
+      hdEnv = withArrayArgsWeight env evaledArgs
+    in
+      evalUncurriedApp env (evalBackendExpr hdEnv hd) evaledArgs
+  UncurriedAbs idents body ->
+    let
+      n = Array.length idents
+      loop i env' =
+        if i >= n then MkFnApplied (evalBackendExpr env' body)
+        else case Array.index idents i of
+          Nothing -> MkFnApplied (evalBackendExpr env' body)
+          Just (Tuple a _) ->
             MkFnNext a \nextArg ->
-              loop (bindLocal env' (One nextArg)) as
-      SemMkFn (loop env (Array.toUnfoldable $ map fst idents))
-    UncurriedEffectApp hd tl ->
-      evalUncurriedEffectApp env (eval env hd) (eval env <$> tl)
-    UncurriedEffectAbs idents body -> do
-      let
-        loop env' = case _ of
-          List.Nil ->
-            MkFnApplied (eval env' body)
-          List.Cons a as ->
+              loop (i + 1) (bindLocal env' (One nextArg))
+    in
+      SemMkFn (loop 0 env)
+  UncurriedEffectApp hd tl ->
+    evalUncurriedEffectApp env (evalBackendExpr env hd) (map (evalBackendExpr env) tl)
+  UncurriedEffectAbs idents body ->
+    let
+      n = Array.length idents
+      loop i env' =
+        if i >= n then MkFnApplied (evalBackendExpr env' body)
+        else case Array.index idents i of
+          Nothing -> MkFnApplied (evalBackendExpr env' body)
+          Just (Tuple a _) ->
             MkFnNext a \nextArg ->
-              loop (bindLocal env' (One nextArg)) as
-      SemMkEffectFn (loop env (Array.toUnfoldable $ map fst idents))
-    Abs idents body ->
-      foldr1Array
-        (\(Tuple ident _) next env' -> SemLam ident (unwrap env').inlineWeight (next <<< bindLocal env' <<< One))
-        (\(Tuple ident _) env' -> SemLam ident (unwrap env').inlineWeight (flip eval body <<< bindLocal env' <<< One))
-        idents
-        env
-    Let ident _ binding body ->
-      let
-        evaled = eval env binding
-        w = max (unwrap env).inlineWeight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 evaled)
-      in
-        makeLetWithWeight w ident evaled (flip eval body <<< bindLocal env <<< One)
-    LetRec _ bindings body -> do
-      let bindGroup sem = flip eval sem <<< bindLocal env <<< Group
-      SemLetRec (map bindGroup <$> bindings) (bindGroup body)
-    EffectBind ident _ binding body ->
-      makeEffectBind ident (eval env binding) (flip eval body <<< bindLocal env <<< One)
-    EffectPure val ->
-      guardFail (eval env val) SemEffectPure
-    EffectDefer val ->
-      guardFail (eval env val) SemEffectDefer
-    Accessor lhs accessor ->
-      evalAccessor env (eval env lhs) accessor
-    Update lhs updates ->
-      evalUpdate (eval env lhs) (map (eval env) <$> updates)
-    Branch branches def ->
-      evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
-    PrimOp op ->
-      evalPrimOp env (eval env <$> op)
-    PrimEffect eff ->
-      guardFailOver identity (eval env <$> eff) NeutPrimEffect
-    PrimUndefined ->
-      NeutPrimUndefined
-    Lit lit ->
-      guardFailOver identity (eval env <$> lit) NeutLit
-    Fail err ->
-      NeutFail err
-    CtorDef ct ty tag fields ->
-      NeutCtorDef (Qualified (Just (unwrap env).currentModule) tag) ct ty tag fields
-    CtorSaturated qual ct ty tag fields ->
-      guardFailOver snd (map (eval env) <$> fields) $ NeutData qual ct ty tag
-    Typed t a ->
-      case t of
-        ForAll vars bodyTy
-          | hasFreeTypeVars vars a ->
-              let
-                peel (ForAll vs inner) acc
-                  | Array.all (\v -> not (Array.elem v acc)) vs
-                  , hasFreeTypeVars vs a = peel inner (acc <> vs)
-                peel inner acc = Tuple acc inner
-                Tuple allVars rawBodyTy = peel bodyTy vars
-              in
-                if Map.isEmpty e.typeSubst then
-                  SemForAll allVars rawBodyTy \argSub ->
-                    eval (if Map.isEmpty argSub then env else Env e { typeSubst = argSub }) a
-                else
-                  let
-                    scoped = foldl (flip Map.delete) e.typeSubst allVars
-                    scope = TypeSubstitution.underForAllWith e.typeInfoMemo e.typeSubst allVars rawBodyTy
-                    bodyTy' = TypeSubstitution.substituteWith e.typeInfoMemo scope.substitution scope.body
-                  in
-                    SemForAll scope.vars bodyTy' \argSub ->
-                      eval (Env e { typeSubst = applyScopeSubst scoped allVars scope.vars argSub }) a
-          | otherwise ->
+              loop (i + 1) (bindLocal env' (One nextArg))
+    in
+      SemMkEffectFn (loop 0 env)
+  Abs idents body ->
+    foldr1Array
+      (\(Tuple ident _) next env' -> SemLam ident (unwrap env').inlineWeight (\arg -> next (bindLocal env' (One arg))))
+      (\(Tuple ident _) env' -> SemLam ident (unwrap env').inlineWeight (\arg -> evalBackendExpr (bindLocal env' (One arg)) body))
+      idents
+      env
+  Let ident _ binding body ->
+    let
+      evaled = evalBackendExpr env binding
+      w = max e.inlineWeight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 evaled)
+    in
+      makeLetWithWeight w ident evaled (\arg -> evalBackendExpr (bindLocal env (One arg)) body)
+  LetRec _ bindings body ->
+    let bindGroup sem grp = evalBackendExpr (bindLocal env (Group grp)) sem
+    in SemLetRec (map (\(Tuple id b) -> Tuple id (bindGroup b)) bindings) (bindGroup body)
+  EffectBind ident _ binding body ->
+    makeEffectBind ident (evalBackendExpr env binding) (\arg -> evalBackendExpr (bindLocal env (One arg)) body)
+  EffectPure val ->
+    guardFail (evalBackendExpr env val) SemEffectPure
+  EffectDefer val ->
+    guardFail (evalBackendExpr env val) SemEffectDefer
+  Accessor lhs accessor ->
+    evalAccessor env (evalBackendExpr env lhs) accessor
+  Update lhs updates ->
+    evalUpdate (evalBackendExpr env lhs) (map (\(Prop k v) -> Prop k (evalBackendExpr env v)) updates)
+  Branch branches def ->
+    evalBranches env (map (evalPairBackend env) branches) (defer \_ -> evalBackendExpr env def)
+  PrimOp op ->
+    evalPrimOp env (mapPrimOpDirect (evalBackendExpr env) op)
+  PrimEffect eff ->
+    guardFailOver identity (mapPrimEffectDirect (evalBackendExpr env) eff) NeutPrimEffect
+  PrimUndefined ->
+    NeutPrimUndefined
+  Lit lit ->
+    guardFailOver identity (mapLitDirect (evalBackendExpr env) lit) NeutLit
+  Fail err ->
+    NeutFail err
+  CtorDef ct ty tag fields ->
+    NeutCtorDef (Qualified (Just e.currentModule) tag) ct ty tag fields
+  CtorSaturated qual ct ty tag fields ->
+    guardFailOver snd (map (\(Tuple k v) -> Tuple k (evalBackendExpr env v)) fields) $ NeutData qual ct ty tag
+  Typed t a ->
+    case t of
+      ForAll vars bodyTy
+        | hasFreeTypeVarsBackend vars a ->
+            let
+              peel (ForAll vs inner) acc
+                | Array.all (\v -> not (Array.elem v acc)) vs
+                , hasFreeTypeVarsBackend vs a = peel inner (acc <> vs)
+              peel inner acc = Tuple acc inner
+              Tuple allVars rawBodyTy = peel bodyTy vars
+            in
               if Map.isEmpty e.typeSubst then
-                SemTyped t (eval env a)
+                SemForAll allVars rawBodyTy \argSub ->
+                  evalBackendExpr (if Map.isEmpty argSub then env else Env e { typeSubst = argSub }) a
               else
                 let
-                  t' = TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
-                  scoped = foldl (flip Map.delete) e.typeSubst vars
-                  env' = if Map.size scoped == Map.size e.typeSubst then env else Env e { typeSubst = scoped }
+                  scoped = foldl (flip Map.delete) e.typeSubst allVars
+                  scope = TypeSubstitution.underForAllWith e.typeInfoMemo e.typeSubst allVars rawBodyTy
+                  bodyTy' = TypeSubstitution.substituteWith e.typeInfoMemo scope.substitution scope.body
                 in
-                  SemTyped t' (eval env' a)
-        _ ->
-          let
-            t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
-          in
-            SemTyped t' (eval env a)
+                  SemForAll scope.vars bodyTy' \argSub ->
+                    evalBackendExpr (Env e { typeSubst = applyScopeSubst scoped allVars scope.vars argSub }) a
+        | otherwise ->
+            if Map.isEmpty e.typeSubst then
+              SemTyped t (evalBackendExpr env a)
+            else
+              let
+                t' = TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
+                scoped = foldl (flip Map.delete) e.typeSubst vars
+                env' = if Map.size scoped == Map.size e.typeSubst then env else Env e { typeSubst = scoped }
+              in
+                SemTyped t' (evalBackendExpr env' a)
+      _ ->
+        let
+          t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
+        in
+          SemTyped t' (evalBackendExpr env a)
 
-instance Eval BackendExpr where
-  hasFreeTypeVars targets
-    | Array.null targets = const false
-    | otherwise = case _ of
-        ExprSyntax _ syn ->
-          hasFreeTypeVars targets syn
-        ExprRewrite _ rw -> case rw of
-          RewriteInline _ _ binding body ->
-            hasFreeTypeVars targets binding || hasFreeTypeVars targets body
-          RewriteUncurry _ _ _ binding body ->
-            hasFreeTypeVars targets binding || hasFreeTypeVars targets body
-          RewriteStop _ ->
-            false
-          RewriteUnpackOp _ _ op body ->
-            hasFreeTypeVars targets body || case op of
-              UnpackRecord props -> Array.any (\(Prop _ v) -> hasFreeTypeVars targets v) props
-              UnpackUpdate hd props -> hasFreeTypeVars targets hd || Array.any (\(Prop _ v) -> hasFreeTypeVars targets v) props
-              UnpackArray exprs -> Array.any (hasFreeTypeVars targets) exprs
-              UnpackData _ _ _ _ fields -> Array.any (hasFreeTypeVars targets <<< snd) fields
-          RewriteDistBranchesLet _ _ branches def body ->
-            Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
-              || hasFreeTypeVars targets def
-              || hasFreeTypeVars targets body
-          RewriteDistBranchesLetBinding _ _ branches def tys _ _ binding2 rest ->
-            Array.any (TypeSubstitution.hasFreeTypeVars targets) tys
-              || Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
-              || hasFreeTypeVars targets def
-              || hasFreeTypeVars targets binding2
-              || hasFreeTypeVars targets rest
-          RewriteDistBranchesOp branches def op ->
-            Foldable.any (\(Pair c b) -> hasFreeTypeVars targets c || hasFreeTypeVars targets b) branches
-              || hasFreeTypeVars targets def
-              || case op of
-                DistApp spine -> Foldable.any (hasFreeTypeVars targets) spine
-                DistUncurriedApp spine -> Array.any (hasFreeTypeVars targets) spine
-                DistAccessor _ -> false
-                DistPrimOp1 _ -> false
-                DistPrimOp2L _ rhs -> hasFreeTypeVars targets rhs
-                DistPrimOp2R lhs _ -> hasFreeTypeVars targets lhs
-
-  eval = go
-    where
-    go env = case _ of
-      ExprRewrite _ rewrite ->
-        case rewrite of
-          RewriteInline _ _ binding body ->
-            go (bindLocal env (One (eval env binding))) body
-          RewriteUncurry ident _ args binding body ->
-            SemLet ident (unwrap env).inlineWeight (mkFnFromArgs env (NonEmptyArray.toArray args) binding) \newFn -> do
-              eval (bindLocal env (One (mkUncurriedAppRewrite env newFn (NonEmptyArray.length args)))) body
-          RewriteStop qual ->
-            NeutStop qual
-          RewriteUnpackOp _ _ op body ->
-            case op of
-              UnpackRecord props ->
-                foldr
-                  ( \(Prop prop expr) next props' ->
-                      makeLet Nothing (eval env expr) \val ->
-                        next (Array.snoc props' (Prop prop val))
-                  )
-                  (flip eval body <<< bindLocal env <<< One <<< NeutLit <<< LitRecord)
-                  props
-                  []
-              UnpackUpdate hd props ->
-                makeLet Nothing (eval env hd) \hd' ->
-                  foldr
-                    ( \(Prop prop expr) next props' ->
-                        makeLet Nothing (eval env expr) \val ->
-                          next (Array.snoc props' (Prop prop val))
-                    )
-                    (flip eval body <<< bindLocal env <<< One <<< NeutUpdate hd')
-                    props
-                    []
-              UnpackArray exprs ->
-                foldr
-                  ( \expr next exprs' ->
-                      makeLet Nothing (eval env expr) \val ->
-                        next (Array.snoc exprs' val)
-                  )
-                  (flip eval body <<< bindLocal env <<< One <<< NeutLit <<< LitArray)
-                  exprs
-                  []
-              UnpackData qual ct ty tag fields ->
-                foldr
-                  ( \(Tuple field expr) next props' ->
-                      makeLet Nothing (eval env expr) \val ->
-                        next (Array.snoc props' (Tuple field val))
-                  )
-                  (flip eval body <<< bindLocal env <<< One <<< NeutData qual ct ty tag)
-                  fields
-                  []
-          RewriteDistBranchesLet ident _ branches def body ->
-            rewriteBranches (\val -> makeLet ident val (flip eval body <<< bindLocal env <<< One))
-              $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
-          RewriteDistBranchesLetBinding ident _ branches def tys ident2 _ binding2 rest ->
+evalSyntaxNeutral :: Env -> BackendSyntax NeutralExpr -> BackendSemantics
+evalSyntaxNeutral env@(Env e) = case _ of
+  Var qual ->
+    case e.evalExternSpine env qual [] of
+      Just sem -> sem
+      Nothing ->
+        SemRef (EvalExtern qual) [] $ defer \_ ->
+          case e.evalExternRef env qual of
+            Just sem -> deref sem
+            Nothing -> NeutVar qual
+  Local ident lvl ->
+    case lookupLocal env lvl of
+      Just (One sem) -> sem
+      Just (Group group) | Just sem <- flip Tuple.lookup group =<< ident ->
+        force sem
+      _ ->
+        unsafeCrashWith $ "Unbound local at level " <> show (unwrap lvl)
+  App hd tl ->
+    let
+      evaledArgs = map (evalNeutralExpr env) (NonEmptyArray.toArray tl)
+      hdEnv = withArrayArgsWeight env evaledArgs
+    in
+      evalApp env (evalNeutralExpr hdEnv hd) evaledArgs
+  Syn.TypeApp hd ty ->
+    let
+      ty' = if Map.isEmpty e.typeSubst then ty else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst ty
+    in
+      evalTypeApp env (evalNeutralExpr env hd) ty'
+  UncurriedApp hd tl ->
+    let
+      evaledArgs = map (evalNeutralExpr env) tl
+      hdEnv = withArrayArgsWeight env evaledArgs
+    in
+      evalUncurriedApp env (evalNeutralExpr hdEnv hd) evaledArgs
+  UncurriedAbs idents body ->
+    let
+      n = Array.length idents
+      loop i env' =
+        if i >= n then MkFnApplied (evalNeutralExpr env' body)
+        else case Array.index idents i of
+          Nothing -> MkFnApplied (evalNeutralExpr env' body)
+          Just (Tuple a _) ->
+            MkFnNext a \nextArg ->
+              loop (i + 1) (bindLocal env' (One nextArg))
+    in
+      SemMkFn (loop 0 env)
+  UncurriedEffectApp hd tl ->
+    evalUncurriedEffectApp env (evalNeutralExpr env hd) (map (evalNeutralExpr env) tl)
+  UncurriedEffectAbs idents body ->
+    let
+      n = Array.length idents
+      loop i env' =
+        if i >= n then MkFnApplied (evalNeutralExpr env' body)
+        else case Array.index idents i of
+          Nothing -> MkFnApplied (evalNeutralExpr env' body)
+          Just (Tuple a _) ->
+            MkFnNext a \nextArg ->
+              loop (i + 1) (bindLocal env' (One nextArg))
+    in
+      SemMkEffectFn (loop 0 env)
+  Abs idents body ->
+    foldr1Array
+      (\(Tuple ident _) next env' -> SemLam ident (unwrap env').inlineWeight (\arg -> next (bindLocal env' (One arg))))
+      (\(Tuple ident _) env' -> SemLam ident (unwrap env').inlineWeight (\arg -> evalNeutralExpr (bindLocal env' (One arg)) body))
+      idents
+      env
+  Let ident _ binding body ->
+    let
+      evaled = evalNeutralExpr env binding
+      w = max e.inlineWeight (semInlineWeight (maxHeuristicInlineWeight + 1) 0 evaled)
+    in
+      makeLetWithWeight w ident evaled (\arg -> evalNeutralExpr (bindLocal env (One arg)) body)
+  LetRec _ bindings body ->
+    let bindGroup sem grp = evalNeutralExpr (bindLocal env (Group grp)) sem
+    in SemLetRec (map (\(Tuple id b) -> Tuple id (bindGroup b)) bindings) (bindGroup body)
+  EffectBind ident _ binding body ->
+    makeEffectBind ident (evalNeutralExpr env binding) (\arg -> evalNeutralExpr (bindLocal env (One arg)) body)
+  EffectPure val ->
+    guardFail (evalNeutralExpr env val) SemEffectPure
+  EffectDefer val ->
+    guardFail (evalNeutralExpr env val) SemEffectDefer
+  Accessor lhs accessor ->
+    evalAccessor env (evalNeutralExpr env lhs) accessor
+  Update lhs updates ->
+    evalUpdate (evalNeutralExpr env lhs) (map (\(Prop k v) -> Prop k (evalNeutralExpr env v)) updates)
+  Branch branches def ->
+    evalBranches env (map (evalPairNeutral env) branches) (defer \_ -> evalNeutralExpr env def)
+  PrimOp op ->
+    evalPrimOp env (mapPrimOpDirect (evalNeutralExpr env) op)
+  PrimEffect eff ->
+    guardFailOver identity (mapPrimEffectDirect (evalNeutralExpr env) eff) NeutPrimEffect
+  PrimUndefined ->
+    NeutPrimUndefined
+  Lit lit ->
+    guardFailOver identity (mapLitDirect (evalNeutralExpr env) lit) NeutLit
+  Fail err ->
+    NeutFail err
+  CtorDef ct ty tag fields ->
+    NeutCtorDef (Qualified (Just e.currentModule) tag) ct ty tag fields
+  CtorSaturated qual ct ty tag fields ->
+    guardFailOver snd (map (\(Tuple k v) -> Tuple k (evalNeutralExpr env v)) fields) $ NeutData qual ct ty tag
+  Typed t a ->
+    case t of
+      ForAll vars bodyTy
+        | hasFreeTypeVarsNeutral vars a ->
             let
-              e = unwrap env
-              tys' = if Map.isEmpty e.typeSubst then tys else map (TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst) tys
+              peel (ForAll vs inner) acc
+                | Array.all (\v -> not (Array.elem v acc)) vs
+                , hasFreeTypeVarsNeutral vs a = peel inner (acc <> vs)
+              peel inner acc = Tuple acc inner
+              Tuple allVars rawBodyTy = peel bodyTy vars
             in
-              foldr SemTyped
-                ( makeLet ident2
-                    ( rewriteBranches (\val -> makeLet ident val (flip eval binding2 <<< bindLocal env <<< One))
-                        $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
-                    )
-                    (\val2 -> eval (bindLocal (bindLocal env (One NeutPrimUndefined)) (One val2)) rest)
+              if Map.isEmpty e.typeSubst then
+                SemForAll allVars rawBodyTy \argSub ->
+                  evalNeutralExpr (if Map.isEmpty argSub then env else Env e { typeSubst = argSub }) a
+              else
+                let
+                  scoped = foldl (flip Map.delete) e.typeSubst allVars
+                  scope = TypeSubstitution.underForAllWith e.typeInfoMemo e.typeSubst allVars rawBodyTy
+                  bodyTy' = TypeSubstitution.substituteWith e.typeInfoMemo scope.substitution scope.body
+                in
+                  SemForAll scope.vars bodyTy' \argSub ->
+                    evalNeutralExpr (Env e { typeSubst = applyScopeSubst scoped allVars scope.vars argSub }) a
+        | otherwise ->
+            if Map.isEmpty e.typeSubst then
+              SemTyped t (evalNeutralExpr env a)
+            else
+              let
+                t' = TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
+                scoped = foldl (flip Map.delete) e.typeSubst vars
+                env' = if Map.size scoped == Map.size e.typeSubst then env else Env e { typeSubst = scoped }
+              in
+                SemTyped t' (evalNeutralExpr env' a)
+      _ ->
+        let
+          t' = if Map.isEmpty e.typeSubst then t else TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst t
+        in
+          SemTyped t' (evalNeutralExpr env a)
+
+hasFreeTypeVarsBackend :: Array String -> BackendExpr -> Boolean
+hasFreeTypeVarsBackend targets
+  | Array.null targets = const false
+  | otherwise = case _ of
+      ExprSyntax _ syn ->
+        hasFreeTypeVarsSyntax hasFreeTypeVarsBackend targets syn
+      ExprRewrite _ rw -> case rw of
+        RewriteInline _ _ binding body ->
+          hasFreeTypeVarsBackend targets binding || hasFreeTypeVarsBackend targets body
+        RewriteUncurry _ _ _ binding body ->
+          hasFreeTypeVarsBackend targets binding || hasFreeTypeVarsBackend targets body
+        RewriteStop _ ->
+          false
+        RewriteUnpackOp _ _ op body ->
+          hasFreeTypeVarsBackend targets body || case op of
+            UnpackRecord props -> Array.any (\(Prop _ v) -> hasFreeTypeVarsBackend targets v) props
+            UnpackUpdate hd props -> hasFreeTypeVarsBackend targets hd || Array.any (\(Prop _ v) -> hasFreeTypeVarsBackend targets v) props
+            UnpackArray exprs -> Array.any (hasFreeTypeVarsBackend targets) exprs
+            UnpackData _ _ _ _ fields -> Array.any (hasFreeTypeVarsBackend targets <<< snd) fields
+        RewriteDistBranchesLet _ _ branches def body ->
+          NonEmptyArray.any (\(Pair c b) -> hasFreeTypeVarsBackend targets c || hasFreeTypeVarsBackend targets b) branches
+            || hasFreeTypeVarsBackend targets def
+            || hasFreeTypeVarsBackend targets body
+        RewriteDistBranchesLetBinding _ _ branches def tys _ _ binding2 rest ->
+          Array.any (TypeSubstitution.hasFreeTypeVars targets) tys
+            || NonEmptyArray.any (\(Pair c b) -> hasFreeTypeVarsBackend targets c || hasFreeTypeVarsBackend targets b) branches
+            || hasFreeTypeVarsBackend targets def
+            || hasFreeTypeVarsBackend targets binding2
+            || hasFreeTypeVarsBackend targets rest
+        RewriteDistBranchesOp branches def op ->
+          NonEmptyArray.any (\(Pair c b) -> hasFreeTypeVarsBackend targets c || hasFreeTypeVarsBackend targets b) branches
+            || hasFreeTypeVarsBackend targets def
+            || case op of
+              DistApp spine -> NonEmptyArray.any (hasFreeTypeVarsBackend targets) spine
+              DistUncurriedApp spine -> Array.any (hasFreeTypeVarsBackend targets) spine
+              DistAccessor _ -> false
+              DistPrimOp1 _ -> false
+              DistPrimOp2L _ rhs -> hasFreeTypeVarsBackend targets rhs
+              DistPrimOp2R lhs _ -> hasFreeTypeVarsBackend targets lhs
+
+evalBackendExpr :: Env -> BackendExpr -> BackendSemantics
+evalBackendExpr env = case _ of
+  ExprRewrite _ rewrite ->
+    case rewrite of
+      RewriteInline _ _ binding body ->
+        evalBackendExpr (bindLocal env (One (evalBackendExpr env binding))) body
+      RewriteUncurry ident _ args binding body ->
+        SemLet ident (unwrap env).inlineWeight (mkFnFromArgsBackend env (NonEmptyArray.toArray args) binding) \newFn -> do
+          evalBackendExpr (bindLocal env (One (mkUncurriedAppRewrite env newFn (NonEmptyArray.length args)))) body
+      RewriteStop qual ->
+        NeutStop qual
+      RewriteUnpackOp _ _ op body ->
+        case op of
+          UnpackRecord props ->
+            foldr
+              ( \(Prop prop expr) next props' ->
+                  makeLet Nothing (evalBackendExpr env expr) \val ->
+                    next (Array.snoc props' (Prop prop val))
+              )
+              (\v -> evalBackendExpr (bindLocal env (One (NeutLit (LitRecord v)))) body)
+              props
+              []
+          UnpackUpdate hd props ->
+            makeLet Nothing (evalBackendExpr env hd) \hd' ->
+              foldr
+                ( \(Prop prop expr) next props' ->
+                    makeLet Nothing (evalBackendExpr env expr) \val ->
+                      next (Array.snoc props' (Prop prop val))
                 )
-                tys'
-          RewriteDistBranchesOp branches def op ->
-            rewriteBranches dist $ evalBranches env (evalPair env <$> branches) (defer \_ -> eval env def)
-            where
-            dist = case op of
-              DistApp spine ->
-                flip (evalApp env) (NonEmptyArray.toArray (eval env <$> spine))
-              DistUncurriedApp spine ->
-                flip (evalUncurriedApp env) (eval env <$> spine)
-              DistAccessor acc ->
-                flip (evalAccessor env) acc
-              DistPrimOp1 op1 ->
-                evalPrimOp env <<< Op1 op1
-              DistPrimOp2L op2 rhs ->
-                evalPrimOp env <<< flip (Op2 op2) (eval env rhs)
-              DistPrimOp2R lhs op2 ->
-                evalPrimOp env <<< Op2 op2 (eval env lhs)
-      ExprSyntax (BackendAnalysis s) expr ->
-        case expr of
-          Abs idents body ->
-            let
-              w = max (unwrap env).inlineWeight s.size
-            in
-              foldr1Array
-                (\(Tuple ident _) next env' -> SemLam ident w (next <<< bindLocal env' <<< One))
-                (\(Tuple ident _) env' -> SemLam ident w (flip eval body <<< bindLocal env' <<< One))
-                idents
-                env
-          _ ->
-            eval env expr
+                (\v -> evalBackendExpr (bindLocal env (One (NeutUpdate hd' v))) body)
+                props
+                []
+          UnpackArray exprs ->
+            foldr
+              ( \expr next exprs' ->
+                  makeLet Nothing (evalBackendExpr env expr) \val ->
+                    next (Array.snoc exprs' val)
+              )
+              (\v -> evalBackendExpr (bindLocal env (One (NeutLit (LitArray v)))) body)
+              exprs
+              []
+          UnpackData qual ct ty tag fields ->
+            foldr
+              ( \(Tuple field expr) next props' ->
+                  makeLet Nothing (evalBackendExpr env expr) \val ->
+                    next (Array.snoc props' (Tuple field val))
+              )
+              (\v -> evalBackendExpr (bindLocal env (One (NeutData qual ct ty tag v))) body)
+              fields
+              []
+      RewriteDistBranchesLet ident _ branches def body ->
+        rewriteBranches (\val -> makeLet ident val (\arg -> evalBackendExpr (bindLocal env (One arg)) body))
+          $ evalBranches env (map (evalPairBackend env) branches) (defer \_ -> evalBackendExpr env def)
+      RewriteDistBranchesLetBinding ident _ branches def tys ident2 _ binding2 rest ->
+        let
+          e = unwrap env
+          tys' = if Map.isEmpty e.typeSubst then tys else map (TypeSubstitution.substituteWith e.typeInfoMemo e.typeSubst) tys
+        in
+          foldr SemTyped
+            ( makeLet ident2
+                ( rewriteBranches (\val -> makeLet ident val (\arg -> evalBackendExpr (bindLocal env (One arg)) binding2))
+                    $ evalBranches env (map (evalPairBackend env) branches) (defer \_ -> evalBackendExpr env def)
+                )
+                (\val2 -> evalBackendExpr (bindLocal (bindLocal env (One NeutPrimUndefined)) (One val2)) rest)
+            )
+            tys'
+      RewriteDistBranchesOp branches def op ->
+        rewriteBranches dist $ evalBranches env (map (evalPairBackend env) branches) (defer \_ -> evalBackendExpr env def)
+        where
+        dist = case op of
+          DistApp spine ->
+            \v -> evalApp env v (NonEmptyArray.toArray (map (evalBackendExpr env) spine))
+          DistUncurriedApp spine ->
+            \v -> evalUncurriedApp env v (map (evalBackendExpr env) spine)
+          DistAccessor acc ->
+            \v -> evalAccessor env v acc
+          DistPrimOp1 op1 ->
+            \v -> evalPrimOp env (Op1 op1 v)
+          DistPrimOp2L op2 rhs ->
+            \v -> evalPrimOp env (Op2 op2 v (evalBackendExpr env rhs))
+          DistPrimOp2R lhs op2 ->
+            \v -> evalPrimOp env (Op2 op2 (evalBackendExpr env lhs) v)
+  ExprSyntax (BackendAnalysis s) expr ->
+    case expr of
+      Abs idents body ->
+        let
+          w = max (unwrap env).inlineWeight s.size
+        in
+          foldr1Array
+            (\(Tuple ident _) next env' -> SemLam ident w (\arg -> next (bindLocal env' (One arg))))
+            (\(Tuple ident _) env' -> SemLam ident w (\arg -> evalBackendExpr (bindLocal env' (One arg)) body))
+            idents
+            env
+      _ ->
+        evalSyntaxBackend env expr
 
-instance Eval NeutralExpr where
-  hasFreeTypeVars targets (NeutralExpr a) = hasFreeTypeVars targets a
-  eval env (NeutralExpr a) = eval env a
+hasFreeTypeVarsNeutral :: Array String -> NeutralExpr -> Boolean
+hasFreeTypeVarsNeutral targets (NeutralExpr a) = hasFreeTypeVarsSyntax hasFreeTypeVarsNeutral targets a
+
+evalNeutralExpr :: Env -> NeutralExpr -> BackendSemantics
+evalNeutralExpr env (NeutralExpr a) = evalSyntaxNeutral env a
 
 -- | Ajoute un argument supplémentaire à la fin (snoc) de l'épine (spine) d'application d'une fonction externe.
 snocApp :: Array ExternSpine -> BackendSemantics -> Array ExternSpine
@@ -726,25 +950,27 @@ withArrayArgsWeight env@(Env e) args =
     if extra <= e.inlineWeight then env
     else Env (e { inlineWeight = min limit extra })
 
-withListArgsWeight :: Env -> List.List BackendSemantics -> Env
-withListArgsWeight env@(Env e) args = case args of
-  List.Nil -> env
-  _ ->
-    let
-      limit = maxHeuristicInlineWeight + 1
-      extra = goList limit 0 args
-    in
-      if extra <= e.inlineWeight then env
-      else Env (e { inlineWeight = min limit extra })
-  where
-  goList limit acc = case _ of
-    List.Nil -> acc
-    List.Cons x xs
-      | acc > limit -> acc
-      | otherwise -> goList limit (semInlineWeight limit acc x) xs
+withArrayArgsWeightFrom :: Env -> Array BackendSemantics -> Int -> Env
+withArrayArgsWeightFrom env@(Env e) args startIdx =
+  let
+    n = Array.length args
+  in
+    if startIdx >= n then env
+    else
+      let
+        limit = maxHeuristicInlineWeight + 1
+        loop i acc
+          | i >= n || acc > limit = acc
+          | otherwise = case Array.index args i of
+              Nothing -> acc
+              Just arg -> loop (i + 1) (semInlineWeight limit acc arg)
+        extra = loop startIdx 0
+      in
+        if extra <= e.inlineWeight then env
+        else Env (e { inlineWeight = min limit extra })
 
 evalApp :: Env -> BackendSemantics -> Spine BackendSemantics -> BackendSemantics
-evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
+evalApp env hd spine = go Nothing env hd spine 0
   where
   isDirectAppHead :: BackendSemantics -> Boolean
   isDirectAppHead = case _ of
@@ -759,80 +985,105 @@ evalApp env hd spine = go Nothing env hd (List.fromFoldable spine)
     NeutFail _ -> true
     _ -> false
 
-  go mbTy env' = case _, _ of
-    SemTyped ty fn, args ->
-      go (Just ty) env' fn args
-    SemForAll vars bodyTy run, args@(List.Cons _ _) ->
-      let
-        eraseSub = eraseTypeVars vars
-        erasedTy = TypeSubstitution.substituteWith (unwrap env').typeInfoMemo eraseSub bodyTy
-        nextMbTy = case mbTy of
-          Just _ -> mbTy
-          Nothing -> Just erasedTy
-      in
-        go nextMbTy env' (run eraseSub) args
-    _, List.Cons (NeutFail err) _ ->
-      NeutFail err
-    NeutFail err, _ ->
-      NeutFail err
-    SemLam _ lamW k, List.Cons arg args ->
-      makeLetWithWeight lamW Nothing arg \nextArg ->
-        let
-          nextTy = mbTy >>= consumeApplicationType 1
-        in
-          go nextTy env' (k nextArg) args
-    SemRef ref sp sem, List.Cons arg args ->
-      let
-        nextTy = mbTy >>= consumeApplicationType 1
-        callEnv = withListArgsWeight env' args
-      in
-        go nextTy env' (evalRef callEnv ref sp (ExternApp [ arg ]) sem) args
-    SemLet ident w val k, args@(List.Cons _ _) ->
-      SemLet ident w val \nextVal ->
-        let
-          body = k nextVal
-        in
-          if isDirectAppHead body then
-            go mbTy (bindLocal env' (One nextVal)) body args
-          else
-            makeLetWithWeight w Nothing body \nextFn ->
-              go mbTy (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn args
-    SemLetRec vals k, args@(List.Cons _ _) ->
-      SemLetRec vals \nextVals ->
-        let
-          body = k nextVals
-        in
-          if isDirectAppHead body then
-            go mbTy (bindLocal env' (Group nextVals)) body args
-          else
-            makeLet Nothing body \nextFn ->
-              go mbTy (bindLocal (bindLocal env' (Group nextVals)) (One nextFn)) nextFn args
-    NeutApp fn applied, args ->
-      withApplicationType mbTy (List.length args) $
-        go Nothing env' fn (List.fromFoldable applied <> args)
-    NeutCtorDef qual ct ty tag fields, args
-      | Array.length fields == List.length args ->
-          withApplicationType mbTy (List.length args) $
-            NeutData qual ct ty tag (Array.zip fields (Array.fromFoldable args))
-    SemTypeApp _ fn, args
-      | Just (Tuple qual (Tuple ct (Tuple ty (Tuple tag fields)))) <- unwrapCtorDef fn
-      , Array.length fields == List.length args ->
-          withApplicationType mbTy (List.length args) $
-            NeutData qual ct ty tag (Array.zip fields (Array.fromFoldable args))
-    fn, List.Nil ->
-      case mbTy of
-        Just ty -> SemTyped ty fn
-        Nothing -> fn
-    fn, args ->
-      let
-        -- Keep the head annotation as well as the partially applied result type.
-        -- Inlined constructors still need their declaring ADT and type arguments.
-        typedFn = case mbTy of
-          Just ty -> SemTyped ty fn
-          Nothing -> fn
-        app = NeutApp typedFn (List.toUnfoldable args)
-      in
-        withApplicationType mbTy (List.length args) app
+  sliceFrom :: Int -> Array BackendSemantics -> Array BackendSemantics
+  sliceFrom idx sp = if idx == 0 then sp else Array.slice idx (Array.length sp) sp
+
+  go :: Maybe ExprType -> Env -> BackendSemantics -> Array BackendSemantics -> Int -> BackendSemantics
+  go mbTy env' fn0 sp idx =
+    let
+      n = Array.length sp
+      rem = n - idx
+    in
+      case fn0 of
+        SemTyped ty fn ->
+          go (Just ty) env' fn sp idx
+        SemForAll vars bodyTy run | rem > 0 ->
+          let
+            eraseSub = eraseTypeVars vars
+            erasedTy = TypeSubstitution.substituteWith (unwrap env').typeInfoMemo eraseSub bodyTy
+            nextMbTy = case mbTy of
+              Just _ -> mbTy
+              Nothing -> Just erasedTy
+          in
+            go nextMbTy env' (run eraseSub) sp idx
+        NeutFail err ->
+          NeutFail err
+        _ ->
+          case Array.index sp idx of
+            Just (NeutFail err) ->
+              NeutFail err
+            Just arg ->
+              case fn0 of
+                SemLam _ lamW k ->
+                  makeLetWithWeight lamW Nothing arg \nextArg ->
+                    let
+                      nextTy = mbTy >>= consumeApplicationType 1
+                    in
+                      go nextTy env' (k nextArg) sp (idx + 1)
+                SemRef ref spRef sem ->
+                  let
+                    nextTy = mbTy >>= consumeApplicationType 1
+                    callEnv = withArrayArgsWeightFrom env' sp (idx + 1)
+                  in
+                    go nextTy env' (evalRef callEnv ref spRef (ExternApp [ arg ]) sem) sp (idx + 1)
+                SemLet ident w val k ->
+                  SemLet ident w val \nextVal ->
+                    let
+                      body = k nextVal
+                    in
+                      if isDirectAppHead body then
+                        go mbTy (bindLocal env' (One nextVal)) body sp idx
+                      else
+                        makeLetWithWeight w Nothing body \nextFn ->
+                          go mbTy (bindLocal (bindLocal env' (One nextVal)) (One nextFn)) nextFn sp idx
+                SemLetRec vals k ->
+                  SemLetRec vals \nextVals ->
+                    let
+                      body = k nextVals
+                    in
+                      if isDirectAppHead body then
+                        go mbTy (bindLocal env' (Group nextVals)) body sp idx
+                      else
+                        makeLet Nothing body \nextFn ->
+                          go mbTy (bindLocal (bindLocal env' (Group nextVals)) (One nextFn)) nextFn sp idx
+                NeutApp fn applied ->
+                  withApplicationType mbTy rem $
+                    go Nothing env' fn (applied <> sliceFrom idx sp) 0
+                NeutCtorDef qual ct ty tag fields
+                  | Array.length fields == rem ->
+                      withApplicationType mbTy rem $
+                        NeutData qual ct ty tag (Array.zip fields (sliceFrom idx sp))
+                SemTypeApp _ fn
+                  | Just (Tuple qual (Tuple ct (Tuple ty (Tuple tag fields)))) <- unwrapCtorDef fn
+                  , Array.length fields == rem ->
+                      withApplicationType mbTy rem $
+                        NeutData qual ct ty tag (Array.zip fields (sliceFrom idx sp))
+                fn ->
+                  let
+                    typedFn = case mbTy of
+                      Just ty -> SemTyped ty fn
+                      Nothing -> fn
+                    app = NeutApp typedFn (sliceFrom idx sp)
+                  in
+                    withApplicationType mbTy rem app
+            Nothing ->
+              case fn0 of
+                NeutApp fn applied ->
+                  withApplicationType mbTy 0 $
+                    go Nothing env' fn applied 0
+                NeutCtorDef qual ct ty tag fields
+                  | Array.null fields ->
+                      withApplicationType mbTy 0 $
+                        NeutData qual ct ty tag []
+                SemTypeApp _ fn
+                  | Just (Tuple qual (Tuple ct (Tuple ty (Tuple tag fields)))) <- unwrapCtorDef fn
+                  , Array.null fields ->
+                      withApplicationType mbTy 0 $
+                        NeutData qual ct ty tag []
+                fn ->
+                  case mbTy of
+                    Just ty -> SemTyped ty fn
+                    Nothing -> fn
 
   withApplicationType mbTy count value =
     let
@@ -972,20 +1223,20 @@ evalUncurriedEffectApp env hd spine = go Nothing env hd
 
 -- | Applique la beta-réduction sur une fonction décurryfiée saturée.
 evalUncurriedBeta :: (BackendSemantics -> Spine BackendSemantics -> BackendSemantics) -> MkFn BackendSemantics -> Spine BackendSemantics -> BackendSemantics
-evalUncurriedBeta fn mk spine = go mk (List.fromFoldable spine)
+evalUncurriedBeta fn mk spine = go mk 0
   where
-  go = case _, _ of
-    MkFnNext _ _, List.Cons (NeutFail err) _ ->
-      NeutFail err
-    MkFnNext _ k, List.Cons arg args ->
-      makeLet Nothing arg \nextArg ->
-        go (k nextArg) args
-    MkFnNext _ _, _ ->
-      unsafeCrashWith "Uncurried function applied to too few arguments"
-    MkFnApplied a, List.Nil ->
-      a
-    MkFnApplied a, args ->
-      fn a (List.toUnfoldable args)
+  n = Array.length spine
+  go cur idx = case cur of
+    MkFnNext _ k -> case Array.index spine idx of
+      Just (NeutFail err) -> NeutFail err
+      Just arg ->
+        makeLet Nothing arg \nextArg ->
+          go (k nextArg) (idx + 1)
+      Nothing ->
+        unsafeCrashWith "Uncurried function applied to too few arguments"
+    MkFnApplied a ->
+      if idx >= n then a
+      else fn a (if idx == 0 then spine else Array.slice idx n spine)
 
 -- | Évalue séquentiellement une liste d'arguments (l'épine) et les applique à une sémantique de base.
 evalSpine :: Env -> BackendSemantics -> Array ExternSpine -> BackendSemantics
@@ -1548,8 +1799,11 @@ rewriteBranches k = go
       k sem
 
 -- | Évalue une paire clé/valeur ou condition/résultat dans le contexte sémantique.
-evalPair :: forall f. Eval f => Env -> Pair f -> SemConditional BackendSemantics
-evalPair env (Pair a b) = SemConditional (defer \_ -> eval env a) (defer \_ -> eval env b)
+evalPairBackend :: Env -> Pair BackendExpr -> SemConditional BackendSemantics
+evalPairBackend env (Pair a b) = SemConditional (defer \_ -> evalBackendExpr env a) (defer \_ -> evalBackendExpr env b)
+
+evalPairNeutral :: Env -> Pair NeutralExpr -> SemConditional BackendSemantics
+evalPairNeutral env (Pair a b) = SemConditional (defer \_ -> evalNeutralExpr env a) (defer \_ -> evalNeutralExpr env b)
 
 -- | Crée une liaison (bind) pour une expression avec effets de bord, préservant l'ordre d'évaluation.
 makeEffectBind :: Maybe Ident -> BackendSemantics -> (BackendSemantics -> BackendSemantics) -> BackendSemantics
@@ -2297,10 +2551,10 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
           bodyAfterDict <- instantiateDictOwner rawBody mbArgs
           instantiateDictBody bodyAfterDict rawMemberTys mbArgs
         evalInstantiated body remTys =
-          let base = eval (envForGroup env ref (InlineProp prop) group) body
+          let base = evalNeutralExpr (envForGroup env ref (InlineProp prop) group) body
           in foldl (evalTypeApp env) base remTys
         evalInstantiatedWeighted w body remTys =
-          let base = eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) body
+          let base = evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) body
           in foldl (evalTypeApp env) base remTys
         dir = case e.lookupDirective ref e.directives of
           Just dirs -> case Map.lookup (InlineProp prop) dirs of
@@ -2367,7 +2621,11 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                           map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull Nothing)
                     _ -> Nothing
                 _ -> Nothing
-evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine = case Array.filter isNotTypeApp spine of
+evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine =
+  let
+    nonTypeSpine = filterNotTypeApp spine
+  in
+    case nonTypeSpine of
   [] ->
     case impl of
       ExternExpr group expr -> do
@@ -2377,7 +2635,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ NeutStop qual
           Just InlineAlways | withinDirectedBudget env analysis [] ->
             let w = nextInlineWeight env analysis []
-            in Just $ eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr
+            in Just $ evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr
           Just InlineAlways ->
             Nothing
           Just (InlineArity _) ->
@@ -2385,9 +2643,9 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
           _ ->
             case expr of
               NeutralExpr (Lit lit) | shouldInlineExternLiteral lit ->
-                Just $ eval (envForGroup env ref InlineRef group) expr
+                Just $ evalNeutralExpr (envForGroup env ref InlineRef group) expr
               _ | allowHeuristicInlining profile env qual && shouldInlineExternReference qual analysis expr ->
-                Just $ eval (envForGroup env ref InlineRef group) expr
+                Just $ evalNeutralExpr (envForGroup env ref InlineRef group) expr
               _ ->
                 Nothing
       ExternCtor _ ct ty tag [] ->
@@ -2404,12 +2662,12 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis [] ->
             let w = nextInlineWeight env analysis []
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
             Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
-              Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+              Just $ evalSpine env (evalNeutralExpr (envForGroup env ref InlineRef group) expr) spine
             _ ->
               Nothing
       _ ->
@@ -2424,18 +2682,18 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis args ->
             let w = nextInlineWeight env analysis args
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
             Nothing
           Just (InlineArity n)
             | Array.length args >= n && withinDirectedBudget env analysis args ->
                 let w = nextInlineWeight env analysis args
-                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+                in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
             | otherwise ->
                 Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
-              Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+              Just $ evalSpine env (evalNeutralExpr (envForGroup env ref InlineRef group) expr) spine
             _ ->
               Nothing
       _ ->
@@ -2449,18 +2707,18 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis args ->
             let w = nextInlineWeight env analysis args
-            in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
+            in Just $ evalApp env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
           Just InlineAlways ->
             Nothing
           Just (InlineArity n)
             | Array.length args >= n && withinDirectedBudget env analysis args ->
                 let w = nextInlineWeight env analysis args
-                in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
+                in Just $ evalApp env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
             | otherwise ->
                 Nothing
           _ | allowHeuristicInlining profile env qual && shouldInlineExternApp env (Array.null group) qual analysis expr args ->
             let w = nextInlineWeight env analysis args
-            in Just $ evalApp env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
+            in Just $ evalApp env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) args
           _ ->
             Nothing
       ExternCtor _ ct ty tag fields | Array.length fields == Array.length args ->
@@ -2476,7 +2734,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
@@ -2490,7 +2748,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
@@ -2504,10 +2762,10 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           Just (InlineArity n) | Array.length args2 >= n && withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
@@ -2521,15 +2779,15 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           Just (InlineArity n) | Array.length args2 >= n && withinDirectedBudget env analysis appArgs ->
             let w = nextInlineWeight env analysis appArgs
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
           _ ->
             Nothing
       _ ->
         Nothing
-  _ | Just { head: ExternAccessor (GetProp prop), tail } <- Array.uncons (Array.filter isNotTypeApp spine) ->
+  _ | Just { head: ExternAccessor (GetProp prop), tail } <- Array.uncons nonTypeSpine ->
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
@@ -2540,39 +2798,37 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis leading ->
             let w = nextInlineWeight env analysis leading
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just InlineAlways ->
             Nothing
           Just (InlineArity n) | spineLeadingAppArity tail >= n && withinDirectedBudget env analysis leading ->
             let w = nextInlineWeight env analysis leading
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineProp prop) group)) expr) spine
           Just (InlineArity _) ->
             Nothing
           _ -> case dirs >>= Map.lookup InlineRef of
             Just InlineAlways | isAliasNeutral expr ->
-              Just $ evalSpine env (eval (envForGroup env ref InlineRef group) expr) spine
+              Just $ evalSpine env (evalNeutralExpr (envForGroup env ref InlineRef group) expr) spine
             _ -> Nothing
       _ -> Nothing
   _
-    | filteredSpine <- Array.filter isNotTypeApp spine
-    , Just { prop, tail: tail2 } <- matchAppliedProp filteredSpine ->
+    | Just { prop, tail: tail2 } <- matchAppliedProp nonTypeSpine ->
         case impl of
           ExternExpr group fn -> do
             let ref = EvalExtern qual
-            let leading = spineLeadingAppArgs filteredSpine
+            let leading = spineLeadingAppArgs nonTypeSpine
             case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
               Just InlineNever ->
                 Just $ neutralSpine (NeutStop qual) spine
               Just InlineAlways | withinDirectedBudget env analysis leading ->
                 let w = nextInlineWeight env analysis leading
-                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+                in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
               Just (InlineArity n) | spineLeadingAppArity tail2 >= n && withinDirectedBudget env analysis leading ->
                 let w = nextInlineWeight env analysis leading
-                in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
+                in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref (InlineSpineProp prop) group)) fn) spine
               _ -> Nothing
           _ -> Nothing
-  _ | nonTypeSpine <- Array.filter isNotTypeApp spine
-    , Just { head: ExternApp _ } <- Array.uncons nonTypeSpine ->
+  _ | Just { head: ExternApp _ } <- Array.uncons nonTypeSpine ->
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
@@ -2582,19 +2838,19 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis leading ->
             let w = nextInlineWeight env analysis leading
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           Just InlineAlways ->
             Nothing
           Just (InlineArity n) | spineLeadingAppArity nonTypeSpine >= n && withinDirectedBudget env analysis leading ->
             let w = nextInlineWeight env analysis leading
-            in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
+            in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           Just (InlineArity _) -> Nothing
           _
             | Array.all (not <<< isRealTypeApp) spine
             , allowHeuristicInlining profile env qual
             , shouldInlineExternApp env (Array.null group) qual analysis expr leading ->
               let w = nextInlineWeight env analysis leading
-              in Just $ evalSpine env (eval (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
+              in Just $ evalSpine env (evalNeutralExpr (withInlineWeight w (envForGroup env ref InlineRef group)) expr) spine
           _ -> Nothing
       _ -> Nothing
   _ ->
@@ -2808,7 +3064,7 @@ evalExternRefFromImpl :: Env -> Qualified Ident -> Tuple BackendAnalysis ExternI
 evalExternRefFromImpl env qual (Tuple _ impl) = case impl of
   ExternExpr group (NeutralExpr expr)
     | isRefExpr expr ->
-        eval (envForGroup env (EvalExtern qual) InlineRef group) expr
+        evalSyntaxNeutral (envForGroup env (EvalExtern qual) InlineRef group) expr
   ExternDict group mbDictTy props ->
     let
       info = (unwrap env).typeInfoMemo
@@ -2820,7 +3076,7 @@ evalExternRefFromImpl env qual (Tuple _ impl) = case impl of
       NeutLit $ LitRecord $ map
         ( \(Prop prop (Tuple _ expr)) ->
             let NeutralExpr cleanExpr = sanitizeBody expr
-            in Prop prop $ eval (envForGroup env (EvalExtern qual) (InlineProp prop) group) cleanExpr
+            in Prop prop $ evalSyntaxNeutral (envForGroup env (EvalExtern qual) (InlineProp prop) group) cleanExpr
         )
         props
   _ ->
@@ -2917,18 +3173,16 @@ quote = go
     -- Block constructors
     SemLet ident _ binding k -> do
       let Tuple level ctx' = nextLevel ctx
-      let body = quote ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
+      let body = go ctx' $ k $ SemRef (EvalLocal ident level) [] $ defer \_ -> deref binding
       let BackendAnalysis s2 = analysisOf body
-      case Map.lookup level s2.usages of
-        Nothing | isDeadEliminableSem binding && (not s2.rewrite || not (mentionsLevel level body)) ->
-          -- Keep the De Bruijn level slot contiguous via a 1-node placeholder so
-          -- RewriteInline drops the dead binding cleanly without quoting `binding`.
-          -- Guard with `mentionsLevel` when `s2.rewrite` is set so an unexecuted
-          -- RewriteInline inside `body` (e.g. if `size > 2000` aborts optimize)
-          -- can never reference a replaced `PrimUndefined` binding.
-          build ctx $ Let ident level (build ctx PrimUndefined) body
-        _ ->
-          build ctx $ Let ident level (quote (purely ctx) binding) body
+      let
+        isUnused =
+          if Map.isEmpty s2.usages then true
+          else isNothing (Map.lookup level s2.usages)
+      if isUnused && isDeadEliminableSem binding && (not s2.rewrite || not (mentionsLevel level body)) then
+        build ctx $ Let ident level (build ctx PrimUndefined) body
+      else
+        build ctx $ Let ident level (go (purely ctx) binding) body
     SemLetRec bindings k -> do
       let Tuple level ctx' = nextLevel ctx
       -- We are not currently propagating references
@@ -2949,9 +3203,8 @@ quote = go
       build ctx $ EffectDefer (quote (effectfully ctx) sem)
     SemBranch branches def -> do
       let ctx' = purely ctx
-      let quoteCond (SemConditional a b) = Pair (quote ctx' $ force a) (quote ctx $ force b)
-      let branches' = quoteCond <$> branches
-      foldr (buildBranchCond ctx) (quote ctx <<< force $ def) branches'
+      let branches' = map (\(SemConditional a b) -> Pair (go ctx' (force a)) (go ctx (force b))) (NonEmptyArray.toArray branches)
+      buildBranchList ctx branches' (go ctx (force def))
 
     -- Non-block constructors
     SemRef ref sp _ ->
@@ -2960,9 +3213,17 @@ quote = go
           go ctx $ neutralSpine (NeutVar qual) sp
         EvalLocal ident lvl ->
           go ctx $ neutralSpine (NeutLocal ident lvl) sp
-    SemLam ident _ k -> do
-      let Tuple level ctx' = nextLevel ctx
-      build ctx $ Abs (NonEmptyArray.singleton (Tuple ident level)) $ quote (purely ctx') $ k $ NeutLocal ident level
+    SemLam ident _ k ->
+      let
+        Tuple lvl0 ctx1 = nextLevel ctx
+        goLam ctx' acc = case _ of
+          SemLam id2 _ k2 ->
+            let Tuple lvl ctx'' = nextLevel ctx'
+            in goLam ctx'' (Array.snoc acc (Tuple id2 lvl)) (k2 (NeutLocal id2 lvl))
+          bodySem ->
+            build ctx $ Abs (NonEmptyArray.cons' (Tuple ident lvl0) acc) (go (purely ctx') bodySem)
+      in
+        goLam ctx1 [] (k (NeutLocal ident lvl0))
     SemMkFn pro -> do
       let
         loop ctx' idents = case _ of
@@ -2998,7 +3259,7 @@ quote = go
     NeutStop qual ->
       buildStop ctx qual
     NeutData qual ct ty tag values ->
-      build ctx $ CtorSaturated qual ct ty tag (map (quote ctx) <$> values)
+      build ctx $ CtorSaturated qual ct ty tag (map (\(Tuple k v) -> Tuple k (go ctx v)) values)
     NeutCtorDef qual@(Qualified mn _) ct ty tag fields
       -- A definition re-evaluates in the current module; imported constructors
       -- must remain qualified references across optimization passes.
@@ -3008,30 +3269,30 @@ quote = go
           build ctx $ CtorDef ct ty tag fields
     NeutUncurriedApp hd spine -> do
       let ctx' = purely ctx
-      let hd' = quote ctx' hd
-      build ctx $ UncurriedApp hd' (quote ctx' <$> spine)
+      let hd' = go ctx' hd
+      build ctx $ UncurriedApp hd' (map (go ctx') spine)
     NeutUncurriedEffectApp hd spine -> do
       let ctx' = purely ctx
-      let hd' = quote ctx' hd
-      build ctx $ UncurriedEffectApp hd' (quote ctx' <$> spine)
+      let hd' = go ctx' hd
+      build ctx $ UncurriedEffectApp hd' (map (go ctx') spine)
     NeutApp hd spine -> do
       let ctx' = purely ctx
-      let hd' = quote ctx' hd
-      case NonEmptyArray.fromArray (quote ctx' <$> spine) of
+      let hd' = go ctx' hd
+      case NonEmptyArray.fromArray (map (go ctx') spine) of
         Nothing ->
           hd'
         Just args ->
           build ctx $ App hd' args
     NeutAccessor lhs accessor ->
-      build ctx $ Accessor (quote ctx lhs) accessor
+      build ctx $ Accessor (go ctx lhs) accessor
     NeutUpdate lhs props ->
-      build ctx $ Update (quote ctx lhs) (map (quote ctx) <$> props)
+      build ctx $ Update (go ctx lhs) (map (\(Prop k v) -> Prop k (go ctx v)) props)
     NeutLit lit ->
-      build ctx $ Lit (quote ctx <$> lit)
+      build ctx $ Lit (mapLitDirect (go ctx) lit)
     NeutPrimOp op ->
-      build ctx $ PrimOp (quote ctx <$> op)
+      build ctx $ PrimOp (mapPrimOpDirect (go ctx) op)
     NeutPrimEffect eff ->
-      build ctx $ PrimEffect (quote (purely ctx) <$> eff)
+      build ctx $ PrimEffect (mapPrimEffectDirect (go (purely ctx)) eff)
     NeutPrimUndefined ->
       build ctx PrimUndefined
     NeutFail err ->
@@ -3104,6 +3365,58 @@ build ctx = case _ of
     expr
   expr ->
     buildDefault ctx expr
+
+-- | O(N) branch-list builder equivalent to `foldr (buildBranchCond ctx) def0 pairs`:
+-- | accumulates consecutive unsimplified arms before calling `build ctx (Branch ...)` once,
+-- | avoiding O(N^2) `analyze` and `NonEmptyArray.cons` copies on large `case` expressions.
+buildBranchList :: Ctx -> Array (Pair BackendExpr) -> BackendExpr -> BackendExpr
+buildBranchList ctx pairs def0 =
+  let
+    unpack :: BackendExpr -> Tuple (List.List (Pair BackendExpr)) BackendExpr
+    unpack = case _ of
+      ExprSyntax _ (Branch ps d') -> Tuple (List.fromFoldable ps) d'
+      other -> Tuple List.Nil other
+
+    flush :: List.List (Pair BackendExpr) -> BackendExpr -> BackendExpr
+    flush List.Nil d = d
+    flush (List.Cons p ps) d =
+      build ctx (Branch (NonEmptyArray.cons' p (Array.fromFoldable ps)) d)
+
+    isSingleArmBranch :: BackendExpr -> Boolean
+    isSingleArmBranch = case _ of
+      ExprSyntax _ (Branch ps _) -> NonEmptyArray.length ps == 1
+      _ -> false
+
+    go i acc curDef
+      | i < 0 = flush acc curDef
+      | otherwise = case Array.index pairs i of
+          Nothing -> flush acc curDef
+          Just pair@(Pair expr1 body1) -> case acc of
+            List.Nil ->
+              case simplifyCondIsTag ctx pair curDef of
+                Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
+                Nothing -> case simplifyCondBoolean ctx pair curDef of
+                  Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
+                  Nothing -> case simplifyCondLiftAnd ctx pair curDef of
+                    Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
+                    Nothing -> case simplifyCondRedundantElse ctx pair curDef of
+                      Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
+                      Nothing -> go (i - 1) (List.Cons pair List.Nil) curDef
+            List.Cons (Pair pHead body2) _ ->
+              if isSingleArmBranch (untypedExpr body1) then
+                let Tuple a d = unpack (buildBranchCond ctx pair (flush acc curDef))
+                in go (i - 1) a d
+              else
+                case untypedExpr pHead of
+                  ExprSyntax _ (PrimOp (Op1 OpBooleanNot expr2)) | expr1 == expr2 ->
+                    let Tuple a d = unpack (buildBranchCond ctx pair body2)
+                    in go (i - 1) a d
+                  _ ->
+                    go (i - 1) (List.Cons pair acc) curDef
+
+    Tuple initAcc initDef = unpack def0
+  in
+    go (Array.length pairs - 1) initAcc initDef
 
 -- | Reconstruit une condition de branche (case) tout en essayant de la simplifier.
 buildBranchCond :: Ctx -> Pair BackendExpr -> BackendExpr -> BackendExpr
@@ -3882,7 +4195,7 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
         in
           Tuple false expr2
     | otherwise = do
-        let expr2 = quote ctx (eval env expr1)
+        let expr2 = quote ctx (evalBackendExpr env expr1)
         let BackendAnalysis { rewrite } = analysisOf expr2
         Tuple rewrite expr2
 
@@ -3895,7 +4208,7 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
       BackendAnalysis { size } = analysisOf expr
     in
       if size <= 2000 then
-        quote c (eval e expr)
+        quote c (evalBackendExpr e expr)
       else
         case expr of
           ExprSyntax _ (Typed ty a) ->
@@ -3970,10 +4283,10 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
                 EffectPure b ->
                   rebuild (EffectPure (optimizeChunk (purely c) e b))
 
-                _ -> rebuild (map (optimizeChunk c e) syntax)
+                _ -> rebuild (mapSyntaxDirect (optimizeChunk c e) syntax)
 
           ExprRewrite _ _ ->
-            quote c (eval e expr)
+            quote c (evalBackendExpr e expr)
 
 -- | Gèle (freeze) une expression optimisée pour la transformer en sémantique neutre, prête à être utilisée ou inlinée par d'autres modules.
 freeze :: BackendExpr -> Tuple BackendAnalysis NeutralExpr
@@ -4046,7 +4359,7 @@ foldBackendExpr foldSyntax foldRewrite = go
   where
   go = case _ of
     ExprSyntax _ expr ->
-      foldSyntax $ go <$> expr
+      foldSyntax (mapSyntaxDirect go expr)
     ExprRewrite _ rewrite -> foldRewrite rewrite
       case rewrite of
         RewriteInline ident level binding body ->
@@ -4058,25 +4371,25 @@ foldBackendExpr foldSyntax foldRewrite = go
         RewriteUnpackOp ident level op body ->
           case op of
             UnpackRecord props ->
-              foldSyntax $ Let ident level (foldSyntax (Lit (LitRecord (map go <$> props)))) (go body)
+              foldSyntax $ Let ident level (foldSyntax (Lit (LitRecord (map (\(Prop k v) -> Prop k (go v)) props)))) (go body)
             UnpackUpdate hd props ->
-              foldSyntax $ Let ident level (foldSyntax (Update (go hd) (map go <$> props))) (go body)
+              foldSyntax $ Let ident level (foldSyntax (Update (go hd) (map (\(Prop k v) -> Prop k (go v)) props))) (go body)
             UnpackArray exprs ->
-              foldSyntax $ Let ident level (foldSyntax (Lit (LitArray (go <$> exprs)))) (go body)
+              foldSyntax $ Let ident level (foldSyntax (Lit (LitArray (map go exprs)))) (go body)
             UnpackData qual ct ty tag values ->
-              foldSyntax $ Let ident level (foldSyntax (CtorSaturated qual ct ty tag (map go <$> values))) (go body)
+              foldSyntax $ Let ident level (foldSyntax (CtorSaturated qual ct ty tag (map (\(Tuple k v) -> Tuple k (go v)) values))) (go body)
         RewriteDistBranchesLet ident level branches def body ->
-          foldSyntax $ Let ident level (foldSyntax (Branch (map go <$> branches) (go def))) (go body)
+          foldSyntax $ Let ident level (foldSyntax (Branch (map (\(Pair c b) -> Pair (go c) (go b)) branches) (go def))) (go body)
         RewriteDistBranchesLetBinding ident level branches def tys ident2 level2 binding2 rest ->
-          foldSyntax $ Let ident level (foldSyntax (Branch (map go <$> branches) (go def)))
+          foldSyntax $ Let ident level (foldSyntax (Branch (map (\(Pair c b) -> Pair (go c) (go b)) branches) (go def)))
             (foldr (\ty acc -> foldSyntax (Typed ty acc)) (foldSyntax (Let ident2 level2 (go binding2) (go rest))) tys)
         RewriteDistBranchesOp branches def op -> do
-          let branches' = foldSyntax $ Branch (map go <$> branches) (go def)
+          let branches' = foldSyntax $ Branch (map (\(Pair c b) -> Pair (go c) (go b)) branches) (go def)
           case op of
             DistApp spine ->
-              foldSyntax $ App branches' (go <$> spine)
+              foldSyntax $ App branches' (map go spine)
             DistUncurriedApp spine ->
-              foldSyntax $ UncurriedApp branches' (go <$> spine)
+              foldSyntax $ UncurriedApp branches' (map go spine)
             DistAccessor acc ->
               foldSyntax $ Accessor branches' acc
             DistPrimOp1 op1 ->
@@ -4110,13 +4423,13 @@ mkUncurriedAppRewrite env hd = go []
           go (Array.snoc acc arg) (n - 1)
 
 -- | Construit une fonction décurryfiée (MkFn) à partir d'une liste d'arguments extraits.
-mkFnFromArgs :: forall f. Eval f => Env -> Array (Tuple (Maybe Ident) Level) -> f -> BackendSemantics
-mkFnFromArgs env args body =
+mkFnFromArgsBackend :: Env -> Array (Tuple (Maybe Ident) Level) -> BackendExpr -> BackendSemantics
+mkFnFromArgsBackend env args body =
   SemMkFn $ foldr
     ( \(Tuple ident _) next env' ->
-        MkFnNext ident (next <<< bindLocal env' <<< One)
+        MkFnNext ident (\arg -> next (bindLocal env' (One arg)))
     )
-    (MkFnApplied <<< flip eval body)
+    (\env' -> MkFnApplied (evalBackendExpr env' body))
     args
     env
 
@@ -4169,7 +4482,7 @@ mentionsLevel target = go
           UncurriedAbs args b -> not (Foldable.any (eq target <<< snd) args) && go b
           UncurriedEffectAbs args b -> not (Foldable.any (eq target <<< snd) args) && go b
           EffectBind _ lvl a b -> go a || (lvl /= target && go b)
-          _ -> Foldable.any go syn
+          _ -> syntaxAnySem go syn
     ExprRewrite _ rw -> case rw of
       RewriteInline _ lvl a b -> go a || (lvl /= target && go b)
       RewriteUncurry _ lvl args a b ->
@@ -4223,3 +4536,8 @@ isRealTypeApp _ = false
 isNotDictType :: ExternSpine -> Boolean
 isNotDictType (ExternDictType _) = false
 isNotDictType _ = true
+
+filterNotTypeApp :: Array ExternSpine -> Array ExternSpine
+filterNotTypeApp spine =
+  if Array.all isNotTypeApp spine then spine
+  else Array.filter isNotTypeApp spine

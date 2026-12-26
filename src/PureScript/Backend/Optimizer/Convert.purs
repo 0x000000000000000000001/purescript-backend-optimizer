@@ -61,7 +61,6 @@ module PureScript.Backend.Optimizer.Convert
 import Prelude
 
 import Control.Alternative (guard, (<|>))
-import Control.Monad.RWS (ask)
 import Data.Array as Array
 import Data.Array.NonEmpty (NonEmptyArray)
 import Data.Array.NonEmpty as NonEmptyArray
@@ -80,8 +79,7 @@ import Data.Semigroup.Foldable (maximum)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.String as String
-import Data.Traversable (class Foldable, Accum, foldr, for, mapAccumL, mapAccumR, sequence, traverse)
-import Data.TraversableWithIndex (forWithIndex)
+import Data.Traversable (class Foldable, Accum)
 import Data.Tuple (Tuple(..), fst, snd)
 import Effect.Unsafe (unsafePerformEffect)
 import Partial.Unsafe (unsafeCrashWith)
@@ -98,7 +96,6 @@ import PureScript.Backend.Optimizer.Substitute (substituteExprType)
 import PureScript.Backend.Optimizer.Syntax (BackendAccessor(..), BackendOperator(..), BackendOperator1(..), BackendOperator2(..), BackendOperatorOrd(..), BackendSyntax(Var, Local, Lit, App, Abs, UncurriedApp, UncurriedAbs, Accessor, Update, CtorDef, LetRec, Let, Branch, PrimOp, PrimUndefined, Fail, Typed), Level(..), Pair(..))
 import PureScript.Backend.Optimizer.Syntax as Syn
 import PureScript.Backend.Optimizer.TypeSubstitution as TypeSubstitution
-import PureScript.Backend.Optimizer.Utils (foldl1Array)
 import PureScript.Backend.Optimizer.Cache (readPurmetaSync)
 import Safe.Coerce (coerce)
 
@@ -160,8 +157,6 @@ type ConvertEnv =
   | ConvertEnvFields
   }
 
-type ConvertM = Function ConvertEnv
-
 toBackendModule :: Module Ann -> Record ConvertEnvFields -> Tuple OptimizationSteps BackendModule
 toBackendModule = toBackendModuleWithLookup lookupPurmetaImplementation
 
@@ -198,7 +193,7 @@ toBackendModuleWithLookupsAndProfile optimizationProfile lookupPurmeta lookupDir
 -- Pattern compilation and inlining introduce/copy bindings. Source IDs and
 -- source usage facts are intentionally absent from BackendSyntax. A backend requiring
 -- last-use or sharing information must recompute it after its final rewrites.
-toBackendModuleWithoutSourceUsage :: Module Ann -> ConvertM (Tuple OptimizationSteps BackendModule)
+toBackendModuleWithoutSourceUsage :: Module Ann -> ConvertEnv -> Tuple OptimizationSteps BackendModule
 toBackendModuleWithoutSourceUsage (Module mod) env = do
   let
     directives :: DirectiveHeaderResult
@@ -265,35 +260,43 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
         else res
 
     usedBindings :: Accum (Set (Qualified Ident)) (Array (BackendBindingGroup Ident NeutralExpr))
-    usedBindings = mapAccumR
-      ( \deps group -> do
+    usedBindings =
+      let
+        nGroups = Array.length moduleBindings.value
+        filterNonRec :: Set (Qualified Ident) -> Array (Tuple Ident (WithDeps NeutralExpr)) -> Accum (Set (Qualified Ident)) (Array (Tuple Ident NeutralExpr))
+        filterNonRec deps0 bs =
           let
-            { accum, value: newBindings } =
-              if group.recursive then
-                if Array.any (isBindingUsed deps) group.bindings then
-                  { accum: foldMap (fst <<< snd) group.bindings <> deps
-                  , value: (Just <<< map snd) <$> group.bindings
-                  }
+            goB i deps acc
+              | i < 0 = { accum: deps, value: Array.reverse acc }
+              | otherwise = case Array.index bs i of
+                  Nothing -> { accum: deps, value: Array.reverse acc }
+                  Just binding@(Tuple ident (Tuple deps'' expr)) ->
+                    if isBindingUsed deps binding then
+                      goB (i - 1) (Set.union deps'' deps) (Array.snoc acc (Tuple ident expr))
+                    else
+                      goB (i - 1) deps acc
+          in
+            goB (Array.length bs - 1) deps0 []
+
+        goG i deps acc
+          | i < 0 = { accum: deps, value: Array.reverse acc }
+          | otherwise = case Array.index moduleBindings.value i of
+              Nothing -> { accum: deps, value: Array.reverse acc }
+              Just group ->
+                if group.recursive then
+                  if Array.any (isBindingUsed deps) group.bindings then
+                    let
+                      deps' = foldl (\d (Tuple _ (Tuple bd _)) -> Set.union bd d) deps group.bindings
+                      kept = map (\(Tuple id (Tuple _ e)) -> Tuple id e) group.bindings
+                    in
+                      goG (i - 1) deps' (Array.snoc acc (group { bindings = kept }))
+                  else
+                    goG (i - 1) deps (Array.snoc acc (group { bindings = [] }))
                 else
-                  { accum: deps, value: [] }
-              else
-                mapAccumR
-                  ( \deps' binding@(Tuple ident (Tuple deps'' expr)) ->
-                      if isBindingUsed deps' binding then
-                        { accum: deps'' <> deps'
-                        , value: Just (Tuple ident expr)
-                        }
-                      else
-                        { accum: deps', value: Nothing }
-                  )
-                  deps
-                  (group.bindings :: Array (Tuple Ident (Tuple _ NeutralExpr)))
-          { accum
-          , value: group { bindings = Array.catMaybes newBindings }
-          }
-      )
-      Set.empty
-      moduleBindings.value
+                  let res = filterNonRec deps group.bindings
+                  in goG (i - 1) res.accum (Array.snoc acc (group { bindings = res.value }))
+      in
+        goG (nGroups - 1) Set.empty []
 
     usedImports :: Set ModuleName
     usedImports = usedBindings.accum # Set.mapMaybe \qi -> do
@@ -322,27 +325,43 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
 
 type WithDeps = Tuple (Set (Qualified Ident))
 
-toBackendTopLevelBindingGroups :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> Array (Bind Ann) -> ConvertM (Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr))))
-toBackendTopLevelBindingGroups typeInfoMemo hasLocalRecMemo singleUsePrivate binds env = do
-  let result = mapAccumL (toBackendTopLevelBindingGroup typeInfoMemo hasLocalRecMemo singleUsePrivate) env binds
-  result
-    { value =
-        (\as -> { recursive: (NonEmptyArray.head as).recursive, bindings: _.bindings =<< NonEmptyArray.toArray as }) <$>
-          Array.groupBy ((&&) `on` (not <<< _.recursive)) result.value
-    }
+toBackendTopLevelBindingGroups :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> Array (Bind Ann) -> ConvertEnv -> Accum ConvertEnv (Array (BackendBindingGroup Ident (WithDeps NeutralExpr)))
+toBackendTopLevelBindingGroups typeInfoMemo hasLocalRecMemo singleUsePrivate binds env0 =
+  let
+    n = Array.length binds
+    go i env acc
+      | i >= n = { accum: env, value: acc }
+      | otherwise = case Array.index binds i of
+          Nothing -> { accum: env, value: acc }
+          Just b ->
+            let res = toBackendTopLevelBindingGroup typeInfoMemo hasLocalRecMemo singleUsePrivate env b
+            in go (i + 1) res.accum (Array.snoc acc res.value)
+    result = go 0 env0 []
+  in
+    result
+      { value =
+          (\as -> { recursive: (NonEmptyArray.head as).recursive, bindings: _.bindings =<< NonEmptyArray.toArray as }) <$>
+            Array.groupBy ((&&) `on` (not <<< _.recursive)) result.value
+      }
 
 toBackendTopLevelBindingGroup :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boolean) -> Set Ident -> ConvertEnv -> Bind Ann -> Accum ConvertEnv (BackendBindingGroup Ident (WithDeps NeutralExpr))
 toBackendTopLevelBindingGroup typeInfoMemo hasLocalRecMemo singleUsePrivate env = case _ of
-  Rec bindings -> do
-    let group = (\(Binding _ ident _) -> Qualified (Just env.currentModule) ident) <$> bindings
-    mapAccumL (toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group) env bindings
-      # overValue { recursive: true, bindings: _ }
-  NonRec binding -> do
-    mapAccumL (toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate []) env [ binding ]
-      # overValue { recursive: false, bindings: _ }
-  where
-  overValue f a =
-    a { value = f a.value }
+  Rec bindings ->
+    let
+      group = map (\(Binding _ ident _) -> Qualified (Just env.currentModule) ident) bindings
+      n = Array.length bindings
+      go i e acc
+        | i >= n = { accum: e, value: { recursive: true, bindings: acc } }
+        | otherwise = case Array.index bindings i of
+            Nothing -> { accum: e, value: { recursive: true, bindings: acc } }
+            Just b ->
+              let res = toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group e b
+              in go (i + 1) res.accum (Array.snoc acc res.value)
+    in
+      go 0 env []
+  NonRec binding ->
+    let res = toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate [] env binding
+    in { accum: res.accum, value: { recursive: false, bindings: [ res.value ] } }
 
 -- | For the NonEmptyArray,
 -- | - `head` = the original expression
@@ -354,7 +373,8 @@ toTopLevelBackendBinding :: TypeSubstitution.TypeInfoMemo -> (NeutralExpr -> Boo
 toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group env (Binding (Ann bindingAnn) ident cfn) = do
   let evalEnv = Env { currentModule: env.currentModule, instantiateNeutral: env.instantiateNeutral, evalExternRef: makeExternEvalRef group env, evalExternSpine: makeExternEvalSpine group env, locals: Map.empty, localsSize: 0, inlineWeight: 0, typeSubst: Map.empty, typeInfoMemo, hasLocalRecMemo, directives: env.directives, lookupDirective: env.lookupDirective }
   let qualifiedIdent = Qualified (Just env.currentModule) ident
-  let backendExpr = toBackendExpr cfn env
+  let ctx = getCtx env
+  let backendExpr = toBackendExpr ctx env env.currentLevel env.toLevel cfn
   let enableTracing = Set.member qualifiedIdent env.traceIdents
   let
     mbType = case backendExpr of
@@ -365,7 +385,7 @@ toTopLevelBackendBinding typeInfoMemo hasLocalRecMemo singleUsePrivate group env
       Dev | not enableTracing && isTrivialNormalDev backendExpr ->
         Tuple [] backendExpr
       _ ->
-        optimize enableTracing (getCtx env) evalEnv qualifiedIdent env.rewriteLimit backendExpr
+        optimize enableTracing ctx evalEnv qualifiedIdent env.rewriteLimit backendExpr
   let
     optimizedExprWithTy = case bindingAnn.type <|> mbType of
       Just ty | ExprSyntax _ (Typed existing _) <- optimizedExpr, existing == ty -> optimizedExpr
@@ -1003,28 +1023,28 @@ isCrossModuleDevOpaque conv (Env e) qual@(Qualified mbMn _) = case conv.optimiza
   _ -> false
 
 makeExternEvalSpine :: Array (Qualified Ident) -> ConvertEnv -> Env -> Qualified Ident -> Array ExternSpine -> Maybe BackendSemantics
-makeExternEvalSpine group conv env qual spine = do
+makeExternEvalSpine group conv env qual spine =
   if Array.elem qual group then
     Nothing
-  else do
+  else
     let
-      spine' = unwrapExternSpine <$> spine
-      result = do
-        fn <- lookupQualifiedIdentImpl qualifiedIdentCompare qual conv.foreignSemantics
-        fn env qual (Array.filter isRuntimeSpine spine')
-      res = case result of
+      foreignResult = case lookupQualifiedIdentImpl qualifiedIdentCompare qual conv.foreignSemantics of
+        Nothing -> Nothing
+        Just fn ->
+          let
+            spine' = map unwrapExternSpine spine
+            runtimeSpine = if Array.all isRuntimeSpine spine' then spine' else Array.filter isRuntimeSpine spine'
+          in
+            fn env qual runtimeSpine
+    in
+      case foreignResult of
+        Just _ -> foreignResult
         Nothing ->
           if isCrossModuleDevOpaque conv env qual then Nothing
-          else do
-            impl <- lookupImplementation conv qual
-            -- The semantic foreign recognizers inspect unwrapped values, while
-            -- PureScript inlining preserves caller annotations on callbacks so
-            -- callback parameter types survive substitution without wrapping
-            -- ordinary data arguments in spurious Typed coercions.
-            evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl (unwrapNonCallbackExternSpine <$> spine)
-        _ ->
-          result
-    res
+          else case lookupImplementation conv qual of
+            Nothing -> Nothing
+            Just impl ->
+              evalExternFromImplWithProfile conv.optimizationProfile (topEnv env) qual impl (map unwrapNonCallbackExternSpine spine)
   where
   isRuntimeSpine (ExternTypeApp _) = false
   isRuntimeSpine (ExternDictType _) = false
@@ -1058,9 +1078,6 @@ makeExternEvalRef group conv env qual =
     Nothing
   else
     evalExternRefFromImpl (topEnv env) qual <$> lookupImplementation conv qual
-
-buildM :: BackendSyntax BackendExpr -> ConvertM BackendExpr
-buildM a env = build (getCtx env) a
 
 getCtx :: ConvertEnv -> Ctx
 getCtx env = Ctx
@@ -1108,39 +1125,29 @@ foreignArityAnalysis2 = withArgs [ mempty, mempty ] mempty
 foreignArityAnalysis3 :: BackendAnalysis
 foreignArityAnalysis3 = withArgs [ mempty, mempty, mempty ] mempty
 
-levelUp :: forall a. ConvertM a -> ConvertM a
-levelUp f env = f (env { currentLevel = env.currentLevel + 1 })
+introOne :: Ident -> Level -> Map Ident Level -> Map Ident Level
+introOne id lvl m = insertStringImpl stringCompare id lvl m
 
-intro :: forall f a. Foldable f => f Ident -> Level -> ConvertM a -> ConvertM a
-intro ident lvl f env = f
-  ( env
-      { currentLevel = env.currentLevel + 1
-      , toLevel = foldr (\id m -> insertStringImpl stringCompare id lvl m) env.toLevel ident
-      }
-  )
+introMany :: Array Ident -> Level -> Map Ident Level -> Map Ident Level
+introMany idents lvl m0 = foldl (\m id -> insertStringImpl stringCompare id lvl m) m0 idents
 
-currentLevel :: ConvertM Level
-currentLevel env = Level env.currentLevel
+toBackendExpr :: Ctx -> ConvertEnv -> Int -> Map Ident Level -> Expr Ann -> BackendExpr
+toBackendExpr ctx env curLvl toLvl expr = toBackendExprWithType ctx env curLvl toLvl Nothing expr
 
-toBackendExpr :: Expr Ann -> ConvertM BackendExpr
-toBackendExpr expr = toBackendExprWithType Nothing expr
-
-toBackendExprWithType :: Maybe ExprType -> Expr Ann -> ConvertM BackendExpr
-toBackendExprWithType mbTy expr = do
-  backendExpr <- go expr
-  pure case
-    case annotationType of
+toBackendExprWithType :: Ctx -> ConvertEnv -> Int -> Map Ident Level -> Maybe ExprType -> Expr Ann -> BackendExpr
+toBackendExprWithType ctx env curLvl toLvl mbTy expr =
+  let
+    backendExpr = go expr
+    finalTy = case annotationType of
       Just t -> Just t
       Nothing -> case mbTy of
         Just t -> Just t
         Nothing -> inferExprType expr
-    of
-    Just t -> ExprSyntax (analysisOf backendExpr) (Typed t backendExpr)
-    Nothing -> backendExpr
+  in
+    case finalTy of
+      Just t -> ExprSyntax (analysisOf backendExpr) (Typed t backendExpr)
+      Nothing -> backendExpr
   where
-  -- Synthetic dictionary applications can retain the head's constrained
-  -- annotation in TAST. The supplied dictionary consumes exactly one
-  -- constraint; reattaching the head type would recreate a function value.
   annotationType = case expr of
     ExprApp (Ann { meta: Just IsSyntheticApp, type: Just ty }) head _
       | Ann { type: Just headTy } <- exprAnn head
@@ -1151,142 +1158,174 @@ toBackendExprWithType mbTy expr = do
     _ -> case exprAnn expr of
       Ann ann -> ann.type
 
-  -- The TAST fork records value-level instantiations as compiler-injected
-  -- VisibleTypeApp nodes, including on newtype and class dictionary
-  -- constructors. Stock CoreFn applies such constructors directly, so the
-  -- newtype erasure below must look through the wrappers.
   stripTypeApps = case _ of
     ExprTypeApp _ inner _ -> stripTypeApps inner
     inner -> inner
 
   go = case _ of
-    ExprVar _ qi -> do
-      { currentModule, toLevel } <- ask
+    ExprVar _ qi ->
       case qi of
-        Qualified Nothing ident | Just lvl <- lookupStringImpl stringCompare ident toLevel ->
-          buildM (Local (Just ident) lvl)
-        Qualified (Just mn) ident | mn == currentModule, Just lvl <- lookupStringImpl stringCompare ident toLevel ->
-          buildM (Local (Just ident) lvl)
+        Qualified Nothing ident | Just lvl <- lookupStringImpl stringCompare ident toLvl ->
+          build ctx (Local (Just ident) lvl)
+        Qualified (Just mn) ident | mn == env.currentModule, Just lvl <- lookupStringImpl stringCompare ident toLvl ->
+          build ctx (Local (Just ident) lvl)
         Qualified (Just (ModuleName "Prim")) (Ident "undefined") ->
-          buildM PrimUndefined
+          build ctx PrimUndefined
         Qualified Nothing ident ->
-          buildM (Var (Qualified (Just currentModule) ident))
+          build ctx (Var (Qualified (Just env.currentModule) ident))
         _ ->
-          buildM (Var qi)
-    ExprLit (Ann { type: mbLitTy }) (LitRecord props) -> do
+          build ctx (Var qi)
+    ExprLit (Ann { type: mbLitTy }) (LitRecord props) ->
       let
         rowFields = case mbLitTy of
           Just (Record (Row fields _)) -> Map.fromFoldable fields
           Just (ForAll _ (Record (Row fields _))) -> Map.fromFoldable fields
           _ -> Map.empty
-        convertProp (Prop k v) = do
-          v' <- toBackendExpr v
-          pure $ Prop k case Map.lookup k rowFields of
+        convertProp (Prop k v) =
+          let v' = toBackendExpr ctx env curLvl toLvl v
+          in Prop k case Map.lookup k rowFields of
             Just fieldTy@(ForAll _ _) -> case v' of
               ExprSyntax _ (Typed (ForAll _ _) _) -> v'
               ExprSyntax a (Typed _ inner) -> ExprSyntax a (Typed fieldTy inner)
               _ -> ExprSyntax (analysisOf v') (Typed fieldTy v')
             _ -> v'
-      buildM <<< Lit <<< LitRecord =<< traverse convertProp props
+      in
+        build ctx (Lit (LitRecord (map convertProp props)))
     ExprLit _ lit ->
-      buildM <<< Lit =<< traverse toBackendExpr lit
-    ExprConstructor _ ty name fields -> do
-      { dataTypes } <- ask
       let
-        ct = case lookupStringImpl stringCompare ty dataTypes of
+        lit' = case lit of
+          LitInt n -> LitInt n
+          LitNumber n -> LitNumber n
+          LitString s -> LitString s
+          LitChar c -> LitChar c
+          LitBoolean b -> LitBoolean b
+          LitArray xs -> LitArray (map (toBackendExpr ctx env curLvl toLvl) xs)
+          LitRecord ps -> LitRecord (map (\(Prop k v) -> Prop k (toBackendExpr ctx env curLvl toLvl v)) ps)
+      in
+        build ctx (Lit lit')
+    ExprConstructor _ ty name fields ->
+      let
+        ct = case lookupStringImpl stringCompare ty env.dataTypes of
           Just { constructors } | Map.size constructors == 1 -> ProductType
           _ -> SumType
-      buildM (CtorDef ct ty name fields)
+      in
+        build ctx (CtorDef ct ty name fields)
     ExprAccessor _ a field ->
-      buildM <<< flip Accessor (GetProp field) =<< toBackendExpr a
+      build ctx (Accessor (toBackendExpr ctx env curLvl toLvl a) (GetProp field))
     ExprUpdate _ a bs ->
-      join $ (\x y -> buildM (Update x y))
-        <$> toBackendExpr a
-        <*> traverse (traverse toBackendExpr) bs
-    ExprAbs _ arg body -> do
-      lvl <- currentLevel
-      case dictionaryAlias arg body of
-        Just (Tuple innerArg innerBody) ->
-          make $ Abs (NonEmptyArray.singleton (Tuple (Just arg) lvl))
-            (intro [ arg ] lvl (makeLet (Just innerArg) (make $ Local (Just arg) lvl) \_ -> toBackendExpr innerBody))
-        Nothing ->
-          make $ Abs (NonEmptyArray.singleton (Tuple (Just arg) lvl)) (intro [ arg ] lvl (toBackendExpr body))
+      build ctx (Update (toBackendExpr ctx env curLvl toLvl a) (map (\(Prop k v) -> Prop k (toBackendExpr ctx env curLvl toLvl v)) bs))
+    ExprAbs _ arg body ->
+      let
+        lvl = Level curLvl
+        curLvl1 = curLvl + 1
+        toLvl1 = introOne arg lvl toLvl
+      in
+        case dictionaryAlias arg body of
+          Just (Tuple innerArg innerBody) ->
+            let
+              lvl2 = Level curLvl1
+              curLvl2 = curLvl1 + 1
+              toLvl2 = introOne innerArg lvl2 toLvl1
+              inner = build ctx (Let (Just innerArg) lvl2 (build ctx (Local (Just arg) lvl)) (toBackendExpr ctx env curLvl2 toLvl2 innerBody))
+            in
+              build ctx (Abs (NonEmptyArray.singleton (Tuple (Just arg) lvl)) inner)
+          Nothing ->
+            build ctx (Abs (NonEmptyArray.singleton (Tuple (Just arg) lvl)) (toBackendExpr ctx env curLvl1 toLvl1 body))
     ExprApp _ a b
-      | ExprVar (Ann { meta: Just IsNewtype }) id <- stripTypeApps a -> do
-          toBackendExpr b
+      | ExprVar (Ann { meta: Just IsNewtype }) _ <- stripTypeApps a ->
+          toBackendExpr ctx env curLvl toLvl b
       | otherwise ->
-          make $ App (toBackendExpr a) (NonEmptyArray.singleton (toBackendExpr b))
+          build ctx (App (toBackendExpr ctx env curLvl toLvl a) (NonEmptyArray.singleton (toBackendExpr ctx env curLvl toLvl b)))
     ExprLet _ binds body ->
-      foldr goBind (toBackendExpr body) binds
+      goBinds 0 curLvl toLvl
       where
-      goBind bind' next = case bind' of
-        NonRec (Binding (Ann ann) ident exprBody) ->
-          makeLet (Just ident) (toBackendExprWithType ann.type exprBody) \_ -> next
-        Rec bindings | Just bindings' <- NonEmptyArray.fromArray bindings -> do
-          lvl <- currentLevel
-          let idents = (\(Binding _ ident _) -> ident) <$> bindings'
-          join $ (\x y -> buildM (LetRec lvl x y))
-            <$> intro idents lvl (traverse toBackendBinding bindings')
-            <*> intro idents lvl next
-        Rec _ ->
-          unsafeCrashWith "CoreFn empty Rec binding group"
-    ExprTypeApp _ expr' ty -> do
-      expr'' <- toBackendExpr expr'
-      buildM $ Syn.TypeApp expr'' ty
+      nBinds = Array.length binds
+      goBinds i cLvl tLvl
+        | i >= nBinds = toBackendExpr ctx env cLvl tLvl body
+        | otherwise = case Array.index binds i of
+            Nothing -> toBackendExpr ctx env cLvl tLvl body
+            Just (NonRec (Binding (Ann ann) ident exprBody)) ->
+              let
+                lvl = Level cLvl
+                rhs = toBackendExprWithType ctx env cLvl tLvl ann.type exprBody
+                next = goBinds (i + 1) (cLvl + 1) (introOne ident lvl tLvl)
+              in
+                build ctx (Let (Just ident) lvl rhs next)
+            Just (Rec bindings) -> case NonEmptyArray.fromArray bindings of
+              Just bindings' ->
+                let
+                  lvl = Level cLvl
+                  idents = map (\(Binding _ ident _) -> ident) (NonEmptyArray.toArray bindings')
+                  cLvl1 = cLvl + 1
+                  tLvl1 = introMany idents lvl tLvl
+                  converted = map (\(Binding (Ann ann) ident e) -> Tuple ident (toBackendExprWithType ctx env cLvl1 tLvl1 ann.type e)) bindings'
+                  next = goBinds (i + 1) cLvl1 tLvl1
+                in
+                  build ctx (LetRec lvl converted next)
+              Nothing ->
+                unsafeCrashWith "CoreFn empty Rec binding group"
+    ExprTypeApp _ expr' ty ->
+      build ctx (Syn.TypeApp (toBackendExpr ctx env curLvl toLvl expr') ty)
     ExprCase _ exprs alts ->
       let
         firstBinders = case Array.head alts of
           Just (CaseAlternative binders _) -> binders
           Nothing -> []
+        nExprs = Array.length exprs
+        bindHeads i cLvl tLvl idents
+          | i >= nExprs = toInitialCaseRows cLvl tLvl idents alts
+          | otherwise = case Array.index exprs i of
+              Nothing -> toInitialCaseRows cLvl tLvl idents alts
+              Just altExpr ->
+                let
+                  altTy = case Array.index firstBinders i of
+                    Just binder -> let Ann bAnn = binderAnn binder in bAnn.type
+                    Nothing -> Nothing
+                  lvl = Level cLvl
+                  rhs = toBackendExprWithType ctx env cLvl tLvl altTy altExpr
+                in
+                  build ctx (Let Nothing lvl rhs (bindHeads (i + 1) (cLvl + 1) tLvl (Array.snoc idents lvl)))
       in
-        foldr
-          ( \(Tuple i altExpr) next idents ->
-              let
-                altTy = case Array.index firstBinders i of
-                  Just binder -> let Ann bAnn = binderAnn binder in bAnn.type
-                  Nothing -> Nothing
-              in
-                makeLet Nothing (toBackendExprWithType altTy altExpr) \tmp ->
-                  next (Array.snoc idents tmp)
-          )
-          ( \idents ->
-              toInitialCaseRows idents alts \caseRows ->
-                buildCaseTreeFromRows caseRows
-          )
-          (Array.mapWithIndex Tuple exprs)
-          []
+        bindHeads 0 curLvl toLvl []
     where
-    toInitialCaseRows :: Array Level -> Array (CaseAlternative Ann) -> (Array CaseRow -> ConvertM BackendExpr) -> ConvertM BackendExpr
-    toInitialCaseRows idents alts useCaseRowsCb =
-      foldr
-        ( \(CaseAlternative bs g) mainCb caseRows -> do
-            patterns <- Array.zipWithA (\ident b -> { column: ident, pattern: _ } <$> binderToPattern b) idents bs
-            let
-              args = Array.sort $ foldMap patternVars patterns
-              buildCaseRow guardFn = { patterns, guardFn, vars: SemigroupMap Map.empty }
-
-            case g of
-              Unconditional e ->
-                makeLet Nothing (makeUncurriedAbs args (\_ -> toBackendExpr e)) \tmp ->
-                  mainCb $ Array.snoc caseRows $ buildCaseRow $ UnconditionalFn tmp
-              Guarded gs ->
-                foldr
-                  ( \(Guard pred body) cb xs ->
-                      makeLet Nothing (makeUncurriedAbs args (\_ -> toBackendExpr body)) \tmp ->
-                        cb $ Array.snoc xs (Tuple pred tmp)
-                  )
-                  ( \xs ->
-                      case NonEmptyArray.fromArray xs of
-                        Nothing -> unsafeCrashWith "CoreFn empty Guarded"
-                        Just xs' ->
-                          mainCb $ Array.snoc caseRows $ buildCaseRow $ GuardedFn xs'
-                  )
-                  gs
-                  []
-        )
-        useCaseRowsCb
-        alts
-        []
+    toInitialCaseRows :: Int -> Map Ident Level -> Array Level -> Array (CaseAlternative Ann) -> BackendExpr
+    toInitialCaseRows cLvl0 tLvl0 idents alts = goAlts 0 cLvl0 []
+      where
+      nAlts = Array.length alts
+      goAlts i cLvl caseRows
+        | i >= nAlts = buildCaseTreeFromRows ctx env cLvl tLvl0 caseRows
+        | otherwise = case Array.index alts i of
+            Nothing -> buildCaseTreeFromRows ctx env cLvl tLvl0 caseRows
+            Just (CaseAlternative bs g) ->
+              let
+                patterns = Array.zipWith (\ident b -> { column: ident, pattern: binderToPattern b }) idents bs
+                args = Array.sort $ foldMap patternVars patterns
+                buildCaseRow guardFn = { patterns, guardFn, vars: SemigroupMap Map.empty }
+              in
+                case g of
+                  Unconditional e ->
+                    let
+                      tmp = Level cLvl
+                      fnExpr = makeUncurriedAbsDirect ctx env cLvl tLvl0 args e
+                    in
+                      build ctx (Let Nothing tmp fnExpr (goAlts (i + 1) (cLvl + 1) (Array.snoc caseRows (buildCaseRow (UnconditionalFn tmp)))))
+                  Guarded gs ->
+                    let
+                      nGs = Array.length gs
+                      goGs j cL xs
+                        | j >= nGs = case NonEmptyArray.fromArray xs of
+                            Nothing -> unsafeCrashWith "CoreFn empty Guarded"
+                            Just xs' -> goAlts (i + 1) cL (Array.snoc caseRows (buildCaseRow (GuardedFn xs')))
+                        | otherwise = case Array.index gs j of
+                            Nothing -> goGs nGs cL xs
+                            Just (Guard pred body) ->
+                              let
+                                tmp = Level cL
+                                fnExpr = makeUncurriedAbsDirect ctx env cL tLvl0 args body
+                              in
+                                build ctx (Let Nothing tmp fnExpr (goGs (j + 1) (cL + 1) (Array.snoc xs (Tuple pred tmp))))
+                    in
+                      goGs 0 cLvl []
 
 data CaseRowGuardedExpr
   = UnconditionalFn Level
@@ -1339,13 +1378,13 @@ data PatternCase
 derive instance Eq PatternCase
 derive instance Ord PatternCase
 
-binderToPattern :: Binder Ann -> ConvertM Pattern
+binderToPattern :: Binder Ann -> Pattern
 binderToPattern = case _ of
   BinderNull _ -> primitivePattern PatWild
   BinderVar _ var ->
-    pure $ Pattern { vars: Set.singleton var, patternCase: PatWild, subterms: [] }
+    Pattern { vars: Set.singleton var, patternCase: PatWild, subterms: [] }
   BinderNamed _ var next ->
-    map (over Pattern \r -> r { vars = Set.insert var r.vars }) $ binderToPattern next
+    over Pattern (\r -> r { vars = Set.insert var r.vars }) (binderToPattern next)
   BinderLit _ lit -> case lit of
     LitInt a -> primitivePattern $ PatInt a
     LitNumber a -> primitivePattern $ PatNumber a
@@ -1359,9 +1398,6 @@ binderToPattern = case _ of
         (\idx _ -> GetIndex idx)
         identity
     LitRecord fields ->
-      -- We cannot safely expand the fields here because the number of columns
-      -- would change. So, any later rows' `BinderNull` or `BinderVar` would not similarly be expanded.
-      -- Moreover, we still need to add missing fields and then sort them.
       ctorPattern
         (PatRecord $ map propKey fields)
         fields
@@ -1370,18 +1406,16 @@ binderToPattern = case _ of
   BinderConstructor (Ann { meta }) tyName ctorName args -> case meta of
     Just IsNewtype
       | [ arg ] <- args ->
-          -- We can safely expand the subterm here because the number of columns
-          -- remains the same here.
           binderToPattern arg
       | otherwise ->
           unsafeCrashWith "Newtype binder didn't wrap 1 arg"
-    Just (IsConstructor ProductType _) -> do
+    Just (IsConstructor ProductType _) ->
       ctorPattern
         (PatProduct tyName ctorName)
         args
         (\idx _ -> GetCtorField ctorName ProductType (unQualified tyName) (unQualified ctorName) ("value" <> show idx) idx)
         identity
-    Just (IsConstructor SumType _) -> do
+    Just (IsConstructor SumType _) ->
       ctorPattern
         (PatSum tyName ctorName)
         args
@@ -1390,8 +1424,8 @@ binderToPattern = case _ of
     _ ->
       unsafeCrashWith "binderToPattern - invalid meta"
   where
-  primitivePattern :: PatternCase -> ConvertM Pattern
-  primitivePattern patternCase = pure $ Pattern { vars: Set.empty, patternCase, subterms: [] }
+  primitivePattern :: PatternCase -> Pattern
+  primitivePattern patternCase = Pattern { vars: Set.empty, patternCase, subterms: [] }
 
   ctorPattern
     :: forall a
@@ -1399,17 +1433,13 @@ binderToPattern = case _ of
     -> Array a
     -> (Int -> a -> BackendAccessor)
     -> (a -> Binder Ann)
-    -> ConvertM Pattern
-  ctorPattern patternCase args buildAccessor toBinder = ado
-    subterms <- forWithIndex args \idx nextArg -> ado
-      pattern <- binderToPattern $ toBinder nextArg
-      in { accessor: buildAccessor idx nextArg, pattern }
-    in
-      Pattern
-        { vars: Set.empty
-        , patternCase
-        , subterms
-        }
+    -> Pattern
+  ctorPattern patternCase args buildAccessor toBinder =
+    Pattern
+      { vars: Set.empty
+      , patternCase
+      , subterms: Array.mapWithIndex (\idx nextArg -> { accessor: buildAccessor idx nextArg, pattern: binderToPattern (toBinder nextArg) }) args
+      }
 
 patternVars :: forall r. { pattern :: Pattern | r } -> Array Ident
 patternVars { pattern: Pattern { vars, subterms } } =
@@ -1425,23 +1455,23 @@ patternPatCase { pattern: Pattern r } = r.patternCase
 patternSubterms :: forall r. { pattern :: Pattern | r } -> Array SubPattern
 patternSubterms { pattern: Pattern r } = r.subterms
 
-buildCaseTreeFromRows :: Array CaseRow -> ConvertM BackendExpr
-buildCaseTreeFromRows denormalizedRows = case NonEmptyArray.fromArray $ normalizeCaseRows denormalizedRows of
+buildCaseTreeFromRows :: Ctx -> ConvertEnv -> Int -> Map Ident Level -> Array CaseRow -> BackendExpr
+buildCaseTreeFromRows ctx env curLvl toLvl denormalizedRows = case NonEmptyArray.fromArray $ normalizeCaseRows denormalizedRows of
   Nothing ->
-    patternFail
-  Just rows -> do
+    build ctx (Fail "Failed pattern match")
+  Just rows ->
     let
       { head: row0, tail } = NonEmptyArray.uncons rows
       row0NonPatWildPatterns =
         NonEmptyArray.fromArray
           $ foldlWithIndex (\idx acc p -> if patternPatCase p /= PatWild then Array.snoc acc (Tuple idx p) else acc) []
           $ row0.patterns
-
-    case row0NonPatWildPatterns of
-      Nothing ->
-        buildCaseLeaf row0 tail
-      Just neaRow0Patterns ->
-        buildCasePattern (chooseNextPattern neaRow0Patterns tail) $ NonEmptyArray.toArray rows
+    in
+      case row0NonPatWildPatterns of
+        Nothing ->
+          buildCaseLeaf ctx env curLvl toLvl row0 tail
+        Just neaRow0Patterns ->
+          buildCasePattern ctx env curLvl toLvl (chooseNextPattern neaRow0Patterns tail) (NonEmptyArray.toArray rows)
 
 normalizeCaseRows :: Array CaseRow -> Array CaseRow
 normalizeCaseRows = normalizeProps =<< columnProps
@@ -1482,39 +1512,36 @@ normalizeCaseRows = normalizeProps =<< columnProps
         pat { pattern = over Pattern (_ { patternCase = PatRecord allFields, subterms = allSubterms }) pat.pattern }
       _ -> pat
 
-buildCaseLeaf :: CaseRow -> Array CaseRow -> ConvertM BackendExpr
-buildCaseLeaf row0 tailRows = do
+buildCaseLeaf :: Ctx -> ConvertEnv -> Int -> Map Ident Level -> CaseRow -> Array CaseRow -> BackendExpr
+buildCaseLeaf ctx env curLvl toLvl row0 tailRows =
   let
     orderedArgs =
       Map.toUnfoldable
         $ (coerce :: forall k v. SemigroupMap k (First v) -> Map k v)
         $ row0.vars <> foldMap toCaseRowVars row0.patterns
     callFn fn args =
-      make $ UncurriedApp (make $ Local Nothing fn) (map (\(Tuple i l) -> make $ Local (Just i) l) args)
-
-  case row0.guardFn of
-    UnconditionalFn fn ->
-      callFn fn orderedArgs
-    GuardedFn gs ->
-      -- Note: `orderedArgs` are the references introduced by the binders for this row
-      -- that have already been let-bound, but not using their source-code name.
-      -- The output of the predicates below will be nonsensical unless these references
-      -- are let-bound again with their source-code name.
-      -- Duplicate let-bound variables will be inlined to at most one let-bound
-      -- variable by the inliner (if they aren't eliminated altogether).
-      foldr
-        ( \(Tuple i l) cb args ->
-            makeLet (Just i) (make $ Local Nothing l) \tmp ->
-              cb $ Array.snoc args (Tuple i tmp)
-        )
-        ( \args -> do
-            pairs <- for gs \(Tuple pred bodyFn) ->
-              Pair <$> toBackendExpr pred <*> callFn bodyFn args
-            fallback <- buildCaseTreeFromRows tailRows
-            buildM $ Branch pairs fallback
-        )
-        orderedArgs
-        []
+      build ctx (UncurriedApp (build ctx (Local Nothing fn)) (map (\(Tuple i l) -> build ctx (Local (Just i) l)) args))
+  in
+    case row0.guardFn of
+      UnconditionalFn fn ->
+        callFn fn orderedArgs
+      GuardedFn gs ->
+        let
+          nArgs = Array.length orderedArgs
+          bindArgs i cLvl tLvl args
+            | i >= nArgs =
+                let
+                  pairs = map (\(Tuple pred bodyFn) -> Pair (toBackendExpr ctx env cLvl tLvl pred) (callFn bodyFn args)) gs
+                  fallback = buildCaseTreeFromRows ctx env cLvl tLvl tailRows
+                in
+                  build ctx (Branch pairs fallback)
+            | otherwise = case Array.index orderedArgs i of
+                Nothing -> bindArgs nArgs cLvl tLvl args
+                Just (Tuple id l) ->
+                  let tmp = Level cLvl
+                  in build ctx (Let (Just id) tmp (build ctx (Local Nothing l)) (bindArgs (i + 1) (cLvl + 1) (introOne id tmp tLvl) (Array.snoc args (Tuple id tmp))))
+        in
+          bindArgs 0 curLvl toLvl []
 
 chooseNextPattern :: forall r. NonEmptyArray (Tuple Int TopPattern) -> Array { patterns :: Array TopPattern | r } -> TopPattern
 chooseNextPattern row0Patterns tailRows =
@@ -1566,91 +1593,70 @@ chooseNextPattern row0Patterns tailRows =
     PatProduct _ _ -> Just next
     _ -> Nothing
 
-buildCasePattern :: TopPattern -> Array CaseRow -> ConvertM BackendExpr
-buildCasePattern chosenColumn rows = case patternPatCase chosenColumn of
+buildCasePattern :: Ctx -> ConvertEnv -> Int -> Map Ident Level -> TopPattern -> Array CaseRow -> BackendExpr
+buildCasePattern ctx env curLvl toLvl chosenColumn rows = case patternPatCase chosenColumn of
   PatWild ->
     unsafeCrashWith "Impossible: chosen column cannot be wild pattern"
   PatRecord _ ->
-    expandSubterms
+    expandSubterms unit
   PatProduct _ _ ->
-    expandSubterms
+    expandSubterms unit
   PatSum _ a ->
-    buildCaseBranch (guardTag a)
+    buildCaseBranch (\lhs -> PrimOp (Op1 (OpIsTag a) lhs))
   PatArray a ->
-    buildCaseBranch (guardArrayLength a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpIntOrd OpEq) (build ctx (PrimOp (Op1 OpArrayLength lhs))) (build ctx (Lit (LitInt a)))))
   PatInt a ->
-    buildCaseBranch (guardInt a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpIntOrd OpEq) lhs (build ctx (Lit (LitInt a)))))
   PatNumber a ->
-    buildCaseBranch (guardNumber a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpNumberOrd OpEq) lhs (build ctx (Lit (LitNumber a)))))
   PatString a ->
-    buildCaseBranch (guardString a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpStringOrd OpEq) lhs (build ctx (Lit (LitString a)))))
   PatChar a ->
-    buildCaseBranch (guardChar a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpCharOrd OpEq) lhs (build ctx (Lit (LitChar a)))))
   PatBoolean a ->
-    buildCaseBranch (guardBoolean a)
+    buildCaseBranch (\lhs -> PrimOp (Op2 (OpBooleanOrd OpEq) lhs (build ctx (Lit (LitBoolean a)))))
   where
-  -- There's no guard to make here. We just expose all subterms as patterns in the following expressions.
-  expandSubterms :: ConvertM BackendExpr
-  expandSubterms = do
-    let { rowsWithMatch } = decompose chosenColumn rows
-    foldr
-      letBindSubterm
-      ( \idents ->
-          buildCaseTreeFromRows $ rebuildCaseRow idents rowsWithMatch
-      )
-      (patternSubterms chosenColumn)
-      []
+  subterms = patternSubterms chosenColumn
+  nSub = Array.length subterms
 
-  buildCaseBranch
-    :: (ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr))
-    -> ConvertM BackendExpr
-  buildCaseBranch guardExpr = do
+  bindSubterms :: Array DecomposedCaseRow -> Int -> Int -> Array Level -> BackendExpr
+  bindSubterms rowsWithMatch i cLvl idents
+    | i >= nSub = buildCaseTreeFromRows ctx env cLvl toLvl (rebuildCaseRow idents rowsWithMatch)
+    | otherwise = case Array.index subterms i of
+        Nothing -> buildCaseTreeFromRows ctx env cLvl toLvl (rebuildCaseRow idents rowsWithMatch)
+        Just { accessor } ->
+          let
+            tmp = Level cLvl
+            accExpr = build ctx (Accessor (build ctx (Local Nothing chosenColumn.column)) accessor)
+          in
+            build ctx (Let Nothing tmp accExpr (bindSubterms rowsWithMatch (i + 1) (cLvl + 1) (Array.snoc idents tmp)))
+
+  expandSubterms :: Unit -> BackendExpr
+  expandSubterms _ =
+    let { rowsWithMatch } = decompose chosenColumn rows
+    in bindSubterms rowsWithMatch 0 curLvl []
+
+  buildCaseBranch :: (BackendExpr -> BackendSyntax BackendExpr) -> BackendExpr
+  buildCaseBranch guardExpr =
     let
       { rowsWithMatch, rowsNoMatch } = decompose chosenColumn rows
-      exprOnPatternMiss = buildCaseTreeFromRows rowsNoMatch
-      exprOnPatternMatch = foldr
-        letBindSubterm
-        ( \idents ->
-            buildCaseTreeFromRows $ rebuildCaseRow idents rowsWithMatch
-        )
-        (patternSubterms chosenColumn)
-        []
-    makeGuard chosenColumn.column guardExpr exprOnPatternMatch exprOnPatternMiss
+      exprOnPatternMiss = buildCaseTreeFromRows ctx env curLvl toLvl rowsNoMatch
+      exprOnPatternMatch = bindSubterms rowsWithMatch 0 curLvl []
+      cond = build ctx (guardExpr (build ctx (Local Nothing chosenColumn.column)))
+    in
+      build ctx (Branch (NonEmptyArray.singleton (Pair cond exprOnPatternMatch)) exprOnPatternMiss)
 
-  letBindSubterm
-    :: SubPattern
-    -> (Array Level -> ConvertM BackendExpr)
-    -> Array Level
-    -> ConvertM BackendExpr
-  letBindSubterm { accessor } nextCb idents = do
-    let parentExpr = make $ Local Nothing chosenColumn.column
-    makeLet Nothing (make $ Accessor parentExpr accessor) \tmp ->
-      nextCb $ Array.snoc idents tmp
-
-  -- | Rebuilds the case row by doing two things:
-  -- | 1. replacing the matched pattern with its subterm patterns
-  -- | 2. adding the `vars` exposed by this case row's corresponding binder to the case row's `vars`
   rebuildCaseRow :: Array Level -> Array DecomposedCaseRow -> Array CaseRow
-  rebuildCaseRow idents = map \row@{ guardFn, nonMatchesBefore, match, nonMatchesAfter } -> do
+  rebuildCaseRow idents = map \row@{ guardFn, nonMatchesBefore, match, nonMatchesAfter } ->
     let
       subtermPatterns = case patternPatCase match of
-        PatWild -> inlineWildSubterms
-        _ -> Array.zipWith convertSubtermToPattern idents $ patternSubterms match
-    { guardFn
-    , vars: row.vars <> toCaseRowVars match
-    , patterns: nonMatchesBefore <> subtermPatterns <> nonMatchesAfter
-    }
-    where
-    convertSubtermToPattern :: Level -> SubPattern -> TopPattern
-    convertSubtermToPattern column { pattern } = { column, pattern }
-
-    inlineWildSubterms = idents <#> \column -> { column, pattern: Pattern { vars: Set.empty, patternCase: PatWild, subterms: [] } }
-
--- | Determines whether a case row's patterns had a match or not.
-type DecomposeResult a =
-  { nonMatchesBefore :: Array a
-  , match :: Maybe { match :: a, nonMatchesAfter :: Array a }
-  }
+        PatWild -> map (\column -> { column, pattern: Pattern { vars: Set.empty, patternCase: PatWild, subterms: [] } }) idents
+        _ -> Array.zipWith (\column { pattern } -> { column, pattern }) idents (patternSubterms match)
+    in
+      { guardFn
+      , vars: row.vars <> toCaseRowVars match
+      , patterns: nonMatchesBefore <> subtermPatterns <> nonMatchesAfter
+      }
 
 -- | A variant of CaseRow where the `patterns` array
 -- | has been decomposed into three parts:
@@ -1666,108 +1672,63 @@ type DecomposedCaseRow =
   }
 
 decompose :: TopPattern -> Array CaseRow -> { rowsWithMatch :: Array DecomposedCaseRow, rowsNoMatch :: Array CaseRow }
-decompose chosenColumn = foldMap \row ->
-  case NonEmptyArray.fromArray row.patterns of
-    Nothing -> unsafeCrashWith "decompose - nextRow.patterns cannot be empty since the first row contains at least one `PatCtor` patternCase"
-    Just neaNextRowPatterns -> do
-      let result@{ nonMatchesBefore } = foldl1Array (\l -> mergeResults l <<< checkMatch) checkMatch neaNextRowPatterns
-      case result.match of
-        Just { match, nonMatchesAfter } ->
-          { rowsWithMatch: [ { guardFn: row.guardFn, vars: row.vars, nonMatchesBefore, match, nonMatchesAfter } ]
-          , rowsNoMatch: if patternPatCase match == PatWild then [ row ] else []
-          }
-        Nothing ->
-          { rowsWithMatch: []
-          , rowsNoMatch: [ row ]
-          }
+decompose chosenColumn rows = go 0 [] []
   where
-  checkMatch :: TopPattern -> DecomposeResult TopPattern
-  checkMatch p
-    | p.column == chosenColumn.column
-    , patternPatCase p == PatWild || on eq patternPatCase chosenColumn p =
-        { nonMatchesBefore: []
-        , match: Just
-            { match: p
-            , nonMatchesAfter: []
-            }
-        }
-    | otherwise =
-        { nonMatchesBefore: [ p ], match: Nothing }
+  nRows = Array.length rows
+  chosenCol = chosenColumn.column
+  chosenCase = patternPatCase chosenColumn
 
-  mergeResults
-    :: forall a
-     . DecomposeResult a
-    -> DecomposeResult a
-    -> DecomposeResult a
-  mergeResults l r = case l.match, r.match of
-    Just _, Just _ -> unsafeCrashWith "mergeResults - impossible: cannot match the same column twice in the same row"
-    Nothing, Nothing -> r { nonMatchesBefore = l.nonMatchesBefore <> r.nonMatchesBefore }
-    Nothing, Just _ -> r { nonMatchesBefore = l.nonMatchesBefore <> r.nonMatchesBefore }
-    Just lMatch, Nothing -> l { match = Just $ lMatch { nonMatchesAfter = lMatch.nonMatchesAfter <> r.nonMatchesBefore } }
+  findMatchIdx :: Array TopPattern -> Int -> Int
+  findMatchIdx pats i = case Array.index pats i of
+    Nothing -> -1
+    Just p ->
+      if p.column == chosenCol && (patternPatCase p == PatWild || chosenCase == patternPatCase p) then i
+      else findMatchIdx pats (i + 1)
 
-patternFail :: ConvertM (BackendExpr)
-patternFail = make (Fail "Failed pattern match")
+  go i withMatch noMatch
+    | i >= nRows = { rowsWithMatch: withMatch, rowsNoMatch: noMatch }
+    | otherwise = case Array.index rows i of
+        Nothing -> { rowsWithMatch: withMatch, rowsNoMatch: noMatch }
+        Just row ->
+          let
+            pats = row.patterns
+            idx = findMatchIdx pats 0
+          in
+            if idx < 0 then
+              go (i + 1) withMatch (Array.snoc noMatch row)
+            else case Array.index pats idx of
+              Nothing -> go (i + 1) withMatch (Array.snoc noMatch row)
+              Just match ->
+                let
+                  decomposed =
+                    { guardFn: row.guardFn
+                    , vars: row.vars
+                    , nonMatchesBefore: Array.slice 0 idx pats
+                    , match
+                    , nonMatchesAfter: Array.slice (idx + 1) (Array.length pats) pats
+                    }
+                  noMatch' = if patternPatCase match == PatWild then Array.snoc noMatch row else noMatch
+                in
+                  go (i + 1) (Array.snoc withMatch decomposed) noMatch'
 
-makeLet :: Maybe Ident -> ConvertM BackendExpr -> (Level -> ConvertM BackendExpr) -> ConvertM BackendExpr
-makeLet id a k = do
-  lvl <- currentLevel
-  case id of
-    Nothing ->
-      make $ Let id lvl a (levelUp (k lvl))
-    Just ident ->
-      make $ Let id lvl a (intro [ ident ] lvl (k lvl))
-
-guardInt :: Int -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardInt n lhs = PrimOp (Op2 (OpIntOrd OpEq) lhs (make (Lit (LitInt n))))
-
-guardNumber :: Number -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardNumber n lhs = PrimOp (Op2 (OpNumberOrd OpEq) lhs (make (Lit (LitNumber n))))
-
-guardString :: String -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardString n lhs = PrimOp (Op2 (OpStringOrd OpEq) lhs (make (Lit (LitString n))))
-
-guardChar :: Char -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardChar n lhs = PrimOp (Op2 (OpCharOrd OpEq) lhs (make (Lit (LitChar n))))
-
-guardBoolean :: Boolean -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardBoolean n lhs = PrimOp (Op2 (OpBooleanOrd OpEq) lhs (make (Lit (LitBoolean n))))
-
-guardArrayLength :: Int -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardArrayLength n lhs = guardInt n (make (PrimOp (Op1 OpArrayLength lhs)))
-
-guardTag :: Qualified Ident -> ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr)
-guardTag n lhs = PrimOp (Op1 (OpIsTag n) lhs)
-
-makeGuard
-  :: Level
-  -> (ConvertM BackendExpr -> BackendSyntax (ConvertM BackendExpr))
-  -> ConvertM BackendExpr
-  -> ConvertM BackendExpr
-  -> ConvertM BackendExpr
-makeGuard lvl g inner def =
-  make $ Branch (NonEmptyArray.singleton (Pair (make (g (make (Local Nothing lvl)))) inner)) def
-
-makeUncurriedAbs
-  :: Array Ident
-  -> (Array (Tuple (Maybe Ident) Level) -> ConvertM BackendExpr)
-  -> ConvertM BackendExpr
-makeUncurriedAbs args cb =
-  foldr
-    ( \ident next tmps -> do
-        lvl <- currentLevel
-        intro [ ident ] lvl (next (Array.snoc tmps (Tuple (Just ident) lvl)))
-    )
-    ( \tmps ->
-        make $ UncurriedAbs tmps (cb tmps)
-    )
-    args
-    []
-
-make :: BackendSyntax (ConvertM BackendExpr) -> ConvertM BackendExpr
-make a = buildM =<< sequence a
-
-toBackendBinding :: Binding Ann -> ConvertM (Tuple Ident BackendExpr)
-toBackendBinding (Binding (Ann ann) ident expr) = Tuple ident <$> toBackendExprWithType ann.type expr
+makeUncurriedAbsDirect
+  :: Ctx
+  -> ConvertEnv
+  -> Int
+  -> Map Ident Level
+  -> Array Ident
+  -> Expr Ann
+  -> BackendExpr
+makeUncurriedAbsDirect ctx env cLvl0 tLvl0 args body = go 0 cLvl0 tLvl0 []
+  where
+  n = Array.length args
+  go i cLvl tLvl tmps
+    | i >= n = build ctx (UncurriedAbs tmps (toBackendExpr ctx env cLvl tLvl body))
+    | otherwise = case Array.index args i of
+        Nothing -> build ctx (UncurriedAbs tmps (toBackendExpr ctx env cLvl tLvl body))
+        Just ident ->
+          let lvl = Level cLvl
+          in go (i + 1) (cLvl + 1) (introOne ident lvl tLvl) (Array.snoc tmps (Tuple (Just ident) lvl))
 
 inferExprType :: Expr Ann -> Maybe ExprType
 inferExprType (ExprApp _ fn _) = case exprAnn fn of
