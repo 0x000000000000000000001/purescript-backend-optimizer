@@ -12,7 +12,13 @@ pub fn PureScript_Backend_Optimizer_Cache_beginPurmetaBuild() -> Value {
             .lock()
             .unwrap()
             .replace(std::collections::HashMap::new());
-        drop(old);
+        if let Some(m) = old {
+            if !m.is_empty() {
+                let _ = std::thread::Builder::new()
+                    .name("purmeta-drop".to_owned())
+                    .spawn(move || drop(m));
+            }
+        }
         Value::Unit
     })
 }
