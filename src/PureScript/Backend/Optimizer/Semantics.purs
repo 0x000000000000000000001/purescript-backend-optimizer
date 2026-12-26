@@ -3309,6 +3309,13 @@ shouldUnpackArray ident level binding body = do
     _ ->
       Nothing
 
+-- | Maximum extra duplicated AST nodes permitted when distributing a branch
+-- | whose multiple arms reach the same consumer arm (preventing exponential
+-- | O(k^n) blowup in chained Maybe/Either binds while keeping disjoint 1-to-1
+-- | fusion and tiny single-level fusion intact).
+maxDistBranchDuplication :: Int
+maxDistBranchDuplication = 32
+
 -- | Décide si une expression conditionnelle (case) doit être distribuée à travers son application.
 -- | Lorsque le corps est un `Let` dont la suite n'utilise pas la variable liée, distribue d'abord
 -- | la branche dans le seul consommateur immédiat afin d'éviter de dupliquer toute la suite et
@@ -3331,11 +3338,13 @@ shouldDistributeBranches ident level a body =
                     , BackendAnalysis sb <- analysisOf binding2
                     , sb.size <= 128
                     , Just (Usage usb) <- Map.lookup level sb.usages
-                    , usb.total == usb.access + usb.case ->
+                    , usb.total == usb.access + usb.case
+                    , withinBranchDistBudget level branches def binding2 ->
                         Just $ ExprRewrite (withRewrite analysis) $
                           RewriteDistBranchesLetBinding ident level branches def tys ident2 level2 binding2 rest
                   _
-                    | s2.size <= 128 ->
+                    | s2.size <= 128
+                    , withinBranchDistBudget level branches def body ->
                         Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesLet ident level branches def body
                     | otherwise ->
                         Nothing
@@ -3351,6 +3360,173 @@ shouldDistributeBranches ident level a body =
       ExprSyntax _ (Let ident2 level2 binding2 rest) ->
         Just { tys, ident2, level2, binding2, rest }
       _ -> Nothing
+
+-- | Estimate continuation duplication when pushing `consumer` (scrutinizing
+-- | `level`) to every non-`Fail` leaf of `Branch branches def`.
+-- | - Disjoint tag dispatch (`extraDup == 0`) always passes (0 duplication).
+-- | - Multi-arm duplication (`extraDup > 0`) is capped at
+-- |   `maxDistBranchDuplication` extra nodes, `expanded <= 128`, and forbids
+-- |   duplicating consumer arms that themselves contain nested `Branch`es.
+withinBranchDistBudget :: Level -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> BackendExpr -> Boolean
+withinBranchDistBudget level branches def consumer =
+  let
+    summary = collectBranchLeaves branches def
+  in
+    if summary.overflow || summary.totalLeaves <= 1 then
+      not summary.overflow
+    else
+      case untypedExpr consumer of
+        ExprSyntax _ (Branch cBranches cDef)
+          | NonEmptyArray.any (\(Pair cond _) -> isTagCheckOnLevel level cond) cBranches ->
+              evalTagConsumer summary cBranches cDef
+        _ ->
+          let
+            scSize = (unwrap (analysisOf consumer)).size
+            extraDup = (summary.totalLeaves - 1) * scSize
+            expanded = summary.totalLeaves * scSize
+          in
+            extraDup <= maxDistBranchDuplication && expanded <= 128
+  where
+  maxTrackedLeaves = 64
+
+  collectBranchLeaves bs d =
+    let
+      init = { totalLeaves: 0, ctorCounts: Map.empty, otherLeaves: 0, overflow: false }
+      afterBs = Foldable.foldl (\st (Pair _ arm) -> visitLeaf st arm) init bs
+    in
+      visitLeaf afterBs d
+
+  visitLeaf st expr
+    | st.overflow = st
+    | st.totalLeaves >= maxTrackedLeaves = st { overflow = true }
+    | otherwise = case expr of
+        ExprSyntax _ (Typed _ inner) -> visitLeaf st inner
+        ExprSyntax _ (Syn.TypeApp inner _) -> visitLeaf st inner
+        ExprSyntax _ (Let _ _ _ inner) -> visitLeaf st inner
+        ExprSyntax _ (LetRec _ _ inner) -> visitLeaf st inner
+        ExprSyntax _ (Branch bs d) ->
+          visitLeaf (Foldable.foldl (\acc (Pair _ arm) -> visitLeaf acc arm) st bs) d
+        ExprSyntax _ (Fail _) -> st
+        ExprSyntax _ (CtorSaturated qual _ _ _ _) ->
+          st
+            { totalLeaves = st.totalLeaves + 1
+            , ctorCounts = Map.alter
+                ( case _ of
+                    Nothing -> Just 1
+                    Just n -> Just (n + 1)
+                )
+                qual
+                st.ctorCounts
+            }
+        _ ->
+          st
+            { totalLeaves = st.totalLeaves + 1
+            , otherLeaves = st.otherLeaves + 1
+            }
+
+  matchExactIsTag lvl expr = case untypedExpr expr of
+    ExprSyntax _ (PrimOp (Op1 (OpIsTag tag) scrut))
+      | ExprSyntax _ (Local _ l) <- untypedExpr scrut
+      , l == lvl -> Just tag
+    _ -> Nothing
+
+  matchGuardedIsTag lvl expr = case untypedExpr expr of
+    ExprSyntax _ (PrimOp (Op2 OpBooleanAnd lhs _)) ->
+      matchExactIsTag lvl lhs
+    _ -> Nothing
+
+  isTagCheckOnLevel lvl expr =
+    not (isNothing (matchExactIsTag lvl expr)) || not (isNothing (matchGuardedIsTag lvl expr))
+
+  sumMapValues m = Foldable.foldl (+) 0 m
+
+  evalTagConsumer summary cBranches cDef =
+    let
+      init =
+        { remaining: summary.ctorCounts
+        , extraDup: 0
+        , expanded: 0
+        , dupNestedBranch: false
+        }
+      step st (Pair cond armBody) =
+        let
+          armSize = (unwrap (analysisOf armBody)).size
+        in
+          case matchExactIsTag level cond of
+            Just tag ->
+              let
+                kCtor = fromMaybe 0 (Map.lookup tag st.remaining)
+                k = kCtor + summary.otherLeaves
+              in
+                st
+                  { remaining = Map.delete tag st.remaining
+                  , extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
+                  , expanded = st.expanded + k * armSize
+                  , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                  }
+            Nothing ->
+              case matchGuardedIsTag level cond of
+                Just tag ->
+                  let
+                    kCtor = fromMaybe 0 (Map.lookup tag st.remaining)
+                    k = kCtor + summary.otherLeaves
+                  in
+                    st
+                      { extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
+                      , expanded = st.expanded + k * armSize
+                      , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                      }
+                Nothing ->
+                  let
+                    k = sumMapValues st.remaining + summary.otherLeaves
+                  in
+                    st
+                      { extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
+                      , expanded = st.expanded + k * armSize
+                      , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                      }
+      afterArms = Foldable.foldl step init cBranches
+      kDef = sumMapValues afterArms.remaining + summary.otherLeaves
+      defSize = (unwrap (analysisOf cDef)).size
+      totalExtra = afterArms.extraDup + (if kDef > 1 then (kDef - 1) * defSize else 0)
+      totalExpanded = afterArms.expanded + kDef * defSize
+      dupNested = afterArms.dupNestedBranch || (kDef > 1 && containsBranch cDef)
+    in
+      totalExtra == 0
+        || (not dupNested && totalExtra <= maxDistBranchDuplication && totalExpanded <= 128)
+
+  containsBranch = go
+    where
+    go = case _ of
+      ExprSyntax _ (Branch _ _) -> true
+      ExprSyntax _ (Typed _ inner) -> go inner
+      ExprSyntax _ (Syn.TypeApp inner _) -> go inner
+      ExprSyntax _ (Let _ _ a b) -> go a || go b
+      ExprSyntax _ (LetRec _ bs b) -> Foldable.any (go <<< snd) bs || go b
+      ExprSyntax _ (EffectBind _ _ a b) -> go a || go b
+      ExprSyntax _ (EffectDefer a) -> go a
+      ExprSyntax _ (EffectPure a) -> go a
+      ExprSyntax _ (App fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (UncurriedApp fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (UncurriedEffectApp fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (Accessor a _) -> go a
+      ExprSyntax _ (Update a ps) -> go a || Foldable.any (go <<< propValue) ps
+      ExprSyntax _ (CtorSaturated _ _ _ _ fs) -> Foldable.any (go <<< snd) fs
+      ExprSyntax _ (PrimOp op) -> Foldable.any go op
+      ExprSyntax _ (PrimEffect eff) -> Foldable.any go eff
+      ExprSyntax _ (Lit lit) -> Foldable.any go lit
+      ExprSyntax _ (Abs _ b) -> go b
+      ExprSyntax _ (UncurriedAbs _ b) -> go b
+      ExprSyntax _ (UncurriedEffectAbs _ b) -> go b
+      ExprSyntax _ _ -> false
+      ExprRewrite _ rw -> case rw of
+        RewriteInline _ _ a b -> go a || go b
+        RewriteUncurry _ _ _ a b -> go a || go b
+        RewriteStop _ -> false
+        RewriteUnpackOp _ _ _ b -> go b
+        RewriteDistBranchesLet _ _ _ _ _ -> true
+        RewriteDistBranchesLetBinding _ _ _ _ _ _ _ _ _ -> true
+        RewriteDistBranchesOp _ _ _ -> true
 
 -- | Distribue les applications régulières sur les branches d'une conditionnelle.
 shouldDistributeBranchApps :: BackendAnalysis -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> NonEmptyArray BackendExpr -> Maybe BackendExpr
