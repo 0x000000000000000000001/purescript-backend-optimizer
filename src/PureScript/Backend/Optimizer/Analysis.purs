@@ -23,27 +23,44 @@ import Prelude
 
 import Data.Array as Array
 import Data.Array.NonEmpty as NonEmptyArray
+import Data.Foldable (foldl, foldr)
 import Data.Generic.Rep (class Generic)
 import Data.Map (Map)
 import Data.Map as Map
 import Data.Maybe (Maybe(..))
-import Data.Newtype (class Newtype, over, unwrap)
+import Data.Newtype (class Newtype, over)
 import Data.Set (Set)
 import Data.Set as Set
 import Data.String.CodeUnits as SCU
-import Data.Traversable (foldMap, foldr)
-import Data.Tuple (Tuple(..), snd)
-import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Qualified)
+import Data.Tuple (Tuple(..))
+import PureScript.Backend.Optimizer.CoreFn (Ident, Literal(..), Prop(..), Qualified)
 import PureScript.Backend.Optimizer.NativeMaps (intCompare, unionWithIntImpl)
-import PureScript.Backend.Optimizer.Syntax (class HasSyntax, BackendAccessor(..), BackendOperator(..), BackendOperator1(..), BackendSyntax(..), Level, Pair(..), sndPair, syntaxOf)
+import PureScript.Backend.Optimizer.Syntax
+  ( class HasSyntax
+  , BackendAccessor(..)
+  , BackendEffect(..)
+  , BackendOperator(..)
+  , BackendOperator1(..)
+  , BackendSyntax(..)
+  , Level
+  , Pair(..)
+  , syntaxOf
+  )
 
 data Capture = CaptureNone | CaptureBranch | CaptureClosure
 
 derive instance Eq Capture
 derive instance Ord Capture
 
+maxCapture :: Capture -> Capture -> Capture
+maxCapture CaptureClosure _ = CaptureClosure
+maxCapture _ CaptureClosure = CaptureClosure
+maxCapture CaptureBranch _ = CaptureBranch
+maxCapture _ CaptureBranch = CaptureBranch
+maxCapture CaptureNone CaptureNone = CaptureNone
+
 instance Semigroup Capture where
-  append = max
+  append = maxCapture
 
 instance Monoid Capture where
   mempty = CaptureNone
@@ -60,35 +77,64 @@ newtype Usage = Usage
 
 derive instance Newtype Usage _
 
+appendUsage :: Usage -> Usage -> Usage
+appendUsage (Usage a) (Usage b) = Usage
+  { total: a.total + b.total
+  , captured: maxCapture a.captured b.captured
+  , arities:
+      if Set.isEmpty a.arities then b.arities
+      else if Set.isEmpty b.arities then a.arities
+      else Set.union a.arities b.arities
+  , call: a.call + b.call
+  , access: a.access + b.access
+  , case: a.case + b.case
+  , update: a.update + b.update
+  }
+
+emptyUsage :: Usage
+emptyUsage = Usage
+  { total: 0
+  , captured: CaptureNone
+  , arities: Set.empty
+  , call: 0
+  , access: 0
+  , case: 0
+  , update: 0
+  }
+
+unitUsage :: Usage
+unitUsage = Usage
+  { total: 1
+  , captured: CaptureNone
+  , arities: Set.empty
+  , call: 0
+  , access: 0
+  , case: 0
+  , update: 0
+  }
+
 instance Semigroup Usage where
-  append (Usage a) (Usage b) = Usage
-    { total: a.total + b.total
-    , captured: a.captured <> b.captured
-    , arities: Set.union a.arities b.arities
-    , call: a.call + b.call
-    , access: a.access + b.access
-    , case: a.case + b.case
-    , update: a.update + b.update
-    }
+  append = appendUsage
 
 instance Monoid Usage where
-  mempty = Usage
-    { total: 0
-    , captured: mempty
-    , arities: Set.empty
-    , call: 0
-    , access: 0
-    , case: 0
-    , update: 0
-    }
+  mempty = emptyUsage
 
 data Complexity = Trivial | Deref | KnownSize | NonTrivial
 
 derive instance Eq Complexity
 derive instance Ord Complexity
 
+maxComplexity :: Complexity -> Complexity -> Complexity
+maxComplexity NonTrivial _ = NonTrivial
+maxComplexity _ NonTrivial = NonTrivial
+maxComplexity KnownSize _ = KnownSize
+maxComplexity _ KnownSize = KnownSize
+maxComplexity Deref _ = Deref
+maxComplexity _ Deref = Deref
+maxComplexity Trivial Trivial = Trivial
+
 instance Semigroup Complexity where
-  append = max
+  append = maxComplexity
 
 instance Monoid Complexity where
   mempty = Trivial
@@ -97,11 +143,13 @@ data ResultTerm = KnownNeutral | Unknown
 
 derive instance Eq ResultTerm
 
+appendResult :: ResultTerm -> ResultTerm -> ResultTerm
+appendResult Unknown _ = Unknown
+appendResult _ Unknown = Unknown
+appendResult KnownNeutral KnownNeutral = KnownNeutral
+
 instance Semigroup ResultTerm where
-  append = case _, _ of
-    Unknown, _ -> Unknown
-    _, Unknown -> Unknown
-    _, _ -> KnownNeutral
+  append = appendResult
 
 instance Monoid ResultTerm where
   mempty = KnownNeutral
@@ -125,39 +173,83 @@ derive instance Generic Complexity _
 derive instance Generic ResultTerm _
 derive instance Generic BackendAnalysis _
 
+emptyAnalysis :: BackendAnalysis
+emptyAnalysis = BackendAnalysis
+  { usages: Map.empty
+  , size: 0
+  , complexity: Trivial
+  , args: []
+  , rewrite: false
+  , deps: Set.empty
+  , result: KnownNeutral
+  , externs: false
+  }
+
+-- Pre-allocated leaf analyses (zero heap allocation for common AST leaves).
+litTrivialAnalysis :: BackendAnalysis
+litTrivialAnalysis = BackendAnalysis
+  { usages: Map.empty
+  , size: 1
+  , complexity: Trivial
+  , args: []
+  , rewrite: false
+  , deps: Set.empty
+  , result: KnownNeutral
+  , externs: false
+  }
+
+litKnownSizeAnalysis :: BackendAnalysis
+litKnownSizeAnalysis = BackendAnalysis
+  { usages: Map.empty
+  , size: 1
+  , complexity: KnownSize
+  , args: []
+  , rewrite: false
+  , deps: Set.empty
+  , result: KnownNeutral
+  , externs: false
+  }
+
+nonTrivialLeafAnalysis :: BackendAnalysis
+nonTrivialLeafAnalysis = BackendAnalysis
+  { usages: Map.empty
+  , size: 1
+  , complexity: NonTrivial
+  , args: []
+  , rewrite: false
+  , deps: Set.empty
+  , result: KnownNeutral
+  , externs: false
+  }
+
+appendAnalysis :: BackendAnalysis -> BackendAnalysis -> BackendAnalysis
+appendAnalysis (BackendAnalysis a) (BackendAnalysis b) = BackendAnalysis
+  { usages:
+      if Map.isEmpty a.usages then b.usages
+      else if Map.isEmpty b.usages then a.usages
+      else unionWithIntImpl intCompare appendUsage a.usages b.usages
+  , size: a.size + b.size
+  , complexity: maxComplexity a.complexity b.complexity
+  , args: []
+  , rewrite: a.rewrite || b.rewrite
+  , deps:
+      if Set.isEmpty a.deps then b.deps
+      else if Set.isEmpty b.deps then a.deps
+      else Set.union a.deps b.deps
+  , result: appendResult a.result b.result
+  , externs: a.externs || b.externs
+  }
+
 instance Semigroup BackendAnalysis where
-  append (BackendAnalysis a) (BackendAnalysis b) = BackendAnalysis
-    { usages: unionWithIntImpl intCompare append a.usages b.usages
-    , size: a.size + b.size
-    , complexity: a.complexity <> b.complexity
-    , args: []
-    , rewrite: a.rewrite || b.rewrite
-    , deps: Set.union a.deps b.deps
-    , result: a.result <> b.result
-    , externs: a.externs || b.externs
-    }
+  append = appendAnalysis
 
 instance Monoid BackendAnalysis where
-  mempty = BackendAnalysis
-    { usages: Map.empty
-    , size: 0
-    , complexity: Trivial
-    , args: []
-    , rewrite: false
-    , deps: Set.empty
-    , result: KnownNeutral
-    , externs: false
-    }
+  mempty = emptyAnalysis
 
 bound :: Level -> BackendAnalysis -> BackendAnalysis
-bound level (BackendAnalysis s) = BackendAnalysis s { usages = Map.delete level s.usages }
-
-boundArg :: Level -> BackendAnalysis -> BackendAnalysis
-boundArg level (BackendAnalysis s) = case Map.pop level s.usages of
-  Nothing ->
-    BackendAnalysis s { args = Array.cons mempty s.args }
-  Just (Tuple u us) ->
-    BackendAnalysis s { usages = us, args = Array.cons u s.args }
+bound level ba@(BackendAnalysis s) =
+  if Map.isEmpty s.usages then ba
+  else BackendAnalysis s { usages = Map.delete level s.usages }
 
 withArgs :: Array Usage -> BackendAnalysis -> BackendAnalysis
 withArgs args (BackendAnalysis s) = BackendAnalysis s { args = args }
@@ -165,259 +257,538 @@ withArgs args (BackendAnalysis s) = BackendAnalysis s { args = args }
 withRewrite :: BackendAnalysis -> BackendAnalysis
 withRewrite (BackendAnalysis s) = BackendAnalysis s { rewrite = true }
 
-used :: Level -> BackendAnalysis
-used level = do
-  let BackendAnalysis s = mempty
-  BackendAnalysis s
-    { usages = Map.singleton level $ Usage
-        { total: 1
-        , captured: mempty
-        , arities: Set.empty
-        , call: 0
-        , access: 0
-        , case: 0
-        , update: 0
-        }
-    }
+accessedMap :: Level -> Map Level Usage -> Map Level Usage
+accessedMap level usages =
+  if Map.isEmpty usages then usages
+  else Map.update (\(Usage us) -> Just (Usage us { access = us.access + 1 })) level usages
 
-accessed :: Level -> BackendAnalysis -> BackendAnalysis
-accessed level (BackendAnalysis s) = do
-  BackendAnalysis s
-    { usages = Map.update (Just <<< over Usage (\us -> us { access = us.access + 1 })) level s.usages
-    }
-
-cased :: Level -> BackendAnalysis -> BackendAnalysis
-cased level (BackendAnalysis s) = do
-  BackendAnalysis s
-    { usages = Map.update (Just <<< over Usage (\us -> us { case = us.case + 1 })) level s.usages
-    }
+casedMap :: Level -> Map Level Usage -> Map Level Usage
+casedMap level usages =
+  if Map.isEmpty usages then usages
+  else Map.update (\(Usage us) -> Just (Usage us { case = us.case + 1 })) level usages
 
 updated :: Level -> BackendAnalysis -> BackendAnalysis
-updated level (BackendAnalysis s) = do
-  BackendAnalysis s
-    { usages = Map.update (Just <<< over Usage (\us -> us { update = us.update + 1 })) level s.usages
+updated level ba@(BackendAnalysis s) =
+  if Map.isEmpty s.usages then ba
+  else BackendAnalysis s
+    { usages = Map.update (\(Usage us) -> Just (Usage us { update = us.update + 1 })) level s.usages
     }
 
-usedDep :: Qualified Ident -> BackendAnalysis -> BackendAnalysis
-usedDep dep (BackendAnalysis s) = BackendAnalysis s { deps = Set.insert dep s.deps }
+updatedMap :: Level -> Map Level Usage -> Map Level Usage
+updatedMap level usages =
+  if Map.isEmpty usages then usages
+  else Map.update (\(Usage us) -> Just (Usage us { update = us.update + 1 })) level usages
 
 bump :: BackendAnalysis -> BackendAnalysis
 bump (BackendAnalysis s) = BackendAnalysis s { size = s.size + 1 }
 
 complex :: Complexity -> BackendAnalysis -> BackendAnalysis
-complex complexity (BackendAnalysis s) = BackendAnalysis s { complexity = s.complexity <> complexity }
+complex complexity (BackendAnalysis s) = BackendAnalysis s { complexity = maxComplexity s.complexity complexity }
+
+captureMap :: Capture -> Map Level Usage -> Map Level Usage
+captureMap cap usages =
+  if Map.isEmpty usages then usages
+  else over Usage (\u -> u { captured = maxCapture u.captured cap }) <$> usages
 
 capture :: Capture -> BackendAnalysis -> BackendAnalysis
-capture cap (BackendAnalysis s) = BackendAnalysis s { usages = over Usage (\u -> u { captured = u.captured <> cap }) <$> s.usages }
+capture cap ba@(BackendAnalysis s) =
+  if Map.isEmpty s.usages then ba
+  else BackendAnalysis s { usages = captureMap cap s.usages }
 
-callArity :: Level -> Int -> BackendAnalysis -> BackendAnalysis
-callArity lvl arity (BackendAnalysis s) = BackendAnalysis s
-  { usages = Map.update (Just <<< over Usage (\us -> us { arities = Set.insert arity us.arities, call = us.call + 1 })) lvl s.usages
-  }
+callArityMap :: Level -> Int -> Map Level Usage -> Map Level Usage
+callArityMap lvl arity usages =
+  if Map.isEmpty usages then usages
+  else Map.update
+    (\(Usage us) -> Just (Usage us { arities = Set.insert arity us.arities, call = us.call + 1 }))
+    lvl
+    usages
 
 withResult :: ResultTerm -> BackendAnalysis -> BackendAnalysis
 withResult r (BackendAnalysis s) = BackendAnalysis s { result = r }
-
-externs :: BackendAnalysis -> BackendAnalysis
-externs (BackendAnalysis s) = BackendAnalysis s { externs = true }
 
 class HasAnalysis a where
   analysisOf :: a -> BackendAnalysis
 
 resultOf :: forall a. HasAnalysis a => a -> ResultTerm
-resultOf = analysisOf >>> unwrap >>> _.result
+resultOf a =
+  let
+    BackendAnalysis s = analysisOf a
+  in
+    s.result
+
+mergeArrayAnalysis :: forall a. HasAnalysis a => Array a -> BackendAnalysis
+mergeArrayAnalysis xs = case Array.uncons xs of
+  Nothing -> emptyAnalysis
+  Just { head, tail } -> foldl (\acc x -> appendAnalysis acc (analysisOf x)) (analysisOf head) tail
+
+mergeNeaAnalysis :: forall a. HasAnalysis a => NonEmptyArray.NonEmptyArray a -> BackendAnalysis
+mergeNeaAnalysis xs =
+  foldl (\acc x -> appendAnalysis acc (analysisOf x)) (analysisOf (NonEmptyArray.head xs))
+    (NonEmptyArray.tail xs)
+
+mergePropsAnalysis :: forall a. HasAnalysis a => Array (Prop a) -> BackendAnalysis
+mergePropsAnalysis ps = case Array.uncons ps of
+  Nothing -> emptyAnalysis
+  Just { head: Prop _ v0, tail } ->
+    foldl (\acc (Prop _ v) -> appendAnalysis acc (analysisOf v)) (analysisOf v0) tail
+
+mergeTupleArrAnalysis :: forall k a. HasAnalysis a => Array (Tuple k a) -> BackendAnalysis
+mergeTupleArrAnalysis fs = case Array.uncons fs of
+  Nothing -> emptyAnalysis
+  Just { head: Tuple _ v0, tail } ->
+    foldl (\acc (Tuple _ v) -> appendAnalysis acc (analysisOf v)) (analysisOf v0) tail
+
+mergeTupleNeaAnalysis
+  :: forall k a. HasAnalysis a => NonEmptyArray.NonEmptyArray (Tuple k a) -> BackendAnalysis
+mergeTupleNeaAnalysis fs =
+  let
+    Tuple _ v0 = NonEmptyArray.head fs
+  in
+    foldl (\acc (Tuple _ v) -> appendAnalysis acc (analysisOf v)) (analysisOf v0)
+      (NonEmptyArray.tail fs)
+
+mergePairsAnalysis :: forall a. HasAnalysis a => Array (Pair a) -> BackendAnalysis
+mergePairsAnalysis ps = case Array.uncons ps of
+  Nothing -> emptyAnalysis
+  Just { head: Pair c0 b0, tail } ->
+    foldl
+      (\acc (Pair c b) -> appendAnalysis (appendAnalysis acc (analysisOf c)) (analysisOf b))
+      (appendAnalysis (analysisOf c0) (analysisOf b0))
+      tail
+
+-- Direct single-allocation helpers for common AST shapes.
+analyzeLet :: forall a. HasAnalysis a => Level -> a -> a -> BackendAnalysis
+analyzeLet lvl a b =
+  let
+    BackendAnalysis sa = analysisOf a
+    BackendAnalysis sb = analysisOf b
+    usagesB = if Map.isEmpty sb.usages then sb.usages else Map.delete lvl sb.usages
+  in
+    BackendAnalysis
+      { usages:
+          if Map.isEmpty sa.usages then usagesB
+          else if Map.isEmpty usagesB then sa.usages
+          else unionWithIntImpl intCompare appendUsage sa.usages usagesB
+      , size: sa.size + sb.size + 1
+      , complexity: NonTrivial
+      , args: []
+      , rewrite: sa.rewrite || sb.rewrite
+      , deps:
+          if Set.isEmpty sa.deps then sb.deps
+          else if Set.isEmpty sb.deps then sa.deps
+          else Set.union sa.deps sb.deps
+      , result: sb.result
+      , externs: sa.externs || sb.externs
+      }
+
+analyzeLetRec
+  :: forall k a
+   . HasAnalysis a
+  => Level
+  -> NonEmptyArray.NonEmptyArray (Tuple k a)
+  -> a
+  -> BackendAnalysis
+analyzeLetRec lvl as b =
+  let
+    BackendAnalysis sAll = appendAnalysis (mergeTupleNeaAnalysis as) (analysisOf b)
+    BackendAnalysis sb = analysisOf b
+  in
+    BackendAnalysis
+      { usages: if Map.isEmpty sAll.usages then sAll.usages else Map.delete lvl sAll.usages
+      , size: sAll.size + 1
+      , complexity: NonTrivial
+      , args: []
+      , rewrite: sAll.rewrite
+      , deps: sAll.deps
+      , result: sb.result
+      , externs: sAll.externs
+      }
+
+analyzeAbsBinders :: forall k a. HasAnalysis a => Array (Tuple k Level) -> a -> BackendAnalysis
+analyzeAbsBinders binders body =
+  let
+    BackendAnalysis sb = analysisOf body
+    step (Tuple _ lvl) (Tuple us argAcc) =
+      if Map.isEmpty us then Tuple us (Array.cons emptyUsage argAcc)
+      else case Map.pop lvl us of
+        Nothing -> Tuple us (Array.cons emptyUsage argAcc)
+        Just (Tuple u us') -> Tuple us' (Array.cons u argAcc)
+    Tuple remUsages boundArgs = foldr step (Tuple sb.usages sb.args) binders
+  in
+    BackendAnalysis
+      { usages: captureMap CaptureClosure remUsages
+      , size: sb.size + 1
+      , complexity: maxComplexity sb.complexity KnownSize
+      , args: boundArgs
+      , rewrite: sb.rewrite
+      , deps: sb.deps
+      , result: KnownNeutral
+      , externs: sb.externs
+      }
 
 analyze :: forall a. HasAnalysis a => HasSyntax a => (Qualified Ident -> Maybe String -> Maybe BackendAnalysis) -> BackendSyntax a -> BackendAnalysis
 analyze externAnalysis expr = case expr of
   Var qi ->
-    case externAnalysis qi Nothing of
-      Just (BackendAnalysis { args }) ->
-        withArgs args analysis
-      Nothing ->
-        analysis
-    where
-    analysis =
-      bump
-        $ externs
-        $ usedDep qi mempty
+    let
+      args = case externAnalysis qi Nothing of
+        Just (BackendAnalysis s) -> s.args
+        Nothing -> []
+    in
+      BackendAnalysis
+        { usages: Map.empty
+        , size: 1
+        , complexity: Trivial
+        , args
+        , rewrite: false
+        , deps: Set.singleton qi
+        , result: KnownNeutral
+        , externs: true
+        }
   Local _ lvl ->
-    bump
-      $ used lvl
+    BackendAnalysis
+      { usages: Map.singleton lvl unitUsage
+      , size: 1
+      , complexity: Trivial
+      , args: []
+      , rewrite: false
+      , deps: Set.empty
+      , result: KnownNeutral
+      , externs: false
+      }
   Let _ lvl a b ->
-    withResult (resultOf b)
-      $ bump
-      $ complex NonTrivial
-      $ analysisOf a <> bound lvl (analysisOf b)
+    analyzeLet lvl a b
   LetRec lvl as b ->
-    withResult (resultOf b)
-      $ complex NonTrivial
-      $ bound lvl
-      $ bump
-      $ foldMap (analysisOf <<< snd) as <> analysisOf b
+    analyzeLetRec lvl as b
   EffectBind _ lvl a b ->
-    withResult Unknown
-      $ complex NonTrivial
-      $ capture CaptureClosure
-      $ bump
-      $ analysisOf a <> bound lvl (analysisOf b)
+    let
+      BackendAnalysis sa = analysisOf a
+      BackendAnalysis sb = analysisOf b
+      usagesB = if Map.isEmpty sb.usages then sb.usages else Map.delete lvl sb.usages
+      mergedUsages =
+        if Map.isEmpty sa.usages then usagesB
+        else if Map.isEmpty usagesB then sa.usages
+        else unionWithIntImpl intCompare appendUsage sa.usages usagesB
+    in
+      BackendAnalysis
+        { usages: captureMap CaptureClosure mergedUsages
+        , size: sa.size + sb.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: sa.rewrite || sb.rewrite
+        , deps:
+            if Set.isEmpty sa.deps then sb.deps
+            else if Set.isEmpty sb.deps then sa.deps
+            else Set.union sa.deps sb.deps
+        , result: Unknown
+        , externs: sa.externs || sb.externs
+        }
   EffectPure a ->
-    withResult Unknown
-      $ capture CaptureClosure
-      $ bump
-      $ analysisOf a
+    let
+      BackendAnalysis sa = analysisOf a
+    in
+      BackendAnalysis
+        { usages: captureMap CaptureClosure sa.usages
+        , size: sa.size + 1
+        , complexity: sa.complexity
+        , args: sa.args
+        , rewrite: sa.rewrite
+        , deps: sa.deps
+        , result: Unknown
+        , externs: sa.externs
+        }
   EffectDefer a ->
-    withResult Unknown
-      $ capture CaptureClosure
-      $ bump
-      $ analysisOf a
-  Abs args _ ->
-    withResult KnownNeutral
-      $ complex KnownSize
-      $ capture CaptureClosure
-      $ foldr (boundArg <<< snd) (analyzeDefault expr) args
-  UncurriedAbs args _ ->
-    withResult KnownNeutral
-      $ complex KnownSize
-      $ capture CaptureClosure
-      $ foldr (boundArg <<< snd) (analyzeDefault expr) args
+    let
+      BackendAnalysis sa = analysisOf a
+    in
+      BackendAnalysis
+        { usages: captureMap CaptureClosure sa.usages
+        , size: sa.size + 1
+        , complexity: sa.complexity
+        , args: sa.args
+        , rewrite: sa.rewrite
+        , deps: sa.deps
+        , result: Unknown
+        , externs: sa.externs
+        }
+  Abs args body ->
+    analyzeAbsBinders (NonEmptyArray.toArray args) body
+  UncurriedAbs args body ->
+    analyzeAbsBinders args body
   UncurriedApp hd tl ->
-    case untypedSyntaxOf hd of
-      Just (Local _ lvl) ->
-        callArity lvl (Array.length tl) analysis
-      _ ->
-        analysis
-    where
-    analysis =
-      withResult Unknown
-        $ complex NonTrivial
-        $ analyzeDefault expr
-  UncurriedEffectAbs args _ ->
-    withResult KnownNeutral
-      $ complex KnownSize
-      $ capture CaptureClosure
-      $ foldr (boundArg <<< snd) (analyzeDefault expr) args
+    let
+      BackendAnalysis s =
+        if Array.null tl then analysisOf hd
+        else appendAnalysis (analysisOf hd) (mergeArrayAnalysis tl)
+      usages' = case untypedSyntaxOf hd of
+        Just (Local _ lvl) -> callArityMap lvl (Array.length tl) s.usages
+        _ -> s.usages
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
+  UncurriedEffectAbs args body ->
+    analyzeAbsBinders args body
   UncurriedEffectApp hd tl ->
-    case untypedSyntaxOf hd of
-      Just (Local _ lvl) ->
-        callArity lvl (Array.length tl) analysis
-      _ ->
-        analysis
-    where
-    analysis =
-      withResult Unknown
-        $ complex NonTrivial
-        $ capture CaptureClosure
-        $ analyzeDefault expr
-  App hd tl | BackendAnalysis { args } <- analysisOf hd ->
-    withArgs remainingArgs case untypedSyntaxOf hd of
-      Just (Local _ lvl) ->
-        withResult Unknown
-          $ callArity lvl (NonEmptyArray.length tl)
-          $ bump
-          $ analysis
-      _ ->
-        withResult Unknown
-          $ bump
-          $ analysis
-    where
-    remainingArgs =
-      Array.drop (NonEmptyArray.length tl) args
-    analysis
-      | Array.null remainingArgs =
-          complex NonTrivial $ analyzeDefault expr
-      | otherwise =
-          analyzeDefault expr
+    let
+      BackendAnalysis s =
+        if Array.null tl then analysisOf hd
+        else appendAnalysis (analysisOf hd) (mergeArrayAnalysis tl)
+      capUsages = captureMap CaptureClosure s.usages
+      usages' = case untypedSyntaxOf hd of
+        Just (Local _ lvl) -> callArityMap lvl (Array.length tl) capUsages
+        _ -> capUsages
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
+  App hd tl ->
+    let
+      BackendAnalysis sHd = analysisOf hd
+      nArgs = NonEmptyArray.length tl
+      remainingArgs = Array.drop nArgs sHd.args
+      BackendAnalysis s = appendAnalysis (BackendAnalysis sHd) (mergeNeaAnalysis tl)
+      usages' = case untypedSyntaxOf hd of
+        Just (Local _ lvl) -> callArityMap lvl nArgs s.usages
+        _ -> s.usages
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: s.size + 2
+        , complexity: if Array.null remainingArgs then NonTrivial else s.complexity
+        , args: remainingArgs
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
   TypeApp hd _ ->
     analysisOf hd
-  Update hd _ ->
-    case untypedSyntaxOf hd of
-      Just (Local _ lvl) ->
-        updated lvl analysis
-      _ ->
-        analysis
-    where
-    analysis =
-      withResult Unknown
-        $ complex NonTrivial
-        $ analyzeDefault expr
+  Update hd props ->
+    let
+      BackendAnalysis s =
+        if Array.null props then analysisOf hd
+        else appendAnalysis (analysisOf hd) (mergePropsAnalysis props)
+      usages' = case untypedSyntaxOf hd of
+        Just (Local _ lvl) -> updatedMap lvl s.usages
+        _ -> s.usages
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
   CtorSaturated qi _ _ _ cs ->
-    withResult KnownNeutral
-      $ bump
-      $ usedDep qi
-      $ foldMap (foldMap analysisOf) cs
+    if Array.null cs then
+      BackendAnalysis
+        { usages: Map.empty
+        , size: 1
+        , complexity: Trivial
+        , args: []
+        , rewrite: false
+        , deps: Set.singleton qi
+        , result: KnownNeutral
+        , externs: false
+        }
+    else
+      let
+        BackendAnalysis s = mergeTupleArrAnalysis cs
+      in
+        BackendAnalysis
+          { usages: s.usages
+          , size: s.size + 1
+          , complexity: s.complexity
+          , args: []
+          , rewrite: s.rewrite
+          , deps: Set.insert qi s.deps
+          , result: KnownNeutral
+          , externs: s.externs
+          }
   CtorDef _ _ _ _ ->
-    complex NonTrivial $ analyzeDefault expr
-  Branch bs def -> do
-    let Pair a b = NonEmptyArray.head bs
-    let result = foldMap (resultOf <<< sndPair) bs
-    withResult result $ complex NonTrivial do
-      analysisOf a
-        <> capture CaptureBranch (analysisOf b)
-        <> capture CaptureBranch (foldMap (foldMap analysisOf) (NonEmptyArray.tail bs))
-        <> capture CaptureBranch (analysisOf def)
+    nonTrivialLeafAnalysis
+  Branch bs def ->
+    let
+      Pair a b = NonEmptyArray.head bs
+      tailBs = NonEmptyArray.tail bs
+      result = foldl (\acc (Pair _ br) -> appendResult acc (resultOf br)) (resultOf b) tailBs
+      branchesTail =
+        if Array.null tailBs then appendAnalysis (analysisOf b) (analysisOf def)
+        else appendAnalysis (appendAnalysis (analysisOf b) (mergePairsAnalysis tailBs)) (analysisOf def)
+      BackendAnalysis sHead = analysisOf a
+      BackendAnalysis sCap = branchesTail
+      capUsages = captureMap CaptureBranch sCap.usages
+    in
+      BackendAnalysis
+        { usages:
+            if Map.isEmpty sHead.usages then capUsages
+            else if Map.isEmpty capUsages then sHead.usages
+            else unionWithIntImpl intCompare appendUsage sHead.usages capUsages
+        , size: sHead.size + sCap.size
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: sHead.rewrite || sCap.rewrite
+        , deps:
+            if Set.isEmpty sHead.deps then sCap.deps
+            else if Set.isEmpty sCap.deps then sHead.deps
+            else Set.union sHead.deps sCap.deps
+        , result
+        , externs: sHead.externs || sCap.externs
+        }
   Fail _ ->
-    complex NonTrivial
-      $ analyzeDefault expr
+    nonTrivialLeafAnalysis
   PrimOp op ->
     case op of
-      Op1 (OpIsTag qi) b
-        | Just (Local _ lvl) <- untypedSyntaxOf b ->
-            cased lvl $ usedDep qi $ analysis
-        | otherwise ->
-            usedDep qi analysis
-      _ ->
-        analysis
-    where
-    analysis =
-      withResult Unknown
-        $ complex NonTrivial
-        $ analyzeDefault expr
-  PrimEffect _ ->
-    withResult Unknown
-      $ complex NonTrivial
-      $ capture CaptureClosure
-      $ analyzeDefault expr
+      Op1 (OpIsTag qi) b ->
+        let
+          BackendAnalysis sb = analysisOf b
+          usages' = case untypedSyntaxOf b of
+            Just (Local _ lvl) -> casedMap lvl sb.usages
+            _ -> sb.usages
+        in
+          BackendAnalysis
+            { usages: usages'
+            , size: sb.size + 1
+            , complexity: NonTrivial
+            , args: sb.args
+            , rewrite: sb.rewrite
+            , deps: Set.insert qi sb.deps
+            , result: Unknown
+            , externs: sb.externs
+            }
+      Op1 _ a ->
+        let
+          BackendAnalysis sa = analysisOf a
+        in
+          BackendAnalysis
+            { usages: sa.usages
+            , size: sa.size + 1
+            , complexity: NonTrivial
+            , args: sa.args
+            , rewrite: sa.rewrite
+            , deps: sa.deps
+            , result: Unknown
+            , externs: sa.externs
+            }
+      Op2 _ a b ->
+        let
+          BackendAnalysis s = appendAnalysis (analysisOf a) (analysisOf b)
+        in
+          BackendAnalysis
+            { usages: s.usages
+            , size: s.size + 1
+            , complexity: NonTrivial
+            , args: []
+            , rewrite: s.rewrite
+            , deps: s.deps
+            , result: Unknown
+            , externs: s.externs
+            }
+  PrimEffect eff ->
+    let
+      BackendAnalysis s = case eff of
+        EffectRefNew a -> analysisOf a
+        EffectRefRead a -> analysisOf a
+        EffectRefWrite a b -> appendAnalysis (analysisOf a) (analysisOf b)
+    in
+      BackendAnalysis
+        { usages: captureMap CaptureClosure s.usages
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: s.args
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
   PrimUndefined ->
-    analyzeDefault expr
+    litTrivialAnalysis
   Accessor hd acc ->
-    case untypedSyntaxOf hd of
-      Just (Accessor _ _) ->
-        analysis
-      Just (Local _ lvl) ->
-        accessed lvl $ complex Deref analysis
-      Just (Var qi) ->
-        case acc of
+    let
+      BackendAnalysis sh = analysisOf hd
+      deps' = case acc of
+        GetCtorField qi _ _ _ _ _ -> Set.insert qi sh.deps
+        _ -> sh.deps
+      Tuple usages' (Tuple comp' args') = case untypedSyntaxOf hd of
+        Just (Accessor _ _) ->
+          Tuple sh.usages (Tuple sh.complexity sh.args)
+        Just (Local _ lvl) ->
+          Tuple (accessedMap lvl sh.usages) (Tuple (maxComplexity sh.complexity Deref) sh.args)
+        Just (Var qi) -> case acc of
           GetProp prop
-            | Just (BackendAnalysis { args }) <- externAnalysis qi (Just prop) ->
-                withArgs args $ complex Trivial analysis
+            | Just (BackendAnalysis ext) <- externAnalysis qi (Just prop) ->
+                Tuple sh.usages (Tuple sh.complexity ext.args)
           _ ->
-            complex Trivial analysis
-      _ ->
-        complex Deref analysis
-    where
-    analysis =
-      case acc of
-        GetCtorField qi _ _ _ _ _ -> do
-          withResult Unknown $ usedDep qi $ analyzeDefault expr
+            Tuple sh.usages (Tuple sh.complexity sh.args)
         _ ->
-          withResult Unknown $ analyzeDefault expr
+          Tuple sh.usages (Tuple (maxComplexity sh.complexity Deref) sh.args)
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: sh.size + 1
+        , complexity: comp'
+        , args: args'
+        , rewrite: sh.rewrite
+        , deps: deps'
+        , result: Unknown
+        , externs: sh.externs
+        }
   Lit lit ->
     case lit of
-      LitArray as | Array.length as > 0 ->
-        complex KnownSize analysis
-      LitRecord ps
-        | Array.length ps > 0 ->
-            complex KnownSize analysis
-        | otherwise ->
-            analysis
-      LitString str | SCU.length str > 128 ->
-        complex KnownSize analysis
+      LitArray as ->
+        if Array.null as then litTrivialAnalysis
+        else
+          let
+            BackendAnalysis s = mergeArrayAnalysis as
+          in
+            BackendAnalysis
+              { usages: s.usages
+              , size: s.size + 1
+              , complexity: maxComplexity s.complexity KnownSize
+              , args: []
+              , rewrite: s.rewrite
+              , deps: s.deps
+              , result: KnownNeutral
+              , externs: s.externs
+              }
+      LitRecord ps ->
+        if Array.null ps then litTrivialAnalysis
+        else
+          let
+            BackendAnalysis s = mergePropsAnalysis ps
+          in
+            BackendAnalysis
+              { usages: s.usages
+              , size: s.size + 1
+              , complexity: maxComplexity s.complexity KnownSize
+              , args: []
+              , rewrite: s.rewrite
+              , deps: s.deps
+              , result: KnownNeutral
+              , externs: s.externs
+              }
+      LitString str ->
+        if SCU.length str > 128 then litKnownSizeAnalysis
+        else litTrivialAnalysis
       _ ->
-        analysis
-    where
-    analysis =
-      withResult KnownNeutral
-        $ analyzeDefault expr
+        litTrivialAnalysis
   Typed _ a ->
     analysisOf a
 
@@ -430,48 +801,96 @@ untypedSyntaxOf x = case syntaxOf x of
 analyzeEffectBlock :: forall a. HasAnalysis a => HasSyntax a => (Qualified Ident -> Maybe String -> Maybe BackendAnalysis) -> BackendSyntax a -> BackendAnalysis
 analyzeEffectBlock externAnalysis expr = case expr of
   Let _ lvl a b ->
-    withResult (resultOf b)
-      $ complex NonTrivial
-      $ bump
-      $ analysisOf a <> bound lvl (analysisOf b)
+    analyzeLet lvl a b
   LetRec lvl as b ->
-    withResult (resultOf b)
-      $ complex NonTrivial
-      $ bound lvl
-      $ bump
-      $ foldMap (analysisOf <<< snd) as <> analysisOf b
+    analyzeLetRec lvl as b
   EffectBind _ lvl a b ->
-    withResult Unknown
-      $ complex NonTrivial
-      $ bump
-      $ analysisOf a <> bound lvl (analysisOf b)
+    let
+      BackendAnalysis sa = analysisOf a
+      BackendAnalysis sb = analysisOf b
+      usagesB = if Map.isEmpty sb.usages then sb.usages else Map.delete lvl sb.usages
+    in
+      BackendAnalysis
+        { usages:
+            if Map.isEmpty sa.usages then usagesB
+            else if Map.isEmpty usagesB then sa.usages
+            else unionWithIntImpl intCompare appendUsage sa.usages usagesB
+        , size: sa.size + sb.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: sa.rewrite || sb.rewrite
+        , deps:
+            if Set.isEmpty sa.deps then sb.deps
+            else if Set.isEmpty sb.deps then sa.deps
+            else Set.union sa.deps sb.deps
+        , result: Unknown
+        , externs: sa.externs || sb.externs
+        }
   EffectPure a ->
-    withResult Unknown
-      $ bump
-      $ analysisOf a
+    let
+      BackendAnalysis sa = analysisOf a
+    in
+      BackendAnalysis
+        { usages: sa.usages
+        , size: sa.size + 1
+        , complexity: sa.complexity
+        , args: sa.args
+        , rewrite: sa.rewrite
+        , deps: sa.deps
+        , result: Unknown
+        , externs: sa.externs
+        }
   EffectDefer a ->
-    withResult Unknown
-      $ bump
-      $ analysisOf a
+    let
+      BackendAnalysis sa = analysisOf a
+    in
+      BackendAnalysis
+        { usages: sa.usages
+        , size: sa.size + 1
+        , complexity: sa.complexity
+        , args: sa.args
+        , rewrite: sa.rewrite
+        , deps: sa.deps
+        , result: Unknown
+        , externs: sa.externs
+        }
   UncurriedEffectApp hd tl ->
-    case untypedSyntaxOf hd of
-      Just (Local _ lvl) ->
-        callArity lvl (Array.length tl) analysis
-      _ ->
-        analysis
-    where
-    analysis =
-      withResult Unknown
-        $ complex NonTrivial
-        $ analyzeDefault expr
-  PrimEffect _ ->
-    withResult Unknown
-      $ complex NonTrivial
-      $ analyzeDefault expr
+    let
+      BackendAnalysis s =
+        if Array.null tl then analysisOf hd
+        else appendAnalysis (analysisOf hd) (mergeArrayAnalysis tl)
+      usages' = case untypedSyntaxOf hd of
+        Just (Local _ lvl) -> callArityMap lvl (Array.length tl) s.usages
+        _ -> s.usages
+    in
+      BackendAnalysis
+        { usages: usages'
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: []
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
+  PrimEffect eff ->
+    let
+      BackendAnalysis s = case eff of
+        EffectRefNew a -> analysisOf a
+        EffectRefRead a -> analysisOf a
+        EffectRefWrite a b -> appendAnalysis (analysisOf a) (analysisOf b)
+    in
+      BackendAnalysis
+        { usages: s.usages
+        , size: s.size + 1
+        , complexity: NonTrivial
+        , args: s.args
+        , rewrite: s.rewrite
+        , deps: s.deps
+        , result: Unknown
+        , externs: s.externs
+        }
   Typed _ a ->
     analysisOf a
   _ ->
     analyze externAnalysis expr
-
-analyzeDefault :: forall a. HasAnalysis a => BackendSyntax a -> BackendAnalysis
-analyzeDefault = bump <<< foldMap analysisOf

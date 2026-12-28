@@ -53,7 +53,9 @@ test("only final attempts publish canonical reads, including hidden and forced-i
     moduleOf("Producer", [["value", literal(42)]], [new C.LineComment("@inline export value never")]),
     privateModule,
     moduleOf("Consumer", [["blocked", variable("Producer", "value")], ["private", variable("Private", "hidden")], ["absent", variable("Missing", "value")]]),
-    moduleOf("Later", [["value", literal(3)]]),
+    // Keep Later heavier than Consumer so critical-path scheduling forks Ahead
+    // first, letting the LIFO scheduler run Tail before Ahead/Later finalize.
+    moduleOf("Later", [["value", literal(3)], ["pad1", literal(4)], ["pad2", literal(5)], ["pad3", literal(6)], ["pad4", literal(7)]]),
     moduleOf("Tail", [["value", variable("Consumer", "blocked")]]),
   ];
   const list = List.fromFoldable(F.foldableArray)(modules);

@@ -41,7 +41,7 @@ module PureScript.Backend.Optimizer.Builder
 import Prelude
 
 import Data.Array as Array
-import Data.Foldable (all, foldl)
+import Data.Foldable (all, foldl, foldr)
 import Data.FoldableWithIndex (foldrWithIndex)
 import Data.Function.Uncurried (mkFn2)
 import Data.List (List(..))
@@ -52,7 +52,7 @@ import Data.Maybe (Maybe(..), fromMaybe)
 import Data.Newtype (unwrap)
 import Data.Set (Set)
 import Data.Set as Set
-import Data.Tuple (Tuple(..))
+import Data.Tuple (Tuple(..), snd)
 import Effect.Class (class MonadEffect, liftEffect)
 import Effect (Effect)
 import Effect.Ref as Ref
@@ -571,6 +571,35 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
     Map.empty
     (Map.toUnfoldable deps :: Array _)
 
+  -- Static critical-path weight per module (bottom-up over the topologically
+  -- sorted DAG) so heavy bottlenecks (`Mu.Check`, `Semantics`, `Projection`s)
+  -- start immediately when unblocked instead of waiting behind tiny modules.
+  critWeight :: Map Int Int
+  critWeight = foldr stepW Map.empty (Array.range 0 (moduleCount - 1))
+    where
+    declWeight i = case Array.index modules i of
+      Nothing -> 1
+      Just (Module m) -> 1 + Array.length m.decls * 4 + Array.length m.dataDecls
+    stepW i acc =
+      let
+        kids = fromMaybe [] (Map.lookup i children)
+        maxChild = foldl (\best c -> max best (fromMaybe 0 (Map.lookup c acc))) 0 kids
+      in
+        Map.insert i (declWeight i + maxChild) acc
+
+  pickHeaviest :: Set Int -> Maybe Int
+  pickHeaviest readySet =
+    let
+      pickBest best i = case best of
+        Nothing -> Just (Tuple (fromMaybe 0 (Map.lookup i critWeight)) i)
+        Just (Tuple bw bi) ->
+          let
+            w = fromMaybe 0 (Map.lookup i critWeight)
+          in
+            if w > bw || (w == bw && i < bi) then Just (Tuple w i) else best
+    in
+      map snd (foldl pickBest Nothing readySet)
+
   initialState observations =
     { observations
     , pending: Map.fromFoldable (Array.mapWithIndex (\i m -> Tuple i m) modules)
@@ -659,7 +688,7 @@ buildModulesParallelWithBindingLookupAndProfile profile loadBinding restoredHead
   -- | in flight, the lowest remaining rank guarantees forward progress.
   pickModule st
     | Set.size st.inFlight >= runner.jobs = Nothing
-    | otherwise = case Set.findMin st.ready of
+    | otherwise = case pickHeaviest st.ready of
         Just i -> Just (Tuple i false)
         Nothing ->
           let

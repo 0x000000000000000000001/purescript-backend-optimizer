@@ -510,7 +510,7 @@ function instrumentSemanticsJs(source) {
 // === PBO Ablation & Confluence Instrumentation Hooks ===
 const __pboAppendNea = Data_Semigroup.append(Data_Array_NonEmpty_Internal.semigroupNonEmptyArray);
 const __pboEqLevel = Data_Eq.eq(PureScript_Backend_Optimizer_Syntax.eqLevel);
-const __pboEvalBackendExpr = $$eval(evalBackendExpr);
+const __pboEvalBackendExpr = evalBackendExpr;
 
 const __pboOrig = {
   shouldInlineLet,
@@ -541,6 +541,7 @@ const __pboOrig = {
   isDeadEliminableSem,
   build,
   buildBranchCond,
+  buildBranchList,
   optimize,
   evalPrimOp,
 };
@@ -1100,6 +1101,22 @@ buildBranchCond = function (ctx) {
         return build(ctx)(new PureScript_Backend_Optimizer_Syntax.Branch(Data_Array_NonEmpty.cons(pair)(def.value1.value0), def.value1.value1));
       }
       return build(ctx)(new PureScript_Backend_Optimizer_Syntax.Branch(Data_Array_NonEmpty.singleton(pair), def));
+    };
+  };
+};
+
+// Delegate buildBranchList through buildBranchCond when condOrder is customized.
+buildBranchList = function (ctx) {
+  return function (pairs) {
+    return function (def0) {
+      if (__pboCfg && __pboCfg.condOrder) {
+        let acc = def0;
+        for (let i = pairs.length - 1; i >= 0; i--) {
+          acc = buildBranchCond(ctx)(pairs[i])(acc);
+        }
+        return acc;
+      }
+      return __pboOrig.buildBranchList(ctx)(pairs)(def0);
     };
   };
 };
