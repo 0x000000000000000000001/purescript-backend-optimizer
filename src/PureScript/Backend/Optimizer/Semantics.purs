@@ -4337,7 +4337,7 @@ shouldInlineLet (Ctx { lookupExtern }) level a b = do
     Just (Usage { captured, total, call }) ->
       (s1.complexity == Trivial)
         || (captured == CaptureNone && total == 1)
-        || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5 && (total == 1 || (total <= 2 && s1.size <= 2 && not (hasIndexAccessor a))))
+        || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5 && (total == 1 || isCtorFieldDeref a || (total <= 2 && s1.size <= 2 && not (hasIndexAccessor a))))
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
         || (isPureAbs a && (total == 1 || (s1.size < 16 && s1.size * total <= 256) || (Map.isEmpty s1.usages && s1.size < 48 && s1.size * total <= 192)))
@@ -4349,6 +4349,11 @@ hasIndexAccessor :: BackendExpr -> Boolean
 hasIndexAccessor expr = case untypedExpr expr of
   ExprSyntax _ (Accessor _ (GetIndex _)) -> true
   ExprSyntax _ (Accessor inner _) -> hasIndexAccessor inner
+  _ -> false
+
+isCtorFieldDeref :: BackendExpr -> Boolean
+isCtorFieldDeref expr = case untypedExpr expr of
+  ExprSyntax _ (Accessor inner (GetCtorField _ _ _ _ _ _)) -> not (hasIndexAccessor inner)
   _ -> false
 
 -- | True for an unsaturated partial application whose head and arguments do no
