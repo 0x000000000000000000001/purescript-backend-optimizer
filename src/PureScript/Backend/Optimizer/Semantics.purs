@@ -4337,13 +4337,19 @@ shouldInlineLet (Ctx { lookupExtern }) level a b = do
     Just (Usage { captured, total, call }) ->
       (s1.complexity == Trivial)
         || (captured == CaptureNone && total == 1)
-        || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5)
+        || (captured <= CaptureBranch && s1.complexity <= Deref && s1.size < 5 && (total == 1 || (total <= 2 && s1.size <= 2 && not (hasIndexAccessor a))))
         || (s1.complexity == Deref && call == total)
         || (s1.complexity == KnownSize && total == 1)
         || (isPureAbs a && (total == 1 || (s1.size < 16 && s1.size * total <= 256) || (Map.isEmpty s1.usages && s1.size < 48 && s1.size * total <= 192)))
         || (isEffectAbs a && (total == 1 || (call == total && ((s1.size < 16 && s1.size * total <= 256) || (Map.isEmpty s1.usages && s1.size < 48 && s1.size * total <= 192)))))
         || (isCheapPartialApp a && total == 1)
         || (isKnownEffect a && total == 1)
+
+hasIndexAccessor :: BackendExpr -> Boolean
+hasIndexAccessor expr = case untypedExpr expr of
+  ExprSyntax _ (Accessor _ (GetIndex _)) -> true
+  ExprSyntax _ (Accessor inner _) -> hasIndexAccessor inner
+  _ -> false
 
 -- | True for an unsaturated partial application whose head and arguments do no
 -- | work when evaluated (only trivial/known-size values, lambdas, or nested
