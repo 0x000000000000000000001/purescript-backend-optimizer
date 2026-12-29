@@ -383,6 +383,8 @@ inlineCallBlock = case _ of
     Just expr
   [ EsExpr _ (EsIfElse a [ EsExpr _ (EsReturn (Just b)) ] []), EsExpr _ (EsReturn (Just c)) ] ->
     Just $ build $ EsTernary a b c
+  [ EsExpr _ (EsIfElse a [ EsExpr _ (EsReturn (Just b)) ] []), c@(EsExpr _ (EsRuntime EsFail)) ] ->
+    Just $ build $ EsTernary a b c
   _ ->
     Nothing
 

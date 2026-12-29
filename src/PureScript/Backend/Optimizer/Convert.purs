@@ -312,6 +312,13 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
       mn <- qualifiedModuleName qi
       mn <$ guard (mn /= mod.name && mn /= ModuleName "Prim")
 
+    finalBindings :: Array (BackendBindingGroup Ident NeutralExpr)
+    finalBindings = case env.optimizationProfile of
+      Release ->
+        map (\g -> g { bindings = map (map Semantics.elimIdentityCtorsNeutral) g.bindings }) usedBindings.value
+      Dev ->
+        usedBindings.value
+
   Tuple moduleBindings.accum.optimizationSteps $
     { name: mod.name
     , comments: mod.comments
@@ -319,7 +326,7 @@ toBackendModuleWithoutSourceUsage (Module mod) env = do
     , classDecls: mod.classDecls
     , imports: usedImports
     , dataTypes: Map.filter (Array.any (isBindingUsed usedBindings.accum) <<< Map.toUnfoldable <<< _.constructors) dataTypes
-    , bindings: usedBindings.value
+    , bindings: finalBindings
     , exports: localExports
     , reExports: Set.fromFoldable mod.reExports
     , implementations: moduleBindings.accum.moduleImplementations
