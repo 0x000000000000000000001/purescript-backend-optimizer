@@ -8,7 +8,11 @@ fn purust_cache_effect(f: impl Fn() -> Value + 'static) -> Value {
 
 pub fn PureScript_Backend_Optimizer_Cache_beginPurmetaBuild() -> Value {
     purust_cache_effect(|| {
-        *PURUST_IMPLEMENTATIONS.lock().unwrap() = Some(std::collections::HashMap::new());
+        let old = PURUST_IMPLEMENTATIONS
+            .lock()
+            .unwrap()
+            .replace(std::collections::HashMap::new());
+        drop(old);
         Value::Unit
     })
 }
