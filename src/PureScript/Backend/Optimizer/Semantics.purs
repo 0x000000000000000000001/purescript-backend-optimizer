@@ -56,6 +56,7 @@ module PureScript.Backend.Optimizer.Semantics
   , instantiateNeutralTypes
   , instantiateNeutralTypesWith
   , foldBackendExpr
+  , elimIdentityCtorsNeutral
   , hasLocalRec
   ) where
 
@@ -1734,6 +1735,9 @@ evalAccessor env lhs accessor = floatLet lhs case _ of
     evalAccessor env (run (eraseTypeVars vars)) accessor
   SemTypeApp _ a ->
     evalAccessor env a accessor
+  SemRef (EvalLocal _ _) [] sem
+    | Just proj <- projectTrivialLocalField accessor (deref (force sem)) ->
+        proj
   SemRef ref spine sem ->
     evalRef env ref spine (ExternAccessor accessor) sem
   NeutLit (LitRecord props)
@@ -1764,6 +1768,38 @@ evalAccessor env lhs accessor = floatLet lhs case _ of
     NeutFail err
   lhs' ->
     NeutAccessor lhs' accessor
+  where
+  projectTrivialLocalField acc val = case acc, val of
+    GetCtorField _ _ _ _ _ n, NeutData _ _ _ _ fields
+      | Just (Tuple _ fieldSem) <- Array.index fields n
+      , isTrivialProjectedField fieldSem ->
+          Just fieldSem
+    GetProp prop, NeutLit (LitRecord props)
+      | Just fieldSem <- Array.findMap (\(Prop p v) -> guard (p == prop) $> v) props
+      , isTrivialProjectedField fieldSem ->
+          Just fieldSem
+    GetProp prop, NeutUpdate _ props
+      | Just fieldSem <- Array.findMap (\(Prop p v) -> guard (p == prop) $> v) props
+      , isTrivialProjectedField fieldSem ->
+          Just fieldSem
+    _, _ -> Nothing
+
+  isTrivialProjectedField = case _ of
+    SemTyped _ a -> isTrivialProjectedField a
+    SemTypeApp _ a -> isTrivialProjectedField a
+    NeutLocal _ _ -> true
+    NeutVar _ -> true
+    NeutStop _ -> true
+    SemRef (EvalLocal _ _) [] _ -> true
+    SemRef (EvalExtern _) [] _ -> true
+    NeutLit lit -> case lit of
+      LitInt _ -> true
+      LitNumber _ -> true
+      LitString s -> CodeUnits.length s <= 32
+      LitChar _ -> true
+      LitBoolean _ -> true
+      _ -> false
+    _ -> false
 
 -- | Évalue la mise à jour d'un enregistrement (record update).
 evalUpdate :: BackendSemantics -> Array (Prop BackendSemantics) -> BackendSemantics
@@ -3387,8 +3423,195 @@ build ctx = case _ of
     expr
   PrimOp (Op1 OpBooleanNot (ExprSyntax _ (PrimOp (Op1 OpBooleanNot expr)))) ->
     expr
+  PrimOp (Op2 op2 lhs rhs)
+    | Just folded <- simplifyReflexiveOp2 ctx op2 lhs rhs ->
+        folded
   expr ->
     buildDefault ctx expr
+
+-- | Fold reflexive comparisons and idempotent/annihilating binary operations
+-- | when both operands are pure, total, and syntactically identical (ignoring
+-- | type wrappers). Explicitly excludes `OpNumberOrd` and `OpNumberNum` to
+-- | preserve IEEE-754 `NaN`, `-0.0`, and `+/-Infinity` semantics.
+simplifyReflexiveOp2 :: Ctx -> BackendOperator2 -> BackendExpr -> BackendExpr -> Maybe BackendExpr
+simplifyReflexiveOp2 ctx op2 lhs rhs =
+  if isPureTotalExpr lhs && eqUntypedBackendExpr lhs rhs then
+    case op2 of
+      OpIntOrd ord -> Just $ build ctx $ Lit $ LitBoolean (reflexiveOrdResult ord)
+      OpStringOrd ord -> Just $ build ctx $ Lit $ LitBoolean (reflexiveOrdResult ord)
+      OpCharOrd ord -> Just $ build ctx $ Lit $ LitBoolean (reflexiveOrdResult ord)
+      OpBooleanOrd ord -> Just $ build ctx $ Lit $ LitBoolean (reflexiveOrdResult ord)
+      OpIntNum OpSubtract -> Just $ build ctx $ Lit $ LitInt 0
+      OpIntBitXor -> Just $ build ctx $ Lit $ LitInt 0
+      OpIntBitAnd -> Just lhs
+      OpIntBitOr -> Just lhs
+      OpBooleanAnd -> Just lhs
+      OpBooleanOr -> Just lhs
+      _ -> Nothing
+  else
+    Nothing
+  where
+  reflexiveOrdResult = case _ of
+    OpEq -> true
+    OpLte -> true
+    OpGte -> true
+    OpNotEq -> false
+    OpLt -> false
+    OpGt -> false
+
+-- | Conservative purity and totality predicate for algebraic simplifications
+-- | that drop duplicate evaluations. Never admits effects, `Fail`, unchecked
+-- | indexing, integer division/modulo, or unknown functions.
+isPureTotalExpr :: BackendExpr -> Boolean
+isPureTotalExpr = go
+  where
+  go = case _ of
+    ExprSyntax _ (Typed _ inner) -> go inner
+    ExprSyntax _ (Syn.TypeApp inner _) -> go inner
+    ExprSyntax _ (Local _ _) -> true
+    ExprSyntax _ (Lit lit) -> case lit of
+      LitInt _ -> true
+      LitNumber _ -> true
+      LitString _ -> true
+      LitChar _ -> true
+      LitBoolean _ -> true
+      LitArray xs -> Array.all go xs
+      LitRecord ps -> Array.all (\(Prop _ v) -> go v) ps
+    ExprSyntax _ (Var qual) -> not (isUnsafeEffectQual qual)
+    ExprSyntax _ (Accessor base acc) -> case acc of
+      GetProp _ -> go base
+      GetCtorField _ _ _ _ _ _ -> go base
+      GetIndex _ -> false
+    ExprSyntax _ (CtorSaturated _ _ _ _ fs) -> Array.all (go <<< snd) fs
+    ExprSyntax _ (PrimOp op) -> case op of
+      Op1 _ a -> go a
+      Op2 op2 a b -> case op2 of
+        OpArrayIndex -> false
+        OpIntNum OpDivide -> false
+        OpIntNum OpMod -> false
+        _ -> go a && go b
+    ExprSyntax _ (App fn args) ->
+      isKnownTotalPureFn fn && NonEmptyArray.all go args
+    _ -> false
+
+  isKnownTotalPureFn e = case unwrapBackendExpr e of
+    ExprSyntax _ (Var (Qualified (Just (ModuleName mn)) (Ident nm))) ->
+      case mn, nm of
+        "Data.String.CodeUnits", "length" -> true
+        "Data.String.CodeUnits", "take" -> true
+        "Data.String.CodeUnits", "drop" -> true
+        "Data.String.CodeUnits", "singleton" -> true
+        "Data.String.CodePoints", "length" -> true
+        "Data.String.CodePoints", "singleton" -> true
+        "Data.String.CodePoints", "toCodePointArray" -> true
+        "Data.String.Common", "toLower" -> true
+        "Data.String.Common", "toUpper" -> true
+        "Data.String.Common", "trim" -> true
+        "Data.Array", "length" -> true
+        "Data.Array", "null" -> true
+        "Data.Int", "toNumber" -> true
+        "Data.Enum", "fromEnum" -> true
+        "Data.Semigroup", "concatString" -> true
+        "Data.Semigroup", "concatArray" -> true
+        _, _ -> false
+    _ -> false
+
+-- | Structural equality on pure `BackendExpr` nodes ignoring `Typed`/`TypeApp`
+-- | wrappers and `BackendAnalysis` caches (with alpha-equivalence for binders).
+eqUntypedBackendExpr :: BackendExpr -> BackendExpr -> Boolean
+eqUntypedBackendExpr = alphaEqBackendExpr
+
+alphaEqBackendExpr :: BackendExpr -> BackendExpr -> Boolean
+alphaEqBackendExpr = go Map.empty
+  where
+  go :: Map Level Level -> BackendExpr -> BackendExpr -> Boolean
+  go ren a0 b0 = case unwrapBackendExpr a0, unwrapBackendExpr b0 of
+    ExprSyntax _ sa, ExprSyntax _ sb -> goSyntax ren sa sb
+    ExprRewrite _ ra, ExprRewrite _ rb -> Map.isEmpty ren && ra == rb
+    _, _ -> false
+
+  goLevel ren l1 l2 = fromMaybe l1 (Map.lookup l1 ren) == l2
+
+  goArray ren xs ys =
+    Array.length xs == Array.length ys
+      && Foldable.and (Array.zipWith (go ren) xs ys)
+
+  goNea ren xs ys =
+    NonEmptyArray.length xs == NonEmptyArray.length ys
+      && Foldable.and (NonEmptyArray.zipWith (go ren) xs ys)
+
+  goProps ren xs ys =
+    Array.length xs == Array.length ys
+      && Foldable.and (Array.zipWith (\(Prop k1 v1) (Prop k2 v2) -> k1 == k2 && go ren v1 v2) xs ys)
+
+  goFields ren xs ys =
+    Array.length xs == Array.length ys
+      && Foldable.and (Array.zipWith (\(Tuple k1 v1) (Tuple k2 v2) -> k1 == k2 && go ren v1 v2) xs ys)
+
+  bindArgs ren a1 a2 =
+    foldl (\m (Tuple (Tuple _ l1) (Tuple _ l2)) -> Map.insert l1 l2 m) ren (Array.zip a1 a2)
+
+  goSyntax ren sa sb = case sa, sb of
+    Var q1, Var q2 -> eqQualifiedIdent q1 q2
+    Local _ l1, Local _ l2 -> goLevel ren l1 l2
+    Lit la, Lit lb -> case la, lb of
+      LitInt x, LitInt y -> x == y
+      LitNumber x, LitNumber y -> x == y
+      LitString x, LitString y -> x == y
+      LitChar x, LitChar y -> x == y
+      LitBoolean x, LitBoolean y -> x == y
+      LitArray xs, LitArray ys -> goArray ren xs ys
+      LitRecord xs, LitRecord ys -> goProps ren xs ys
+      _, _ -> false
+    App f1 as1, App f2 as2 -> go ren f1 f2 && goNea ren as1 as2
+    UncurriedApp f1 as1, UncurriedApp f2 as2 -> go ren f1 f2 && goArray ren as1 as2
+    UncurriedEffectApp f1 as1, UncurriedEffectApp f2 as2 -> go ren f1 f2 && goArray ren as1 as2
+    Abs a1 b1, Abs a2 b2 ->
+      NonEmptyArray.length a1 == NonEmptyArray.length a2
+        && go (bindArgs ren (NonEmptyArray.toArray a1) (NonEmptyArray.toArray a2)) b1 b2
+    UncurriedAbs a1 b1, UncurriedAbs a2 b2 ->
+      Array.length a1 == Array.length a2
+        && go (bindArgs ren a1 a2) b1 b2
+    UncurriedEffectAbs a1 b1, UncurriedEffectAbs a2 b2 ->
+      Array.length a1 == Array.length a2
+        && go (bindArgs ren a1 a2) b1 b2
+    Accessor e1 ac1, Accessor e2 ac2 -> ac1 == ac2 && go ren e1 e2
+    Update e1 ps1, Update e2 ps2 -> go ren e1 e2 && goProps ren ps1 ps2
+    CtorSaturated q1 ct1 ty1 tag1 fs1, CtorSaturated q2 ct2 ty2 tag2 fs2 ->
+      eqQualifiedIdent q1 q2 && ct1 == ct2 && ty1 == ty2 && eqIdents tag1 tag2 && goFields ren fs1 fs2
+    CtorDef ct1 ty1 tag1 fs1, CtorDef ct2 ty2 tag2 fs2 ->
+      ct1 == ct2 && ty1 == ty2 && eqIdents tag1 tag2 && fs1 == fs2
+    Let _ l1 v1 b1, Let _ l2 v2 b2 ->
+      go ren v1 v2 && go (Map.insert l1 l2 ren) b1 b2
+    LetRec l1 bs1 b1, LetRec l2 bs2 b2 ->
+      let
+        ren' = Map.insert l1 l2 ren
+        bsA = NonEmptyArray.toArray bs1
+        bsB = NonEmptyArray.toArray bs2
+      in
+        Array.length bsA == Array.length bsB
+          && Foldable.and (Array.zipWith (\(Tuple k1 v1) (Tuple k2 v2) -> eqIdents k1 k2 && go ren' v1 v2) bsA bsB)
+          && go ren' b1 b2
+    EffectBind _ l1 v1 b1, EffectBind _ l2 v2 b2 ->
+      go ren v1 v2 && go (Map.insert l1 l2 ren) b1 b2
+    EffectPure e1, EffectPure e2 -> go ren e1 e2
+    EffectDefer e1, EffectDefer e2 -> go ren e1 e2
+    Branch ps1 d1, Branch ps2 d2 ->
+      NonEmptyArray.length ps1 == NonEmptyArray.length ps2
+        && Foldable.and (NonEmptyArray.zipWith (\(Pair c1 b1) (Pair c2 b2) -> go ren c1 c2 && go ren b1 b2) ps1 ps2)
+        && go ren d1 d2
+    PrimOp op1, PrimOp op2 -> case op1, op2 of
+      Op1 o1 a1, Op1 o2 a2 -> o1 == o2 && go ren a1 a2
+      Op2 o1 a1 b1, Op2 o2 a2 b2 -> o1 == o2 && go ren a1 a2 && go ren b1 b2
+      _, _ -> false
+    PrimEffect ef1, PrimEffect ef2 -> case ef1, ef2 of
+      EffectRefNew a1, EffectRefNew a2 -> go ren a1 a2
+      EffectRefRead a1, EffectRefRead a2 -> go ren a1 a2
+      EffectRefWrite a1 b1, EffectRefWrite a2 b2 -> go ren a1 a2 && go ren b1 b2
+      _, _ -> false
+    PrimUndefined, PrimUndefined -> true
+    Fail m1, Fail m2 -> m1 == m2
+    _, _ -> false
 
 -- | O(N) branch-list builder equivalent to `foldr (buildBranchCond ctx) def0 pairs`:
 -- | accumulates consecutive unsimplified arms before calling `build ctx (Branch ...)` once,
@@ -3415,28 +3638,33 @@ buildBranchList ctx pairs def0 =
       | i < 0 = flush acc curDef
       | otherwise = case Array.index pairs i of
           Nothing -> flush acc curDef
-          Just pair@(Pair expr1 body1) -> case acc of
-            List.Nil ->
-              case simplifyCondIsTag ctx pair curDef of
-                Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
-                Nothing -> case simplifyCondBoolean ctx pair curDef of
+          Just pair@(Pair expr1 body1) -> case untypedExpr expr1 of
+            ExprSyntax _ (Lit (LitBoolean true)) ->
+              let Tuple a d = unpack body1 in go (i - 1) a d
+            ExprSyntax _ (Lit (LitBoolean false)) ->
+              go (i - 1) acc curDef
+            _ -> case acc of
+              List.Nil ->
+                case simplifyCondIsTag ctx pair curDef of
                   Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
-                  Nothing -> case simplifyCondLiftAnd ctx pair curDef of
+                  Nothing -> case simplifyCondBoolean ctx pair curDef of
                     Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
-                    Nothing -> case simplifyCondRedundantElse ctx pair curDef of
+                    Nothing -> case simplifyCondLiftAnd ctx pair curDef of
                       Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
-                      Nothing -> go (i - 1) (List.Cons pair List.Nil) curDef
-            List.Cons (Pair pHead body2) _ ->
-              if isSingleArmBranch (untypedExpr body1) then
-                let Tuple a d = unpack (buildBranchCond ctx pair (flush acc curDef))
-                in go (i - 1) a d
-              else
-                case untypedExpr pHead of
-                  ExprSyntax _ (PrimOp (Op1 OpBooleanNot expr2)) | expr1 == expr2 ->
-                    let Tuple a d = unpack (buildBranchCond ctx pair body2)
-                    in go (i - 1) a d
-                  _ ->
-                    go (i - 1) (List.Cons pair acc) curDef
+                      Nothing -> case simplifyCondRedundantElse ctx pair curDef of
+                        Just expr -> let Tuple a d = unpack expr in go (i - 1) a d
+                        Nothing -> go (i - 1) (List.Cons pair List.Nil) curDef
+              List.Cons (Pair pHead body2) _ ->
+                if isSingleArmBranch (untypedExpr body1) then
+                  let Tuple a d = unpack (buildBranchCond ctx pair (flush acc curDef))
+                  in go (i - 1) a d
+                else
+                  case untypedExpr pHead of
+                    ExprSyntax _ (PrimOp (Op1 OpBooleanNot expr2)) | expr1 == expr2 ->
+                      let Tuple a d = unpack (buildBranchCond ctx pair body2)
+                      in go (i - 1) a d
+                    _ ->
+                      go (i - 1) (List.Cons pair acc) curDef
 
     Tuple initAcc initDef = unpack def0
   in
@@ -3444,7 +3672,11 @@ buildBranchList ctx pairs def0 =
 
 -- | Reconstruit une condition de branche (case) tout en essayant de la simplifier.
 buildBranchCond :: Ctx -> Pair BackendExpr -> BackendExpr -> BackendExpr
-buildBranchCond ctx pair def
+buildBranchCond ctx pair@(Pair cond body) def
+  | ExprSyntax _ (Lit (LitBoolean true)) <- untypedExpr cond =
+      body
+  | ExprSyntax _ (Lit (LitBoolean false)) <- untypedExpr cond =
+      def
   | Just expr <- simplifyCondIsTag ctx pair def =
       expr
   | Just expr <- simplifyCondBoolean ctx pair def =
@@ -3515,7 +3747,7 @@ simplifyCondLiftAnd :: Ctx -> Pair BackendExpr -> BackendExpr -> Maybe BackendEx
 simplifyCondLiftAnd ctx (Pair x yExpr) def1
   | ExprSyntax _ (Branch pairs def2) <- untypedExpr yExpr
   , [ Pair y z ] <- NonEmptyArray.toArray pairs
-  , def1 == def2 =
+  , alphaEqBackendExpr def1 def2 =
       Just $ buildBranchCond ctx (Pair (build ctx (PrimOp (Op2 OpBooleanAnd x y))) z) def1
   | otherwise =
       Nothing
@@ -3650,15 +3882,13 @@ shouldDistributeBranches ident level a body =
                     | level /= level2
                     , not (Map.member level (unwrap (analysisOf rest)).usages)
                     , BackendAnalysis sb <- analysisOf binding2
-                    , sb.size <= 128
                     , Just (Usage usb) <- Map.lookup level sb.usages
                     , usb.total == usb.access + usb.case
-                    , withinBranchDistBudget level branches def binding2 ->
+                    , withinBranchDistBudget level branches def sb.size binding2 ->
                         Just $ ExprRewrite (withRewrite analysis) $
                           RewriteDistBranchesLetBinding ident level branches def tys ident2 level2 binding2 rest
                   _
-                    | s2.size <= 128
-                    , withinBranchDistBudget level branches def body ->
+                    | withinBranchDistBudget level branches def s2.size body ->
                         Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesLet ident level branches def body
                     | otherwise ->
                         Nothing
@@ -3677,17 +3907,20 @@ shouldDistributeBranches ident level a body =
 
 -- | Estimate continuation duplication when pushing `consumer` (scrutinizing
 -- | `level`) to every non-`Fail` leaf of `Branch branches def`.
--- | - Disjoint tag dispatch (`extraDup == 0`) always passes (0 duplication).
--- | - Multi-arm duplication (`extraDup > 0`) is capped at
+-- | - Disjoint tag dispatch (`extraDup == 0`) or single non-`Fail` leaf
+-- |   (`totalLeaves <= 1`) duplicates 0 AST nodes and passes up to size 2000.
+-- | - Multi-arm duplication (`extraDup > 0`) is capped at `consumerSize <= 128`,
 -- |   `maxDistBranchDuplication` extra nodes, `expanded <= 128`, and forbids
 -- |   duplicating consumer arms that themselves contain nested `Branch`es.
-withinBranchDistBudget :: Level -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> BackendExpr -> Boolean
-withinBranchDistBudget level branches def consumer =
+withinBranchDistBudget :: Level -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> Int -> BackendExpr -> Boolean
+withinBranchDistBudget level branches def consumerSize consumer =
   let
     summary = collectBranchLeaves branches def
   in
-    if summary.overflow || summary.totalLeaves <= 1 then
-      not summary.overflow
+    if summary.overflow then
+      false
+    else if summary.totalLeaves <= 1 then
+      consumerSize <= 2000
     else
       case untypedExpr consumer of
         ExprSyntax _ (Branch cBranches cDef)
@@ -3699,13 +3932,13 @@ withinBranchDistBudget level branches def consumer =
             extraDup = (summary.totalLeaves - 1) * scSize
             expanded = summary.totalLeaves * scSize
           in
-            extraDup <= maxDistBranchDuplication && expanded <= 128
+            consumerSize <= 128 && extraDup <= maxDistBranchDuplication && expanded <= 128
   where
   maxTrackedLeaves = 64
 
   collectBranchLeaves bs d =
     let
-      init = { totalLeaves: 0, ctorCounts: Map.empty, otherLeaves: 0, overflow: false }
+      init = { totalLeaves: 0, ctorCounts: Map.empty, ctorAllAlphaEq: Map.empty, otherLeaves: 0, overflow: false }
       afterBs = Foldable.foldl (\st (Pair _ arm) -> visitLeaf st arm) init bs
     in
       visitLeaf afterBs d
@@ -3731,6 +3964,15 @@ withinBranchDistBudget level branches def consumer =
                 )
                 qual
                 st.ctorCounts
+            , ctorAllAlphaEq = Map.alter
+                ( case _ of
+                    Nothing -> Just (Just expr)
+                    Just (Just prev) ->
+                      if alphaEqBackendExpr prev expr then Just (Just prev) else Just Nothing
+                    Just Nothing -> Just Nothing
+                )
+                qual
+                st.ctorAllAlphaEq
             }
         _ ->
           st
@@ -3761,7 +4003,14 @@ withinBranchDistBudget level branches def consumer =
         , extraDup: 0
         , expanded: 0
         , dupNestedBranch: false
+        , allDupAlphaFallback: true
         }
+      isAlphaEqPair tag k =
+        k == 2
+          && summary.otherLeaves == 0
+          && case Map.lookup tag summary.ctorAllAlphaEq of
+              Just (Just _) -> true
+              _ -> false
       step st (Pair cond armBody) =
         let
           armSize = (unwrap (analysisOf armBody)).size
@@ -3771,12 +4020,14 @@ withinBranchDistBudget level branches def consumer =
               let
                 kCtor = fromMaybe 0 (Map.lookup tag st.remaining)
                 k = kCtor + summary.otherLeaves
+                alphaPairOk = k <= 1 || (isAlphaEqPair tag k && not (containsChainedBranchDist armBody))
               in
                 st
                   { remaining = Map.delete tag st.remaining
                   , extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
                   , expanded = st.expanded + k * armSize
                   , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                  , allDupAlphaFallback = st.allDupAlphaFallback && alphaPairOk
                   }
             Nothing ->
               case matchGuardedIsTag level cond of
@@ -3789,6 +4040,7 @@ withinBranchDistBudget level branches def consumer =
                       { extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
                       , expanded = st.expanded + k * armSize
                       , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                      , allDupAlphaFallback = st.allDupAlphaFallback && k <= 1
                       }
                 Nothing ->
                   let
@@ -3798,6 +4050,7 @@ withinBranchDistBudget level branches def consumer =
                       { extraDup = st.extraDup + (if k > 1 then (k - 1) * armSize else 0)
                       , expanded = st.expanded + k * armSize
                       , dupNestedBranch = st.dupNestedBranch || (k > 1 && containsBranch armBody)
+                      , allDupAlphaFallback = st.allDupAlphaFallback && k <= 1
                       }
       afterArms = Foldable.foldl step init cBranches
       kDef = sumMapValues afterArms.remaining + summary.otherLeaves
@@ -3805,9 +4058,59 @@ withinBranchDistBudget level branches def consumer =
       totalExtra = afterArms.extraDup + (if kDef > 1 then (kDef - 1) * defSize else 0)
       totalExpanded = afterArms.expanded + kDef * defSize
       dupNested = afterArms.dupNestedBranch || (kDef > 1 && containsBranch cDef)
+      alphaFallbackOk =
+        afterArms.allDupAlphaFallback
+          && kDef <= 1
+          && consumerSize <= 128
+          && totalExpanded <= 256
     in
-      totalExtra == 0
-        || (not dupNested && totalExtra <= maxDistBranchDuplication && totalExpanded <= 128)
+      (totalExtra == 0 && consumerSize <= 2000)
+        || alphaFallbackOk
+        || (consumerSize <= 128 && not dupNested && totalExtra <= maxDistBranchDuplication && totalExpanded <= 128)
+
+  -- True when `expr` contains a nested `Let _ _ (Branch >=2 leaves) (Branch _ _)`
+  -- (a chained multi-step bind/alt that could multiply duplication across steps).
+  containsChainedBranchDist = go
+    where
+    isMultiLeafBranchExpr e = case untypedExpr e of
+      ExprSyntax _ (Branch bs d) ->
+        let s = collectBranchLeaves bs d
+        in s.overflow || s.totalLeaves >= 2
+      _ -> false
+    isBranchExpr e = case untypedExpr e of
+      ExprSyntax _ (Branch _ _) -> true
+      _ -> false
+    go = case _ of
+      ExprSyntax _ (Typed _ inner) -> go inner
+      ExprSyntax _ (Syn.TypeApp inner _) -> go inner
+      ExprSyntax _ (Let _ _ a b) ->
+        (isMultiLeafBranchExpr a && isBranchExpr b) || go a || go b
+      ExprSyntax _ (LetRec _ bs b) -> Foldable.any (go <<< snd) bs || go b
+      ExprSyntax _ (Branch ps d) ->
+        Foldable.any (\(Pair c b) -> go c || go b) ps || go d
+      ExprSyntax _ (EffectBind _ _ a b) -> go a || go b
+      ExprSyntax _ (EffectDefer a) -> go a
+      ExprSyntax _ (EffectPure a) -> go a
+      ExprSyntax _ (App fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (UncurriedApp fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (UncurriedEffectApp fn args) -> go fn || Foldable.any go args
+      ExprSyntax _ (Accessor a _) -> go a
+      ExprSyntax _ (Update a ps) -> go a || Foldable.any (go <<< propValue) ps
+      ExprSyntax _ (CtorSaturated _ _ _ _ fs) -> Foldable.any (go <<< snd) fs
+      ExprSyntax _ (PrimOp op) -> Foldable.any go op
+      ExprSyntax _ (PrimEffect eff) -> Foldable.any go eff
+      ExprSyntax _ (Lit lit) -> Foldable.any go lit
+      ExprSyntax _ (Abs _ b) -> go b
+      ExprSyntax _ (UncurriedAbs _ b) -> go b
+      ExprSyntax _ (UncurriedEffectAbs _ b) -> go b
+      ExprSyntax _ _ -> false
+      ExprRewrite _ rw -> case rw of
+        RewriteDistBranchesLet _ _ _ _ _ -> true
+        RewriteDistBranchesLetBinding _ _ _ _ _ _ _ _ _ -> true
+        RewriteInline _ _ a b -> go a || go b
+        RewriteUncurry _ _ _ a b -> go a || go b
+        RewriteUnpackOp _ _ _ b -> go b
+        _ -> false
 
   containsBranch = go
     where
@@ -3889,7 +4192,7 @@ shouldDistributeBranchPrimOp2L analysis1 branches def op2 rhs =
 -- | Distribue un opérateur primitif binaire (argument droit) sur les branches d'une conditionnelle.
 shouldDistributeBranchPrimOp2R :: BackendAnalysis -> NonEmptyArray (Pair BackendExpr) -> BackendExpr -> BackendExpr -> BackendOperator2 -> Maybe BackendExpr
 shouldDistributeBranchPrimOp2R analysis1 branches def lhs op2 =
-  if (unwrap (analysisOf lhs)).complexity <= Deref then do
+  if op2 /= OpBooleanAnd && op2 /= OpBooleanOr && (unwrap (analysisOf lhs)).complexity <= Deref then do
     -- TODO: Not sure what what to do about analysis, or if it matters.
     let analysis = bump $ analysis1 <> capture CaptureBranch (analysisOf lhs)
     Just $ ExprRewrite (withRewrite analysis) $ RewriteDistBranchesOp branches def (DistPrimOp2R lhs op2)
@@ -4788,6 +5091,172 @@ optimize traceSteps ctx env (Qualified mn (Ident id)) initN originalExpr =
                   Just $ build c (Let ident outLvl val' body')
       _ ->
         Nothing
+
+-- | Final post-inlining cleanup on emitted `NeutralExpr` bindings (never applied
+-- | to `ExternImpl` bodies stored for inlining, so inlined combinators like `alt`
+-- | preserve `us.total == us.access + us.case` for `shouldDistributeBranches` at
+-- | call sites). Inside a `Branch` arm guarded by `OpIsTag qual (Local id lvl)`,
+-- | eliminates redundant same-type identity constructor reconstructions
+-- | `CtorSaturated qual [GetCtorField qual lvl 0..k-1]` in favor of `Local id lvl`.
+elimIdentityCtorsNeutral :: NeutralExpr -> NeutralExpr
+elimIdentityCtorsNeutral = go Map.empty Map.empty Nothing
+  where
+  outerTyOf :: NeutralExpr -> Maybe ExprType
+  outerTyOf = case _ of
+    NeutralExpr (Typed ty _) -> Just ty
+    _ -> Nothing
+
+  unwrapNeutral :: NeutralExpr -> NeutralExpr
+  unwrapNeutral = case _ of
+    NeutralExpr (Typed _ inner) -> unwrapNeutral inner
+    NeutralExpr (Syn.TypeApp inner _) -> unwrapNeutral inner
+    other -> other
+
+  extractFuncParamTys :: Maybe ExprType -> Array ExprType
+  extractFuncParamTys = case _ of
+    Just (ForAll _ inner) -> extractFuncParamTys (Just inner)
+    Just (ConstrainedType _ inner) -> extractFuncParamTys (Just inner)
+    Just (Func ps _) -> ps
+    _ -> []
+
+  bindParamTys :: Array (Tuple (Maybe Ident) Level) -> Maybe ExprType -> Map Level ExprType -> Map Level ExprType
+  bindParamTys params mbTy m =
+    foldl
+      (\acc (Tuple (Tuple _ lvl) ty) -> Map.insert lvl ty acc)
+      m
+      (Array.zip params (extractFuncParamTys mbTy))
+
+  collectKnownTags :: NeutralExpr -> Map Level (Tuple (Qualified Ident) (Maybe Ident)) -> Map Level (Tuple (Qualified Ident) (Maybe Ident))
+  collectKnownTags cond acc = case unwrapNeutral cond of
+    NeutralExpr (PrimOp (Op1 (OpIsTag qual) scrut)) ->
+      case unwrapNeutral scrut of
+        NeutralExpr (Local id lvl) -> Map.insert lvl (Tuple qual id) acc
+        _ -> acc
+    NeutralExpr (PrimOp (Op2 OpBooleanAnd lhs rhs)) ->
+      collectKnownTags rhs (collectKnownTags lhs acc)
+    _ -> acc
+
+  matchIdentityCtor
+    :: Map Level (Tuple (Qualified Ident) (Maybe Ident))
+    -> Map Level ExprType
+    -> Maybe ExprType
+    -> Qualified Ident
+    -> Array (Tuple String NeutralExpr)
+    -> Maybe (Tuple (Maybe Ident) Level)
+  matchIdentityCtor knownTag localTys expectedTy qual fields
+    | Array.null fields = Nothing
+    | otherwise = checkFields 0 Nothing
+        where
+        n = Array.length fields
+        checkFields i mbLvl
+          | i >= n = case mbLvl of
+              Nothing -> Nothing
+              Just lvl -> case Map.lookup lvl knownTag of
+                Just (Tuple knownQual id) | eqQualifiedIdent knownQual qual ->
+                  case Map.lookup lvl localTys, expectedTy of
+                    Nothing, Nothing -> Just (Tuple id lvl)
+                    Just t1, Just t2 | t1 == t2 -> Just (Tuple id lvl)
+                    _, _ -> Nothing
+                _ -> Nothing
+          | otherwise = case Array.index fields i of
+              Just (Tuple _ fExpr) -> case unwrapNeutral fExpr of
+                NeutralExpr (Accessor base (GetCtorField qf _ _ _ _ idx))
+                  | idx == i
+                  , eqQualifiedIdent qf qual
+                  , NeutralExpr (Local _ lvl) <- unwrapNeutral base ->
+                      case mbLvl of
+                        Nothing -> checkFields (i + 1) (Just lvl)
+                        Just prev | prev == lvl -> checkFields (i + 1) mbLvl
+                        _ -> Nothing
+                _ -> Nothing
+              Nothing -> Nothing
+
+  go
+    :: Map Level (Tuple (Qualified Ident) (Maybe Ident))
+    -> Map Level ExprType
+    -> Maybe ExprType
+    -> NeutralExpr
+    -> NeutralExpr
+  go knownTag localTys expectedTy expr@(NeutralExpr syn) = case syn of
+    Typed ty inner ->
+      NeutralExpr (Typed ty (go knownTag localTys (Just ty) inner))
+    Syn.TypeApp inner ty ->
+      NeutralExpr (Syn.TypeApp (go knownTag localTys Nothing inner) ty)
+    CtorSaturated qual ct ty tag fields ->
+      case matchIdentityCtor knownTag localTys expectedTy qual fields of
+        Just (Tuple id lvl) ->
+          NeutralExpr (Local id lvl)
+        Nothing ->
+          NeutralExpr (CtorSaturated qual ct ty tag (map (\(Tuple k v) -> Tuple k (go knownTag localTys Nothing v)) fields))
+    Let ident lvl binding body ->
+      let
+        binding' = go knownTag localTys Nothing binding
+        localTys' = case outerTyOf binding of
+          Just ty -> Map.insert lvl ty localTys
+          Nothing -> localTys
+        body' = go knownTag localTys' expectedTy body
+      in
+        NeutralExpr (Let ident lvl binding' body')
+    LetRec lvl bs body ->
+      let
+        bs' = map (\(Tuple k v) -> Tuple k (go knownTag localTys Nothing v)) bs
+        body' = go knownTag localTys expectedTy body
+      in
+        NeutralExpr (LetRec lvl bs' body')
+    Abs params body ->
+      let
+        localTys' = bindParamTys (NonEmptyArray.toArray params) expectedTy localTys
+      in
+        NeutralExpr (Abs params (go knownTag localTys' Nothing body))
+    UncurriedAbs params body ->
+      let
+        localTys' = bindParamTys params expectedTy localTys
+      in
+        NeutralExpr (UncurriedAbs params (go knownTag localTys' Nothing body))
+    UncurriedEffectAbs params body ->
+      let
+        localTys' = bindParamTys params expectedTy localTys
+      in
+        NeutralExpr (UncurriedEffectAbs params (go knownTag localTys' Nothing body))
+    EffectBind ident lvl binding body ->
+      NeutralExpr (EffectBind ident lvl (go knownTag localTys Nothing binding) (go knownTag localTys Nothing body))
+    EffectPure inner ->
+      NeutralExpr (EffectPure (go knownTag localTys Nothing inner))
+    EffectDefer inner ->
+      NeutralExpr (EffectDefer (go knownTag localTys Nothing inner))
+    Branch pairs def ->
+      let
+        pairs' = map
+          ( \(Pair c b) ->
+              let
+                c' = go knownTag localTys Nothing c
+                knownTag' = collectKnownTags c' knownTag
+                b' = go knownTag' localTys expectedTy b
+              in
+                Pair c' b'
+          )
+          pairs
+        def' = go knownTag localTys expectedTy def
+      in
+        NeutralExpr (Branch pairs' def')
+    App fn args ->
+      NeutralExpr (App (go knownTag localTys Nothing fn) (map (go knownTag localTys Nothing) args))
+    UncurriedApp fn args ->
+      NeutralExpr (UncurriedApp (go knownTag localTys Nothing fn) (map (go knownTag localTys Nothing) args))
+    UncurriedEffectApp fn args ->
+      NeutralExpr (UncurriedEffectApp (go knownTag localTys Nothing fn) (map (go knownTag localTys Nothing) args))
+    Accessor inner acc ->
+      NeutralExpr (Accessor (go knownTag localTys Nothing inner) acc)
+    Update inner ps ->
+      NeutralExpr (Update (go knownTag localTys Nothing inner) (map (\(Prop k v) -> Prop k (go knownTag localTys Nothing v)) ps))
+    PrimOp op ->
+      NeutralExpr (PrimOp (mapPrimOpDirect (go knownTag localTys Nothing) op))
+    PrimEffect eff ->
+      NeutralExpr (PrimEffect (mapPrimEffectDirect (go knownTag localTys Nothing) eff))
+    Lit lit ->
+      NeutralExpr (Lit (mapLitDirect (go knownTag localTys Nothing) lit))
+    _ ->
+      expr
 
 -- | Gèle (freeze) une expression optimisée pour la transformer en sémantique neutre, prête à être utilisée ou inlinée par d'autres modules.
 freeze :: BackendExpr -> Tuple BackendAnalysis NeutralExpr
