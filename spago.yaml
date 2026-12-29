@@ -25,6 +25,7 @@ package:
     - parallel: ">=7.0.0 <8.0.0"
     - partial: ">=4.0.0 <5.0.0"
     - prelude: ">=6.0.2 <7.0.0"
+    - purlog: "*"
     - safe-coerce: ">=2.0.0 <3.0.0"
     - st: ">=6.2.0 <7.0.0"
     - strings: ">=6.0.1 <7.0.0"
@@ -40,5 +41,9 @@ package:
       - aff: ">=8.0.0 <9.0.0"
       - exceptions: ">=6.1.0 <7.0.0"
 workspace:
+  extraPackages:
+    purlog:
+      git: https://github.com/0x000000000000000000001/purlog.git
+      ref: ab8023cc7a832726b90942d65002c73085f0842d
   buildOpts:
     censorLibraryWarnings: all
