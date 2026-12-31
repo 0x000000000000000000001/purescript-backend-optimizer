@@ -124,7 +124,7 @@ decodeTypeTable json = do
   decodeTypeTableImpl decodeTypeTablePS typeTableJson
 
 -- Native backends resolve the table without ST or Maybe/Either plumbing. The
--- JavaScript and Java implementations keep the validated PureScript algorithm.
+-- JavaScript, Java, and C# implementations delegate to the validated PureScript fallback.
 foreign import decodeTypeTableImpl
   :: (Array Json -> Either JsonDecodeError (Array ExprType))
   -> Array Json
