@@ -2979,7 +2979,7 @@ $isNonNegativeInteger = function ($value) {
     return false;
 };
 
-$decodeTypeTableImpl = function ($typeTableJson) {
+$decodeTypeTableImpl = function ($fallback, $typeTableJson) {
     $err = null;
     $tt = _cfn_decode_type_table($typeTableJson, $err);
     if ($err !== null) {

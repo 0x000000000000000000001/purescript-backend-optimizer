@@ -1,11 +1,10 @@
-// The Go backend provides a native decoder; JavaScript keeps the validated
-// PureScript algorithm (same result, no behavioural change).
-import * as TypeTable from "../PureScript.Backend.Optimizer.CoreFn.TypeTable/index.js";
+// The Go/Rust backends provide a native decoder; JavaScript keeps the validated
+// PureScript algorithm passed as the fallback argument.
 
 // This checks the JSON number before any conversion to a 32-bit PureScript Int.
 export const isNonNegativeInteger = value => Number.isInteger(value) && value >= 0;
 
-export const decodeTypeTableImpl = typeTableJson => TypeTable.decodeTypeTablePS(typeTableJson);
+export const decodeTypeTableImpl = fallback => typeTableJson => fallback(typeTableJson);
 
 // JavaScript calls the PureScript loop supplied by the caller; the Go backend
 // implements the same loop natively.

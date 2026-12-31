@@ -525,11 +525,13 @@ def isNonNegativeInteger(value):
     return False
 
 
-def decodeTypeTableImpl(typeTableJson):
-    try:
-        return (1, _resolve_type_table(typeTableJson))
-    except Exception:
-        return _TypeTable.decodeTypeTablePS(typeTableJson)
+def decodeTypeTableImpl(fallback):
+    def _step(typeTableJson):
+        try:
+            return (1, _resolve_type_table(typeTableJson))
+        except Exception:
+            return fallback(typeTableJson)
+    return _step
 
 
 def decodeArrayImpl(fallback):

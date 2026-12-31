@@ -1147,7 +1147,7 @@ func (t *ntTable) settle() {
 
 // DecodeTypeTableImpl has the same observable behaviour as the generated
 // CoreFn.Json.decodeTypeTable: a JsonDecode (Array ExprType) Either value.
-func DecodeTypeTableImpl(json gopurs_runtime.Value) gopurs_runtime.Value {
+func DecodeTypeTableImpl(_fallback, json gopurs_runtime.Value) gopurs_runtime.Value {
 	if json.Type == gopurs_runtime.TypeAny && json.UnsafePtr != nil {
 		if arr, ok := (*(*any)(json.UnsafePtr)).([]any); ok {
 			return decodeTypeTableNative(arr)

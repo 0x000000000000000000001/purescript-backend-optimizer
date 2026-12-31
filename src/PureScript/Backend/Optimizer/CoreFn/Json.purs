@@ -33,6 +33,7 @@ import Foreign.Object (Object)
 import Foreign.Object as Object
 import Partial.Unsafe (unsafePartial)
 import Prelude as Prelude
+import PureScript.Backend.Optimizer.CoreFn.TypeTable (decodeTypeTablePS)
 import PureScript.Backend.Optimizer.CoreFn.Usage (validateSourceUsageModule)
 import PureScript.Backend.Optimizer.CoreFn (Ann(..), Bind(..), Binder(..), Binding(..), BindingUsage, CaseAlternative(..), CaseGuard(..), ClassDecl, Comment(..), ConstructorType(..), DataConstructor, DataDecl, Expr(..), ExprType, Guard(..), Ident(..), Import(..), Literal(..), Meta(..), Module(..), ModuleName(..), Prop(..), ProperName(..), Qualified(..), ReExport(..), SourceBindingId(..), SourcePos, SourceSpan, SourceUsage, VariableUse, emptySpan)
 import Safe.Coerce (coerce)
@@ -120,11 +121,14 @@ decodeMeta json = do
 decodeTypeTable :: Json -> JsonDecode (Array ExprType)
 decodeTypeTable json = do
   typeTableJson <- decodeJArray json
-  decodeTypeTableImpl typeTableJson
+  decodeTypeTableImpl decodeTypeTablePS typeTableJson
 
 -- Native backends resolve the table without ST or Maybe/Either plumbing. The
--- JavaScript implementation keeps the validated PureScript algorithm.
-foreign import decodeTypeTableImpl :: Array Json -> Either JsonDecodeError (Array ExprType)
+-- JavaScript and Java implementations keep the validated PureScript algorithm.
+foreign import decodeTypeTableImpl
+  :: (Array Json -> Either JsonDecodeError (Array ExprType))
+  -> Array Json
+  -> Either JsonDecodeError (Array ExprType)
 
 
 decodeMethod :: Array ExprType -> Json -> JsonDecode (Tuple String ExprType)

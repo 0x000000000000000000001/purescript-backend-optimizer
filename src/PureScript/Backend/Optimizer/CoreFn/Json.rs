@@ -1109,7 +1109,10 @@ mod purust_module {
     }
 }
 
-pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeTypeTableImpl(input: Value) -> std::rc::Rc<Purs_Data_Either::Either> {
+pub fn PureScript_Backend_Optimizer_CoreFn_Json_decodeTypeTableImpl(
+    _fallback: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
+    input: Value,
+) -> std::rc::Rc<Purs_Data_Either::Either> {
     purust_type_table::decode(&input)
 }
 
