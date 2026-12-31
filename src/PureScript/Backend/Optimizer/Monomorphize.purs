@@ -151,7 +151,7 @@ normalizeInstantiation info = info
     ExprVar ann _ -> annHasPhantom ann
     ExprApp ann f a -> annHasPhantom ann || exprHasPhantomRows f || exprHasPhantomRows a
     ExprAccessor ann e _ -> annHasPhantom ann || exprHasPhantomRows e
-    ExprTypeApp ann e t -> annHasPhantom ann || hasPhantomRows t || exprHasPhantomRows e
+    ExprTypeApp ann e t -> annHasPhantom ann || hasTopPhantomRows t || exprHasPhantomRows e
     _ -> false
 
   annHasPhantom (Ann a) = maybe false hasPhantomRows a.type
@@ -160,7 +160,7 @@ normalizeInstantiation info = info
     ExprVar ann q -> ExprVar (mapAnn erasePhantomRows ann) q
     ExprApp ann f a -> ExprApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows f) (stripStaticPhantomRows a)
     ExprAccessor ann e p -> ExprAccessor (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) p
-    ExprTypeApp ann e t -> ExprTypeApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) (erasePhantomRows t)
+    ExprTypeApp ann e t -> ExprTypeApp (mapAnn erasePhantomRows ann) (stripStaticPhantomRows e) (eraseTopPhantomRows t)
     other -> other
 
 anyRowProp :: (ExprType -> Boolean) -> Array (Tuple String ExprType) -> Boolean
@@ -183,6 +183,7 @@ hasPhantomRows = go false
       | otherwise -> true
     Array t -> go false t
     Func args ret -> anyTy args || go false ret
+    TypeApp (TypeVar _) args -> anyTopTy args
     TypeApp c args -> go false c || anyTy args
     ForAll _ body -> go false body
     TypeLam _ body -> go false body
@@ -200,6 +201,15 @@ hasPhantomRows = go false
           Nothing -> false
           Just x -> if go false x then true else loop (i + 1)
 
+  anyTopTy xs = loop 0
+    where
+    n = Array.length xs
+    loop i
+      | i >= n = false
+      | otherwise = case Array.index xs i of
+          Nothing -> false
+          Just x -> if hasTopPhantomRows x then true else loop (i + 1)
+
   anyProp xs = loop 0
     where
     n = Array.length xs
@@ -216,7 +226,7 @@ hasPhantomRows = go false
       | i >= n = false
       | otherwise = case Array.index xs i of
           Nothing -> false
-          Just (Tuple _ a) -> if anyTy a then true else loop (i + 1)
+          Just (Tuple _ a) -> if anyTopTy a then true else loop (i + 1)
 
 mapMaybeRowProps :: (ExprType -> Maybe ExprType) -> Array (Tuple String ExprType) -> Maybe (Array (Tuple String ExprType))
 mapMaybeRowProps f xs = scan 0
@@ -267,6 +277,8 @@ erasePhantomRowsMaybe = go
       in case args', ret' of
         Nothing, Nothing -> Nothing
         _, _ -> Just (Func (fromMaybe args args') (fromMaybe ret ret'))
+    TypeApp c@(TypeVar _) args ->
+      map (TypeApp c) (mapTopTypes args)
     TypeApp c args ->
       let
         c' = go false c
@@ -302,6 +314,22 @@ erasePhantomRowsMaybe = go
           Nothing -> acc
           Just x -> build (i + 1) (Array.snoc acc (fromMaybe x (go false x)))
 
+  mapTopTypes xs = scan 0
+    where
+    n = Array.length xs
+    scan i
+      | i >= n = Nothing
+      | otherwise = case Array.index xs i of
+          Nothing -> Nothing
+          Just x -> case eraseTopPhantomRowsMaybe x of
+            Nothing -> scan (i + 1)
+            Just x' -> Just (build (i + 1) (Array.snoc (Array.take i xs) x'))
+    build i acc
+      | i >= n = acc
+      | otherwise = case Array.index xs i of
+          Nothing -> acc
+          Just x -> build (i + 1) (Array.snoc acc (fromMaybe x (eraseTopPhantomRowsMaybe x)))
+
   mapProps xs = scan 0
     where
     n = Array.length xs
@@ -327,16 +355,40 @@ erasePhantomRowsMaybe = go
       | i >= n = Nothing
       | otherwise = case Array.index xs i of
           Nothing -> Nothing
-          Just (Tuple c a) -> case mapTypes a of
+          Just (Tuple c a) -> case mapTopTypes a of
             Nothing -> scan (i + 1)
             Just a' -> Just (build (i + 1) (Array.snoc (Array.take i xs) (Tuple c a')))
     build i acc
       | i >= n = acc
       | otherwise = case Array.index xs i of
           Nothing -> acc
-          Just ca@(Tuple c a) -> case mapTypes a of
+          Just ca@(Tuple c a) -> case mapTopTypes a of
             Nothing -> build (i + 1) (Array.snoc acc ca)
             Just a' -> build (i + 1) (Array.snoc acc (Tuple c a'))
+
+-- | Keep top-level Row types intact (in substitution maps, `ExprTypeApp`
+-- | arguments, `ConstrainedType` arguments, and `TypeApp (TypeVar _)`
+-- | arguments) because a row-kinded type variable can be substituted into
+-- | `Record (TypeVar "r")`, while erasing nested phantom Rows inside field
+-- | types and all non-Row types.
+hasTopPhantomRows :: ExprType -> Boolean
+hasTopPhantomRows = case _ of
+  Row props tail -> anyRowProp hasPhantomRows props || maybe false hasTopPhantomRows tail
+  other -> hasPhantomRows other
+
+eraseTopPhantomRows :: ExprType -> ExprType
+eraseTopPhantomRows ty = fromMaybe ty (eraseTopPhantomRowsMaybe ty)
+
+eraseTopPhantomRowsMaybe :: ExprType -> Maybe ExprType
+eraseTopPhantomRowsMaybe = case _ of
+  Row props tail ->
+    let
+      props' = mapMaybeRowProps (erasePhantomRowsMaybe false) props
+      tail' = tail >>= eraseTopPhantomRowsMaybe
+    in case props', tail' of
+      Nothing, Nothing -> Nothing
+      _, _ -> Just (Row (fromMaybe props props') (maybe tail Just tail'))
+  other -> erasePhantomRowsMaybe false other
 
 -- | Keep top-level Row substitutions intact because a row-kinded type variable
 -- | can be substituted into `Record (TypeVar "r")`, while erasing nested
@@ -344,22 +396,9 @@ erasePhantomRowsMaybe = go
 erasePhantomRowsInSubst :: Map String ExprType -> Map String ExprType
 erasePhantomRowsInSubst subst =
   if Map.isEmpty subst || not (anyTopPhantom subst) then subst
-  else map goTop subst
+  else map eraseTopPhantomRows subst
   where
-  hasTopPhantom = case _ of
-    Row props tail -> anyRowProp hasPhantomRows props || maybe false hasTopPhantom tail
-    other -> hasPhantomRows other
-  anyTopPhantom = foldl (\acc v -> acc || hasTopPhantom v) false
-  goTop row = fromMaybe row (goTopMaybe row)
-  goTopMaybe = case _ of
-    Row props tail ->
-      let
-        props' = mapMaybeRowProps (erasePhantomRowsMaybe false) props
-        tail' = tail >>= goTopMaybe
-      in case props', tail' of
-        Nothing, Nothing -> Nothing
-        _, _ -> Just (Row (fromMaybe props props') (maybe tail Just tail'))
-    other -> erasePhantomRowsMaybe false other
+  anyTopPhantom = foldl (\acc v -> acc || hasTopPhantomRows v) false
 
 defaultToAny :: ExprType -> ExprType
 defaultToAny ty = fromMaybe ty (go Set.empty ty)

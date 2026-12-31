@@ -17,9 +17,9 @@ try {
   esbuildBuild = null;
 }
 const load = name => import(pathToFileURL(resolve(output, name, "index.js")));
-const [C, M, Maybe, Ord, Set, U] = await Promise.all([
+const [C, M, Maybe, Ord, Set, DataTuple, U] = await Promise.all([
   "PureScript.Backend.Optimizer.CoreFn", "Data.Map.Internal", "Data.Maybe",
-  "Data.Ord", "Data.Set", "Data.Unfoldable",
+  "Data.Ord", "Data.Set", "Data.Tuple", "Data.Unfoldable",
 ].map(load));
 const compiled = resolve(output, "PureScript.Backend.Optimizer.Monomorphize/index.js");
 const source = await readFile(compiled, "utf8");
@@ -315,4 +315,76 @@ test("a newly specialized static argument invalidates the enclosing call's cache
     "the changed static argument must produce the enclosing call's new specialization key");
   assert.ok(cached.cacheChecks.dependencyMisses > 0);
   assert.ok(cached.cacheChecks.dependencyHits + cached.cacheChecks.lookupHits > 0);
+});
+
+test("normalizeInstantiation preserves top-level Row arguments in ExprTypeApp, ConstrainedType, and TypeVar apps while erasing phantom ADT rows", () => {
+  const Tuple = (a, b) => new DataTuple.Tuple(a, b);
+  const phantomRow = new C.Row([Tuple("eff", C.String.value)], nothing);
+  const erasedPhantomRow = new C.Row([], nothing);
+  const fakeRun = (row) => new C.ADT("EffectRow.FakeRun", ["EffectRow", "FakeRun"], [row, int]);
+  const recordRowWithPhantom = new C.Row(
+    [Tuple("x", int), Tuple("run", fakeRun(phantomRow))],
+    just(new C.Row([Tuple("y", C.Boolean.value)], nothing)),
+  );
+  const expectedRecordRow = new C.Row(
+    [Tuple("x", int), Tuple("run", fakeRun(erasedPhantomRow))],
+    just(new C.Row([Tuple("y", C.Boolean.value)], nothing)),
+  );
+  const constrainedType = new C.ConstrainedType(
+    [Tuple(["Prim", "Row", "Union"], [recordRowWithPhantom, phantomRow, new C.TypeVar("r3")])],
+    new C.Func([new C.Record(recordRowWithPhantom), fakeRun(phantomRow)], new C.Record(recordRowWithPhantom)),
+  );
+  const hktType = new C.TypeApp(new C.TypeVar("f"), [recordRowWithPhantom]);
+  const staticArg = new C.ExprTypeApp(
+    ann(constrainedType),
+    new C.ExprTypeApp(
+      ann(hktType),
+      new C.ExprVar(ann(constrainedType), new C.Qualified(just("Record.Builder"), "merge")),
+      recordRowWithPhantom,
+    ),
+    fakeRun(phantomRow),
+  );
+  const normalized = cached.normalizeInstantiation(
+    info({
+      instType: new C.Func([fakeRun(phantomRow), hktType], new C.Record(recordRowWithPhantom)),
+      subst: insert("r")(recordRowWithPhantom)(singleton("v")(fakeRun(phantomRow))),
+      normalArgs: [staticArg],
+    }),
+  );
+  assert.deepStrictEqual(
+    normalized.instType,
+    new C.Func(
+      [fakeRun(erasedPhantomRow), new C.TypeApp(new C.TypeVar("f"), [expectedRecordRow])],
+      new C.Record(expectedRecordRow),
+    ),
+  );
+  assert.deepStrictEqual(
+    entries(normalized.subst).map(({ value0, value1 }) => [value0, value1]),
+    [
+      ["r", expectedRecordRow],
+      ["v", fakeRun(erasedPhantomRow)],
+    ],
+  );
+  const outArg = normalized.normalArgs[0];
+  assert.ok(outArg instanceof C.ExprTypeApp);
+  assert.deepStrictEqual(outArg.value2, fakeRun(erasedPhantomRow), "non-Row ExprTypeApp phantom row is erased");
+  assert.deepStrictEqual(
+    outArg.value0.type.value0,
+    new C.ConstrainedType(
+      [Tuple(["Prim", "Row", "Union"], [expectedRecordRow, phantomRow, new C.TypeVar("r3")])],
+      new C.Func([new C.Record(expectedRecordRow), fakeRun(erasedPhantomRow)], new C.Record(expectedRecordRow)),
+    ),
+    "ConstrainedType keeps top-level Row args while erasing phantom ADT rows inside them and in the body",
+  );
+  assert.ok(outArg.value1 instanceof C.ExprTypeApp);
+  assert.deepStrictEqual(
+    outArg.value1.value2,
+    expectedRecordRow,
+    "ExprTypeApp keeps top-level Row intact while erasing nested phantom ADT rows",
+  );
+  assert.deepStrictEqual(
+    outArg.value1.value0.type.value0,
+    new C.TypeApp(new C.TypeVar("f"), [expectedRecordRow]),
+    "TypeApp on a TypeVar keeps top-level Row arg intact",
+  );
 });
