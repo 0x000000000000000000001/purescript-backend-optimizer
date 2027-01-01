@@ -1,7 +1,7 @@
 <?php
 // Native PHP text-to-CoreFn module parser matching Json/Text.go and Json/Text.rs.
 
-$parseModuleTextImpl = function ($fallback, $validate, $printError, $text) {
+$parseModuleTextImpl = function ($fallback, $validate, $printError, $_builders, $text) {
     $fast = \PureScript\Backend\Optimizer\CoreFn\Json\_cfn_parse_module_text_fast($validate, $text);
     if ($fast !== null) {
         return $fast;

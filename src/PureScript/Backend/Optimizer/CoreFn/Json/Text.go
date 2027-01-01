@@ -3918,7 +3918,7 @@ func (c tcCursor) Keys() []string {
 
 // Preserve the public parsing/error boundary while constructing owned values
 // directly on the successful path. Validation completes before schema decoding.
-func ParseModuleTextImpl(fallback, validate, printError gopurs_runtime.Value, text string) gopurs_runtime.Value {
+func ParseModuleTextImpl(fallback, validate, printError, _builders gopurs_runtime.Value, text string) gopurs_runtime.Value {
 	cursor, ok := directIndex(text)
 	if !ok {
 		return gopurs_runtime.Apply(fallback, gopurs_runtime.Str(text))

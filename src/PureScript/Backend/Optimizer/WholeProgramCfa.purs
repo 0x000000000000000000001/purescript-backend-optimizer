@@ -28,6 +28,7 @@ module PureScript.Backend.Optimizer.WholeProgramCfa
   , defaultCfaPolicy
   , solveWholeProgramCfa
   , applyWholeProgramCfa
+  , applyWholeProgramCfaWithSolved
   , formatCfaSummary
   ) where
 
@@ -900,9 +901,15 @@ applyWholeProgramCfa
   -> Array BackendModule
   -> { modules :: Array BackendModule, result :: CfaResult }
 applyWholeProgramCfa rewriteEnv policy mods0 =
-  let
-    cfa0 = solveWholeProgramCfa policy mods0
-  in
+  applyWholeProgramCfaWithSolved rewriteEnv policy (solveWholeProgramCfa policy mods0) mods0
+
+applyWholeProgramCfaWithSolved
+  :: CfaRewriteEnv
+  -> CfaPolicy
+  -> CfaResult
+  -> Array BackendModule
+  -> { modules :: Array BackendModule, result :: CfaResult }
+applyWholeProgramCfaWithSolved rewriteEnv policy cfa0 mods0 =
     if Map.isEmpty cfa0.provenByDecl then
       { modules: mods0, result: cfa0 }
     else

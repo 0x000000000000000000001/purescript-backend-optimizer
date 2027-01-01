@@ -1320,6 +1320,7 @@ pub fn PureScript_Backend_Optimizer_CoreFn_Json_Text_parseModuleTextImpl(
     fallback: Func1<String, std::rc::Rc<Purs_Data_Either::Either>>,
     validate: Func1<Value, std::rc::Rc<Purs_Data_Either::Either>>,
     print_error: Func1<std::rc::Rc<Purs_Data_Argonaut_Decode_Error::JsonDecodeError>, String>,
+    _builders: Value,
     text: String,
 ) -> std::rc::Rc<Purs_Data_Either::Either> {
     if let Some(result) = purust_text::parse(&text, &validate, &print_error) {
