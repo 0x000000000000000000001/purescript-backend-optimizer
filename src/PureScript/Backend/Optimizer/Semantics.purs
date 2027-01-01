@@ -325,16 +325,41 @@ lookupDirective ref dirs = case lookupEvalRefImpl evalRefCompare compare ref dir
               Just (Map.singleton InlineRef InlineNever)
             _ -> Nothing
     _ -> Nothing
-  where
-  stripMonoSuffix s = do
-    idx <- String.lastIndexOf (Pattern "__") s
-    let suffix = CodeUnits.drop (idx + 2) s
-    if not (String.null suffix) && Array.all isAsciiDigit (CodeUnits.toCharArray suffix) then
-      Just (CodeUnits.take idx s)
-    else
-      Nothing
 
+stripMonoSuffix :: String -> Maybe String
+stripMonoSuffix s = do
+  idx <- String.lastIndexOf (Pattern "__") s
+  let suffix = CodeUnits.drop (idx + 2) s
+  if not (String.null suffix) && Array.all isAsciiDigit (CodeUnits.toCharArray suffix) then
+    Just (CodeUnits.take idx s)
+  else
+    Nothing
+  where
   isAsciiDigit c = c >= '0' && c <= '9'
+
+-- | Look up directives for an `ExternExpr`, inheriting non-`InlineNever`
+-- | directives from the un-monomorphized base symbol when the monomorphized
+-- | clone is non-recursive and loop-free (so `caseJson__<hash>`,
+-- | `gDecodeJsonCons__<hash>`, etc. respect explicit arity/always directives
+-- | without bloating recursive/looping clones like `Map.lookup__<hash>`).
+lookupMonoExprDirective
+  :: Env
+  -> Array (Qualified Ident)
+  -> BackendAnalysis
+  -> NeutralExpr
+  -> EvalRef
+  -> Maybe (Map InlineAccessor InlineDirective)
+lookupMonoExprDirective (Env e) group analysis expr ref =
+  case e.lookupDirective ref e.directives of
+    Just found -> Just found
+    Nothing
+      | Array.null group && not (hasLocalRecFast e.hasLocalRecMemo analysis expr) ->
+          case ref of
+            EvalExtern (Qualified mbMod (Ident name))
+              | Just baseName <- stripMonoSuffix name ->
+                  lookupEvalRefImpl evalRefCompare compare (EvalExtern (Qualified mbMod (Ident baseName))) e.directives
+            _ -> Nothing
+      | otherwise -> Nothing
 
 -- | L'environnement d'évaluation, transportant les variables locales et la configuration d'inlining.
 newtype Env = Env
@@ -2520,7 +2545,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis (ExternEx
 evalExternFromImplWithProfile Release env@(Env e) qual (Tuple analysis (ExternExpr group expr@(NeutralExpr (Typed (ForAll _ _) _)))) spine
   | Array.all (not <<< isRealTypeApp) (Array.takeWhile isNotAccessor spine)
   , Just { head: ExternApp args, tail } <- Array.uncons (Array.filter isNotDictType spine)
-  , mbDirs <- e.lookupDirective (EvalExtern qual) e.directives
+  , mbDirs <- lookupMonoExprDirective env group analysis expr (EvalExtern qual)
   , hasExplicitInlineForApp (Array.null group) (unwrap analysis).size mbDirs args tail
       || ( case mbDirs >>= Map.lookup InlineRef of
              Just InlineNever -> false
@@ -2684,7 +2709,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple _ (ExternDict grou
                           map (\(Tuple b rem) -> evalSpine env (evalInstantiated b rem) otherSpine) (instantiateFull Nothing)
                     _ -> Nothing
                 _ -> Nothing
-evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spine =
+evalExternFromImplWithProfile profile env qual (Tuple analysis impl) spine =
   let
     nonTypeSpine = filterNotTypeApp spine
   in
@@ -2693,7 +2718,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
+        case lookupMonoExprDirective env group analysis expr ref >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ NeutStop qual
           Just InlineAlways | withinDirectedBudget env analysis [] ->
@@ -2719,7 +2744,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
-        let dirs = e.lookupDirective ref e.directives
+        let dirs = lookupMonoExprDirective env group analysis expr ref
         case (dirs >>= Map.lookup (InlineProp prop)) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
@@ -2739,7 +2764,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
-        let dirs = e.lookupDirective ref e.directives
+        let dirs = lookupMonoExprDirective env group analysis expr ref
         case dirs >>= Map.lookup (InlineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
@@ -2765,7 +2790,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
+        case lookupMonoExprDirective env group analysis expr ref >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis args ->
@@ -2792,7 +2817,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
+        case lookupMonoExprDirective env group analysis fn ref >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
@@ -2806,7 +2831,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
+        case lookupMonoExprDirective env group analysis fn ref >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
@@ -2820,7 +2845,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
+        case lookupMonoExprDirective env group analysis fn ref >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
@@ -2837,7 +2862,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group fn -> do
         let ref = EvalExtern qual
-        case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
+        case lookupMonoExprDirective env group analysis fn ref >>= Map.lookup (InlineSpineProp prop) of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis appArgs ->
@@ -2854,7 +2879,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
     case impl of
       ExternExpr group expr -> do
         let ref = EvalExtern qual
-        let dirs = e.lookupDirective ref e.directives
+        let dirs = lookupMonoExprDirective env group analysis expr ref
         let leading = spineLeadingAppArgs tail
         case dirs >>= Map.lookup (InlineProp prop) of
           Just InlineNever ->
@@ -2880,7 +2905,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
           ExternExpr group fn -> do
             let ref = EvalExtern qual
             let leading = spineLeadingAppArgs nonTypeSpine
-            case e.lookupDirective ref e.directives >>= Map.lookup (InlineSpineProp prop) of
+            case lookupMonoExprDirective env group analysis fn ref >>= Map.lookup (InlineSpineProp prop) of
               Just InlineNever ->
                 Just $ neutralSpine (NeutStop qual) spine
               Just InlineAlways | withinDirectedBudget env analysis leading ->
@@ -2896,7 +2921,7 @@ evalExternFromImplWithProfile profile env@(Env e) qual (Tuple analysis impl) spi
       ExternExpr group expr -> do
         let ref = EvalExtern qual
         let leading = spineLeadingAppArgs nonTypeSpine
-        case e.lookupDirective ref e.directives >>= Map.lookup InlineRef of
+        case lookupMonoExprDirective env group analysis expr ref >>= Map.lookup InlineRef of
           Just InlineNever ->
             Just $ neutralSpine (NeutStop qual) spine
           Just InlineAlways | withinDirectedBudget env analysis leading ->
@@ -2968,12 +2993,12 @@ allowHeuristicInlining Dev (Env env) (Qualified owner _) =
 -- | for leading `TypeApp`s unless the remaining value spine can actually reduce
 -- | or inline the binding.
 shouldInstantiateForSpine :: Boolean -> OptimizationProfile -> Env -> Qualified Ident -> BackendAnalysis -> NeutralExpr -> Array ExternSpine -> Boolean
-shouldInstantiateForSpine isNonRec profile env@(Env e) qual analysis expr tail =
+shouldInstantiateForSpine isNonRec profile env qual analysis expr tail =
   let
     valSpine = Array.dropWhile (not <<< isNotTypeApp) tail
   in
     if Array.any (not <<< isNotTypeApp) valSpine then false
-    else case e.lookupDirective (EvalExtern qual) e.directives of
+    else case lookupMonoExprDirective env (if isNonRec then [] else [ qual ]) analysis expr (EvalExtern qual) of
       Just dirs
         | Map.size dirs == 1 && Map.lookup (InlineProp "$gopurs$devOpaque") dirs == Just InlineNever ->
             heuristicCanReduce valSpine
@@ -4456,6 +4481,7 @@ shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
     || (Map.isEmpty s.usages && not s.externs && s.size < 64)
     || (delayed && Array.length s.args <= Array.length args && s.size < 16)
     || (delayed && s.size < 16 && anyZipWith shouldInlineExternAppArg s.args args)
+    || (withinBudget && isNonRec && not delayed && s.size <= 16 && Array.length args > 0 && isTinyTrivialPartialApp body)
     || (withinBudget && isNonRec && delayed &&
           let
             dictCandidate =
@@ -4464,8 +4490,9 @@ shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
             lambdaCandidate =
               not dictCandidate
                 && Array.length s.args <= Array.length args
-                && s.size < 128
-                && anyZipWith shouldInlineExternSingleLambdaArg s.args args
+                && ( (s.size < 128 && anyZipWith shouldInlineExternSingleLambdaArg s.args args)
+                       || (s.size < 64 && anyZipWith shouldInlineExternSinglePartialAppArg s.args args)
+                   )
           in
             (dictCandidate || lambdaCandidate) && not (hasLocalRecFast e.hasLocalRecMemo an body)
        )
@@ -4570,6 +4597,52 @@ shouldInlineExternSingleLambdaArg (Usage u) = unwrapSemTyped >>> case _ of
   SemTypeApp _ inner -> shouldInlineExternSingleLambdaArg (Usage u) inner
   SemLam _ _ _ -> u.total == 1
   _ -> false
+
+-- | Inline small non-recursive higher-order combinators applied to a known
+-- | partial application used strictly once in call position so the call
+-- | saturates directly without allocating intermediate curried closures.
+shouldInlineExternSinglePartialAppArg :: Usage -> BackendSemantics -> Boolean
+shouldInlineExternSinglePartialAppArg (Usage u) = unwrapSemTyped >>> case _ of
+  SemTypeApp _ inner -> shouldInlineExternSinglePartialAppArg (Usage u) inner
+  SemRef _ spine _ -> u.total == 1 && u.call == 1 && Array.any isExternApp spine
+  _ -> false
+  where
+  isExternApp = case _ of
+    ExternApp _ -> true
+    _ -> false
+
+-- | True for a tiny pure partial-application alias `f = g a1 ... ak` whose
+-- | head is a top-level `Var` and whose arguments are all syntactically trivial
+-- | values (e.g. CSE'd dictionary applications like `gDecodeJsonCons $ddict`).
+-- | Inlining `f` when applied to additional arguments re-exposes the full
+-- | saturated call `(g a1 ... ak b1 ...)` with zero work duplication.
+isTinyTrivialPartialApp :: NeutralExpr -> Boolean
+isTinyTrivialPartialApp = go
+  where
+  go (NeutralExpr syn) = case syn of
+    Typed _ inner -> go inner
+    Syn.TypeApp inner _ -> go inner
+    App fn appArgs -> isVarHead fn && NonEmptyArray.all isTrivialArg appArgs
+    _ -> false
+  isVarHead (NeutralExpr syn) = case syn of
+    Typed _ inner -> isVarHead inner
+    Syn.TypeApp inner _ -> isVarHead inner
+    Var _ -> true
+    _ -> false
+  isTrivialArg (NeutralExpr syn) = case syn of
+    Typed _ inner -> isTrivialArg inner
+    Syn.TypeApp inner _ -> isTrivialArg inner
+    Var _ -> true
+    Local _ _ -> true
+    PrimUndefined -> true
+    CtorDef _ _ _ _ -> true
+    Lit (LitInt _) -> true
+    Lit (LitNumber _) -> true
+    Lit (LitBoolean _) -> true
+    Lit (LitChar _) -> true
+    Lit (LitString _) -> true
+    CtorSaturated _ _ _ _ [] -> true
+    _ -> false
 
 -- | Inline small combinators applied to a known record/dictionary/constructor
 -- | whose parameter is projected or forwarded as a static record dictionary.
