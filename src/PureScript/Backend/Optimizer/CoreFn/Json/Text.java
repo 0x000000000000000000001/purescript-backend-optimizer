@@ -1,15 +1,18 @@
 package ffi.PureScript.Backend.Optimizer.CoreFn.Json;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 
 @SuppressWarnings("unchecked")
-public final class TextFfi {
+public final class Text {
     private static final Object[] EMPTY_ARRAY = new Object[0];
-    private static final int[] EMPTY_INTS = new int[0];
+    private static final int PAD = 16;
+    private static final int MAX_RETAINED_CHARS = 4 * 1024 * 1024;
+
+    private static final ThreadLocal<char[]> CHAR_BUF = new ThreadLocal<>();
 
     private static volatile Object cachedBuildersKey;
     private static volatile Builders cachedBuilders;
@@ -35,14 +38,32 @@ public final class TextFfi {
         }
         try {
             Builders b = getBuilders(rawBuilders);
-            Object mod = new StreamDecoder(text, b).parseModule();
-            if (Boolean.TRUE.equals(b.isValid.apply(mod))) {
+            int len = text.length();
+            char[] buf = acquireCharBuf(len);
+            text.getChars(0, len, buf, 0);
+            Arrays.fill(buf, len, len + PAD, '\0');
+            StreamDecoder dec = new StreamDecoder(text, buf, len, b);
+            Object mod = dec.parseModule();
+            if (!dec.sawSourceUsage || Boolean.TRUE.equals(b.isValid.apply(mod))) {
                 return b.right.apply(mod);
             }
             return fallback.apply(text);
         } catch (FallbackSignal signal) {
             return fallback.apply(text);
         }
+    }
+
+    private static char[] acquireCharBuf(int len) {
+        int needed = len + PAD;
+        char[] buf = CHAR_BUF.get();
+        if (buf == null || buf.length < needed) {
+            int alloc = Math.max(needed, 8192);
+            buf = new char[alloc];
+            if (alloc <= MAX_RETAINED_CHARS) {
+                CHAR_BUF.set(buf);
+            }
+        }
+        return buf;
     }
 
     private static Builders getBuilders(Object rawBuilders) {
@@ -59,21 +80,21 @@ public final class TextFfi {
         final Object nothing;
         final Function<Object, Object> just;
         final Function<Object, Object> right;
-        final Function<Object, Object> tuple;
-        final Function<Object, Object> prop;
+        final BiFunction<Object, Object, Object> tuple;
+        final BiFunction<Object, Object, Object> prop;
         final Function<Object, Object> ident;
         final Function<Object, Object> moduleName;
         final Function<Object, Object> properName;
-        final Function<Object, Object> qualified;
-        final Function<Object, Object> sourcePos;
+        final BiFunction<Object, Object, Object> qualified;
+        final BiFunction<Object, Object, Object> sourcePos;
         final Function<Object, Object> sourceSpan;
         final Object emptySpan;
         final Function<Object, Object> ann;
         final Function<Object, Object> annTypeOnly;
-        final Function<Object, Object> sourceBindingId;
+        final BiFunction<Object, Object, Object> sourceBindingId;
         final Function<Object, Object> bindingUsage;
-        final Function<Object, Object> variableUse;
-        final Function<Object, Object> sourceUsage;
+        final BiFunction<Object, Object, Object> variableUse;
+        final BiFunction<Object, Object, Object> sourceUsage;
 
         final Object tInt;
         final Object tNumber;
@@ -86,17 +107,17 @@ public final class TextFfi {
         final Function<Object, Object> tArray;
         final Function<Object, Object> tTypeVar;
         final Function<Object, Object> tAdt;
-        final Function<Object, Object> tTypeApp;
-        final Function<Object, Object> tFunc;
-        final Function<Object, Object> tRow;
+        final BiFunction<Object, Object, Object> tTypeApp;
+        final BiFunction<Object, Object, Object> tFunc;
+        final BiFunction<Object, Object, Object> tRow;
         final Function<Object, Object> tRecord;
-        final Function<Object, Object> tForAll;
-        final Function<Object, Object> tTypeLam;
-        final Function<Object, Object> tConstrainedType;
+        final BiFunction<Object, Object, Object> tForAll;
+        final BiFunction<Object, Object, Object> tTypeLam;
+        final BiFunction<Object, Object, Object> tConstrainedType;
 
         final Object productType;
         final Object sumType;
-        final Function<Object, Object> isConstructor;
+        final BiFunction<Object, Object, Object> isConstructor;
         final Object isNewtype;
         final Object isTypeClassConstructor;
         final Object isForeign;
@@ -105,19 +126,19 @@ public final class TextFfi {
 
         final Function<Object, Object> lineComment;
         final Function<Object, Object> blockComment;
-        final Function<Object, Object> dataConstructor;
+        final BiFunction<Object, Object, Object> dataConstructor;
         final Function<Object, Object> dataDecl;
         final Function<Object, Object> classDecl;
-        final Function<Object, Object> imp;
-        final Function<Object, Object> reExport;
+        final BiFunction<Object, Object, Object> imp;
+        final BiFunction<Object, Object, Object> reExport;
         final Function<Object, Object> nonRec;
         final Function<Object, Object> rec;
         final Function<Object, Object> binding;
 
-        final Function<Object, Object> exprVar;
-        final Function<Object, Object> exprVarLocal;
+        final BiFunction<Object, Object, Object> exprVar;
+        final BiFunction<Object, Object, Object> exprVarLocal;
         final Function<Object, Object> exprVarQual;
-        final Function<Object, Object> exprLit;
+        final BiFunction<Object, Object, Object> exprLit;
         final Function<Object, Object> exprConstructor;
         final Function<Object, Object> exprAccessor;
         final Function<Object, Object> exprUpdate;
@@ -127,10 +148,10 @@ public final class TextFfi {
         final Function<Object, Object> exprLet;
         final Function<Object, Object> exprTypeApp;
 
-        final Function<Object, Object> caseAlternative;
+        final BiFunction<Object, Object, Object> caseAlternative;
         final Function<Object, Object> unconditional;
         final Function<Object, Object> guarded;
-        final Function<Object, Object> guard;
+        final BiFunction<Object, Object, Object> guard;
 
         final Function<Object, Object> litInt;
         final Function<Object, Object> litNumber;
@@ -141,9 +162,9 @@ public final class TextFfi {
         final Function<Object, Object> litRecord;
 
         final Function<Object, Object> binderNull;
-        final Function<Object, Object> binderVar;
+        final BiFunction<Object, Object, Object> binderVar;
         final Function<Object, Object> binderNamed;
-        final Function<Object, Object> binderLit;
+        final BiFunction<Object, Object, Object> binderLit;
         final Function<Object, Object> binderConstructor;
 
         final Function<Object, Object> mkForeignMap;
@@ -152,26 +173,35 @@ public final class TextFfi {
 
         final Object emptyAnn;
         final Object justTrue;
+        final Object justIsNewtype;
+        final Object justIsTypeClassConstructor;
+        final Object justIsForeign;
+        final Object justIsWhere;
+        final Object justIsSyntheticApp;
+        final Object annIsForeign;
+        final Object annIsSyntheticApp;
+        final Object annIsNewtype;
+        final Object annIsWhere;
 
         Builders(Map<String, Object> m) {
             this.nothing = m.get("nothing");
             this.just = fn(m, "just");
             this.right = fn(m, "right");
-            this.tuple = fn(m, "tuple");
-            this.prop = fn(m, "prop");
+            this.tuple = bi(m, "tuple");
+            this.prop = bi(m, "prop");
             this.ident = fn(m, "ident");
             this.moduleName = fn(m, "moduleName");
             this.properName = fn(m, "properName");
-            this.qualified = fn(m, "qualified");
-            this.sourcePos = fn(m, "sourcePos");
+            this.qualified = bi(m, "qualified");
+            this.sourcePos = bi(m, "sourcePos");
             this.sourceSpan = fn(m, "sourceSpan");
             this.emptySpan = m.get("emptySpan");
             this.ann = fn(m, "ann");
             this.annTypeOnly = fn(m, "annTypeOnly");
-            this.sourceBindingId = fn(m, "sourceBindingId");
+            this.sourceBindingId = bi(m, "sourceBindingId");
             this.bindingUsage = fn(m, "bindingUsage");
-            this.variableUse = fn(m, "variableUse");
-            this.sourceUsage = fn(m, "sourceUsage");
+            this.variableUse = bi(m, "variableUse");
+            this.sourceUsage = bi(m, "sourceUsage");
 
             this.tInt = m.get("tInt");
             this.tNumber = m.get("tNumber");
@@ -184,17 +214,17 @@ public final class TextFfi {
             this.tArray = fn(m, "tArray");
             this.tTypeVar = fn(m, "tTypeVar");
             this.tAdt = fn(m, "tAdt");
-            this.tTypeApp = fn(m, "tTypeApp");
-            this.tFunc = fn(m, "tFunc");
-            this.tRow = fn(m, "tRow");
+            this.tTypeApp = bi(m, "tTypeApp");
+            this.tFunc = bi(m, "tFunc");
+            this.tRow = bi(m, "tRow");
             this.tRecord = fn(m, "tRecord");
-            this.tForAll = fn(m, "tForAll");
-            this.tTypeLam = fn(m, "tTypeLam");
-            this.tConstrainedType = fn(m, "tConstrainedType");
+            this.tForAll = bi(m, "tForAll");
+            this.tTypeLam = bi(m, "tTypeLam");
+            this.tConstrainedType = bi(m, "tConstrainedType");
 
             this.productType = m.get("productType");
             this.sumType = m.get("sumType");
-            this.isConstructor = fn(m, "isConstructor");
+            this.isConstructor = bi(m, "isConstructor");
             this.isNewtype = m.get("isNewtype");
             this.isTypeClassConstructor = m.get("isTypeClassConstructor");
             this.isForeign = m.get("isForeign");
@@ -203,19 +233,19 @@ public final class TextFfi {
 
             this.lineComment = fn(m, "lineComment");
             this.blockComment = fn(m, "blockComment");
-            this.dataConstructor = fn(m, "dataConstructor");
+            this.dataConstructor = bi(m, "dataConstructor");
             this.dataDecl = fn(m, "dataDecl");
             this.classDecl = fn(m, "classDecl");
-            this.imp = fn(m, "imp");
-            this.reExport = fn(m, "reExport");
+            this.imp = bi(m, "imp");
+            this.reExport = bi(m, "reExport");
             this.nonRec = fn(m, "nonRec");
             this.rec = fn(m, "rec");
             this.binding = fn(m, "binding");
 
-            this.exprVar = fn(m, "exprVar");
-            this.exprVarLocal = fn(m, "exprVarLocal");
+            this.exprVar = bi(m, "exprVar");
+            this.exprVarLocal = bi(m, "exprVarLocal");
             this.exprVarQual = fn(m, "exprVarQual");
-            this.exprLit = fn(m, "exprLit");
+            this.exprLit = bi(m, "exprLit");
             this.exprConstructor = fn(m, "exprConstructor");
             this.exprAccessor = fn(m, "exprAccessor");
             this.exprUpdate = fn(m, "exprUpdate");
@@ -225,10 +255,10 @@ public final class TextFfi {
             this.exprLet = fn(m, "exprLet");
             this.exprTypeApp = fn(m, "exprTypeApp");
 
-            this.caseAlternative = fn(m, "caseAlternative");
+            this.caseAlternative = bi(m, "caseAlternative");
             this.unconditional = fn(m, "unconditional");
             this.guarded = fn(m, "guarded");
-            this.guard = fn(m, "guard");
+            this.guard = bi(m, "guard");
 
             this.litInt = fn(m, "litInt");
             this.litNumber = fn(m, "litNumber");
@@ -239,9 +269,9 @@ public final class TextFfi {
             this.litRecord = fn(m, "litRecord");
 
             this.binderNull = fn(m, "binderNull");
-            this.binderVar = fn(m, "binderVar");
+            this.binderVar = bi(m, "binderVar");
             this.binderNamed = fn(m, "binderNamed");
-            this.binderLit = fn(m, "binderLit");
+            this.binderLit = bi(m, "binderLit");
             this.binderConstructor = fn(m, "binderConstructor");
 
             this.mkForeignMap = fn(m, "mkForeignMap");
@@ -250,6 +280,15 @@ public final class TextFfi {
 
             this.emptyAnn = this.annTypeOnly.apply(this.nothing);
             this.justTrue = this.just.apply(Boolean.TRUE);
+            this.justIsNewtype = this.just.apply(this.isNewtype);
+            this.justIsTypeClassConstructor = this.just.apply(this.isTypeClassConstructor);
+            this.justIsForeign = this.just.apply(this.isForeign);
+            this.justIsWhere = this.just.apply(this.isWhere);
+            this.justIsSyntheticApp = this.just.apply(this.isSyntheticApp);
+            this.annIsForeign = mkAnn(this.emptySpan, this.justIsForeign, this.nothing, this.nothing);
+            this.annIsSyntheticApp = mkAnn(this.emptySpan, this.justIsSyntheticApp, this.nothing, this.nothing);
+            this.annIsNewtype = mkAnn(this.emptySpan, this.justIsNewtype, this.nothing, this.nothing);
+            this.annIsWhere = mkAnn(this.emptySpan, this.justIsWhere, this.nothing, this.nothing);
         }
 
         private static Function<Object, Object> fn(Map<String, Object> m, String key) {
@@ -260,95 +299,127 @@ public final class TextFfi {
             return (Function<Object, Object>) v;
         }
 
-        // Dedicated monomorphic dispatch methods so HotSpot C2 inlines each
-        // PureScript constructor and scalarizes intermediate curried lambdas.
-        Object mkTuple(Object a, Object c) { return ((Function<Object, Object>) tuple.apply(a)).apply(c); }
-        Object mkProp(Object k, Object v) { return ((Function<Object, Object>) prop.apply(k)).apply(v); }
-        Object mkQualified(Object m, Object i) { return ((Function<Object, Object>) qualified.apply(m)).apply(i); }
-        Object mkSourcePos(Object l, Object c) { return ((Function<Object, Object>) sourcePos.apply(l)).apply(c); }
-        Object mkSourceSpan(Object p, Object st, Object en) { return ((Function<Object, Object>) ((Function<Object, Object>) sourceSpan.apply(p)).apply(st)).apply(en); }
-        Object mkAnn(Object sp, Object mt, Object ty, Object us) { return ((Function<Object, Object>) ((Function<Object, Object>) ((Function<Object, Object>) ann.apply(sp)).apply(mt)).apply(ty)).apply(us); }
-        Object mkSourceBindingId(Object mn, Object id) { return ((Function<Object, Object>) sourceBindingId.apply(mn)).apply(id); }
-        Object mkBindingUsage(Object sb, Object mx, Object es) { return ((Function<Object, Object>) ((Function<Object, Object>) bindingUsage.apply(sb)).apply(mx)).apply(es); }
-        Object mkVariableUse(Object sb, Object lu) { return ((Function<Object, Object>) variableUse.apply(sb)).apply(lu); }
-        Object mkSourceUsage(Object bu, Object vu) { return ((Function<Object, Object>) sourceUsage.apply(bu)).apply(vu); }
+        private static BiFunction<Object, Object, Object> bi(Map<String, Object> m, String key) {
+            Object v = m.get(key);
+            if (v instanceof BiFunction<?, ?, ?>) {
+                return (BiFunction<Object, Object, Object>) v;
+            }
+            if (!(v instanceof Function<?, ?>)) {
+                throw FallbackSignal.INSTANCE;
+            }
+            Function<Object, Object> f = (Function<Object, Object>) v;
+            return (a, b) -> ((Function<Object, Object>) f.apply(a)).apply(b);
+        }
 
-        Object mkTAdt(Object nm, Object fq, Object ar) { return ((Function<Object, Object>) ((Function<Object, Object>) tAdt.apply(nm)).apply(fq)).apply(ar); }
-        Object mkTTypeApp(Object c, Object ar) { return ((Function<Object, Object>) tTypeApp.apply(c)).apply(ar); }
-        Object mkTFunc(Object ar, Object rt) { return ((Function<Object, Object>) tFunc.apply(ar)).apply(rt); }
-        Object mkTRow(Object fs, Object tl) { return ((Function<Object, Object>) tRow.apply(fs)).apply(tl); }
-        Object mkTForAll(Object vs, Object bd) { return ((Function<Object, Object>) tForAll.apply(vs)).apply(bd); }
-        Object mkTTypeLam(Object vs, Object bd) { return ((Function<Object, Object>) tTypeLam.apply(vs)).apply(bd); }
-        Object mkTConstrained(Object cs, Object bd) { return ((Function<Object, Object>) tConstrainedType.apply(cs)).apply(bd); }
+        private static Object call3(Function<Object, Object> f, Object a, Object b, Object c) {
+            Object f1 = f.apply(a);
+            if (f1 instanceof BiFunction<?, ?, ?> bf) {
+                return ((BiFunction<Object, Object, Object>) bf).apply(b, c);
+            }
+            return ((Function<Object, Object>) ((Function<Object, Object>) f1).apply(b)).apply(c);
+        }
 
-        Object mkIsCtor(Object ct, Object ids) { return ((Function<Object, Object>) isConstructor.apply(ct)).apply(ids); }
-        Object mkDataCtor(Object nm, Object fs) { return ((Function<Object, Object>) dataConstructor.apply(nm)).apply(fs); }
-        Object mkDataDecl(Object nm, Object vs, Object cs) { return ((Function<Object, Object>) ((Function<Object, Object>) dataDecl.apply(nm)).apply(vs)).apply(cs); }
-        Object mkClassDecl(Object nm, Object vs, Object su, Object ms) { return ((Function<Object, Object>) ((Function<Object, Object>) ((Function<Object, Object>) classDecl.apply(nm)).apply(vs)).apply(su)).apply(ms); }
-        Object mkImp(Object a, Object m) { return ((Function<Object, Object>) imp.apply(a)).apply(m); }
-        Object mkReExport(Object m, Object i) { return ((Function<Object, Object>) reExport.apply(m)).apply(i); }
-        Object mkBinding(Object a, Object i, Object e) { return ((Function<Object, Object>) ((Function<Object, Object>) binding.apply(a)).apply(i)).apply(e); }
+        private static Object call4(Function<Object, Object> f, Object a, Object b, Object c, Object d) {
+            Object f1 = f.apply(a);
+            Object f2 = ((Function<Object, Object>) f1).apply(b);
+            if (f2 instanceof BiFunction<?, ?, ?> bf) {
+                return ((BiFunction<Object, Object, Object>) bf).apply(c, d);
+            }
+            return ((Function<Object, Object>) ((Function<Object, Object>) f2).apply(c)).apply(d);
+        }
 
-        Object mkExprVar(Object a, Object q) { return ((Function<Object, Object>) exprVar.apply(a)).apply(q); }
-        Object mkExprVarLocal(Object a, Object i) { return ((Function<Object, Object>) exprVarLocal.apply(a)).apply(i); }
-        Object mkExprVarQual(Object a, Object m, Object i) { return ((Function<Object, Object>) ((Function<Object, Object>) exprVarQual.apply(a)).apply(m)).apply(i); }
-        Object mkExprLit(Object a, Object l) { return ((Function<Object, Object>) exprLit.apply(a)).apply(l); }
-        Object mkExprCtor(Object a, Object tn, Object c, Object fs) { return ((Function<Object, Object>) ((Function<Object, Object>) ((Function<Object, Object>) exprConstructor.apply(a)).apply(tn)).apply(c)).apply(fs); }
-        Object mkExprAcc(Object a, Object e, Object f) { return ((Function<Object, Object>) ((Function<Object, Object>) exprAccessor.apply(a)).apply(e)).apply(f); }
-        Object mkExprUpd(Object a, Object e, Object us) { return ((Function<Object, Object>) ((Function<Object, Object>) exprUpdate.apply(a)).apply(e)).apply(us); }
-        Object mkExprAbs(Object a, Object i, Object e) { return ((Function<Object, Object>) ((Function<Object, Object>) exprAbs.apply(a)).apply(i)).apply(e); }
-        Object mkExprApp(Object a, Object e1, Object e2) { return ((Function<Object, Object>) ((Function<Object, Object>) exprApp.apply(a)).apply(e1)).apply(e2); }
-        Object mkExprCase(Object a, Object cs, Object alts) { return ((Function<Object, Object>) ((Function<Object, Object>) exprCase.apply(a)).apply(cs)).apply(alts); }
-        Object mkExprLet(Object a, Object bs, Object e) { return ((Function<Object, Object>) ((Function<Object, Object>) exprLet.apply(a)).apply(bs)).apply(e); }
-        Object mkExprTypeApp(Object a, Object e, Object t) { return ((Function<Object, Object>) ((Function<Object, Object>) exprTypeApp.apply(a)).apply(e)).apply(t); }
+        Object mkTuple(Object a, Object c) { return tuple.apply(a, c); }
+        Object mkProp(Object k, Object v) { return prop.apply(k, v); }
+        Object mkQualified(Object m, Object i) { return qualified.apply(m, i); }
+        Object mkSourcePos(Object l, Object c) { return sourcePos.apply(l, c); }
+        Object mkSourceSpan(Object p, Object st, Object en) { return call3(sourceSpan, p, st, en); }
+        Object mkAnn(Object sp, Object mt, Object ty, Object us) { return call4(ann, sp, mt, ty, us); }
+        Object mkSourceBindingId(Object mn, Object id) { return sourceBindingId.apply(mn, id); }
+        Object mkBindingUsage(Object sb, Object mx, Object es) { return call3(bindingUsage, sb, mx, es); }
+        Object mkVariableUse(Object sb, Object lu) { return variableUse.apply(sb, lu); }
+        Object mkSourceUsage(Object bu, Object vu) { return sourceUsage.apply(bu, vu); }
 
-        Object mkCaseAlt(Object bs, Object cg) { return ((Function<Object, Object>) caseAlternative.apply(bs)).apply(cg); }
-        Object mkGuard(Object g, Object e) { return ((Function<Object, Object>) guard.apply(g)).apply(e); }
-        Object mkBinderVar(Object a, Object i) { return ((Function<Object, Object>) binderVar.apply(a)).apply(i); }
-        Object mkBinderLit(Object a, Object l) { return ((Function<Object, Object>) binderLit.apply(a)).apply(l); }
-        Object mkBinderNamed(Object a, Object i, Object bd) { return ((Function<Object, Object>) ((Function<Object, Object>) binderNamed.apply(a)).apply(i)).apply(bd); }
-        Object mkBinderCtor(Object a, Object tn, Object cn, Object bs) { return ((Function<Object, Object>) ((Function<Object, Object>) ((Function<Object, Object>) binderConstructor.apply(a)).apply(tn)).apply(cn)).apply(bs); }
+        Object mkTAdt(Object nm, Object fq, Object ar) { return call3(tAdt, nm, fq, ar); }
+        Object mkTTypeApp(Object c, Object ar) { return tTypeApp.apply(c, ar); }
+        Object mkTFunc(Object ar, Object rt) { return tFunc.apply(ar, rt); }
+        Object mkTRow(Object fs, Object tl) { return tRow.apply(fs, tl); }
+        Object mkTForAll(Object vs, Object bd) { return tForAll.apply(vs, bd); }
+        Object mkTTypeLam(Object vs, Object bd) { return tTypeLam.apply(vs, bd); }
+        Object mkTConstrained(Object cs, Object bd) { return tConstrainedType.apply(cs, bd); }
+
+        Object mkIsCtor(Object ct, Object ids) { return isConstructor.apply(ct, ids); }
+        Object mkDataCtor(Object nm, Object fs) { return dataConstructor.apply(nm, fs); }
+        Object mkDataDecl(Object nm, Object vs, Object cs) { return call3(dataDecl, nm, vs, cs); }
+        Object mkClassDecl(Object nm, Object vs, Object su, Object ms) { return call4(classDecl, nm, vs, su, ms); }
+        Object mkImp(Object a, Object m) { return imp.apply(a, m); }
+        Object mkReExport(Object m, Object i) { return reExport.apply(m, i); }
+        Object mkBinding(Object a, Object i, Object e) { return call3(binding, a, i, e); }
+
+        Object mkExprVar(Object a, Object q) { return exprVar.apply(a, q); }
+        Object mkExprVarLocal(Object a, Object i) { return exprVarLocal.apply(a, i); }
+        Object mkExprVarQual(Object a, Object m, Object i) { return call3(exprVarQual, a, m, i); }
+        Object mkExprLit(Object a, Object l) { return exprLit.apply(a, l); }
+        Object mkExprCtor(Object a, Object tn, Object c, Object fs) { return call4(exprConstructor, a, tn, c, fs); }
+        Object mkExprAcc(Object a, Object e, Object f) { return call3(exprAccessor, a, e, f); }
+        Object mkExprUpd(Object a, Object e, Object us) { return call3(exprUpdate, a, e, us); }
+        Object mkExprAbs(Object a, Object i, Object e) { return call3(exprAbs, a, i, e); }
+        Object mkExprApp(Object a, Object e1, Object e2) { return call3(exprApp, a, e1, e2); }
+        Object mkExprCase(Object a, Object cs, Object alts) { return call3(exprCase, a, cs, alts); }
+        Object mkExprLet(Object a, Object bs, Object e) { return call3(exprLet, a, bs, e); }
+        Object mkExprTypeApp(Object a, Object e, Object t) { return call3(exprTypeApp, a, e, t); }
+
+        Object mkCaseAlt(Object bs, Object cg) { return caseAlternative.apply(bs, cg); }
+        Object mkGuard(Object g, Object e) { return guard.apply(g, e); }
+        Object mkBinderVar(Object a, Object i) { return binderVar.apply(a, i); }
+        Object mkBinderLit(Object a, Object l) { return binderLit.apply(a, l); }
+        Object mkBinderNamed(Object a, Object i, Object bd) { return call3(binderNamed, a, i, bd); }
+        Object mkBinderCtor(Object a, Object tn, Object cn, Object bs) { return call4(binderConstructor, a, tn, cn, bs); }
     }
 
-    private static final class TypeEntry {
-        static final int STATIC = 0;
-        static final int ADT = 1;
-        static final int TYPE_APP = 2;
-        static final int FUNC = 3;
-        static final int ARRAY = 4;
-        static final int RECORD = 5;
-        static final int ROW = 6;
-        static final int FORALL = 7;
-        static final int TYPELAM = 8;
-        static final int CONSTRAINED = 9;
+    private static final class FqnCacheEntry {
+        final int start;
+        final int sliceLen;
+        final int hash;
+        final Object[] parts;
+        final String joined;
+        final Object modName;
 
-        final int kind;
-        Object staticVal;
-        String str;
-        Object[] strArr;
-        int[] intArr;
-        int id0;
-        boolean hasTail;
-        ArrayList<String> rowLabels;
-        int[] rowIds;
-        ArrayList<Object[]> cFqns;
-        ArrayList<int[]> cArgs;
-
-        TypeEntry(int kind) {
-            this.kind = kind;
+        FqnCacheEntry(int start, int sliceLen, int hash, Object[] parts, String joined, Object modName) {
+            this.start = start;
+            this.sliceLen = sliceLen;
+            this.hash = hash;
+            this.parts = parts;
+            this.joined = joined;
+            this.modName = modName;
         }
     }
 
     private static final class StreamDecoder {
-        private static final int INTERN_SIZE = 512;
+        private static final int INTERN_SIZE = 2048;
         private static final int INTERN_MASK = INTERN_SIZE - 1;
+        private static final int FQN_CACHE_SIZE = 512;
+        private static final int FQN_CACHE_MASK = FQN_CACHE_SIZE - 1;
+
+        // Flat Structure-of-Arrays TypeTable kinds (zero per-entry object allocation!)
+        private static final byte TT_STATIC = 0;
+        private static final byte TT_ADT = 1;
+        private static final byte TT_TYPE_APP = 2;
+        private static final byte TT_FUNC = 3;
+        private static final byte TT_ARRAY = 4;
+        private static final byte TT_RECORD = 5;
+        private static final byte TT_ROW = 6;
+        private static final byte TT_FORALL = 7;
+        private static final byte TT_TYPELAM = 8;
+        private static final byte TT_CONSTRAINED = 9;
 
         private final String s;
+        private final char[] c;
         private final int len;
         private final Builders b;
         private int pos;
         private int kStart;
         private int kLen;
+        boolean sawSourceUsage;
         private Object[] typeTable = EMPTY_ARRAY;
         private Object[] justTypeTable = EMPTY_ARRAY;
         private Object[] annTypeOnlyCache = EMPTY_ARRAY;
@@ -356,11 +427,25 @@ public final class TextFfi {
         private Object[] stack = new Object[128];
         private int sp;
         private final String[] internStr = new String[INTERN_SIZE];
+        private final int[] internStart = new int[INTERN_SIZE];
+        private final int[] internLen = new int[INTERN_SIZE];
         private final int[] internHash = new int[INTERN_SIZE];
+        private final Object[] internIdent = new Object[INTERN_SIZE];
+        private final FqnCacheEntry[] fqnCache = new FqnCacheEntry[FQN_CACHE_SIZE];
 
-        StreamDecoder(String s, Builders b) {
+        // Flat pools used only during decodeTypeTable()
+        private int[] intPool;
+        private int intPoolLen;
+        private Object[] objPool;
+        private int objPoolLen;
+        private int[] cArgStartPool;
+        private int[] cArgLenPool;
+        private int cPoolLen;
+
+        StreamDecoder(String s, char[] c, int len, Builders b) {
             this.s = s;
-            this.len = s.length();
+            this.c = c;
+            this.len = len;
             this.b = b;
             this.pos = 0;
             this.sp = 0;
@@ -388,13 +473,53 @@ public final class TextFfi {
             return out;
         }
 
+        private void pushIntPool(int v) {
+            int i = intPoolLen;
+            int[] p = intPool;
+            if (i == p.length) {
+                p = Arrays.copyOf(p, p.length << 1);
+                intPool = p;
+            }
+            p[i] = v;
+            intPoolLen = i + 1;
+        }
+
+        private void pushObjPool(Object v) {
+            int i = objPoolLen;
+            Object[] p = objPool;
+            if (i == p.length) {
+                p = Arrays.copyOf(p, p.length << 1);
+                objPool = p;
+            }
+            p[i] = v;
+            objPoolLen = i + 1;
+        }
+
+        private void pushConstraintPool(Object fqnParts, int argStart, int argLen) {
+            pushObjPool(fqnParts);
+            int i = cPoolLen;
+            if (i == cArgStartPool.length) {
+                int newCap = i << 1;
+                cArgStartPool = Arrays.copyOf(cArgStartPool, newCap);
+                cArgLenPool = Arrays.copyOf(cArgLenPool, newCap);
+            }
+            cArgStartPool[i] = argStart;
+            cArgLenPool[i] = argLen;
+            cPoolLen = i + 1;
+        }
+
         private void skipWs() {
-            String str = s;
+            if (c[pos] <= ' ') {
+                skipWsSlow();
+            }
+        }
+
+        private void skipWsSlow() {
+            char[] buf = c;
             int p = pos;
             int n = len;
             while (p < n) {
-                char ch = str.charAt(p);
-                if (ch > ' ') break;
+                char ch = buf[p];
                 if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') {
                     p++;
                 } else {
@@ -405,162 +530,269 @@ public final class TextFfi {
         }
 
         private char peek() {
-            if (pos >= len) {
+            char ch = c[pos];
+            if (ch == '\0' && pos >= len) {
                 throw FallbackSignal.INSTANCE;
             }
-            return s.charAt(pos);
+            return ch;
         }
 
         private void expectChar(char expected) {
-            skipWs();
-            if (pos >= len || s.charAt(pos) != expected) {
-                throw FallbackSignal.INSTANCE;
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch == expected) {
+                pos = p + 1;
+                return;
             }
-            pos++;
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                if (p < len && buf[p] == expected) {
+                    pos = p + 1;
+                    return;
+                }
+            }
+            throw FallbackSignal.INSTANCE;
+        }
+
+        private boolean matchLit(int p, String lit) {
+            char[] buf = c;
+            int n = lit.length();
+            for (int i = 0; i < n; i++) {
+                if (buf[p + i] != lit.charAt(i)) return false;
+            }
+            return true;
         }
 
         private boolean tryConsumeNull() {
-            skipWs();
-            if (pos + 4 <= len && s.charAt(pos) == 'n'
-                && s.charAt(pos + 1) == 'u'
-                && s.charAt(pos + 2) == 'l'
-                && s.charAt(pos + 3) == 'l') {
-                pos += 4;
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
+            }
+            if (ch == 'n' && buf[p + 1] == 'u' && buf[p + 2] == 'l' && buf[p + 3] == 'l') {
+                pos = p + 4;
                 return true;
             }
             return false;
         }
 
         private boolean readBoolean() {
-            skipWs();
-            if (pos >= len) {
-                throw FallbackSignal.INSTANCE;
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
             }
-            char c = s.charAt(pos);
-            if (c == 't' && s.startsWith("true", pos)) {
-                pos += 4;
+            if (ch == 't' && buf[p + 1] == 'r' && buf[p + 2] == 'u' && buf[p + 3] == 'e') {
+                pos = p + 4;
                 return true;
             }
-            if (c == 'f' && s.startsWith("false", pos)) {
-                pos += 5;
+            if (ch == 'f' && buf[p + 1] == 'a' && buf[p + 2] == 'l' && buf[p + 3] == 's' && buf[p + 4] == 'e') {
+                pos = p + 5;
                 return false;
             }
             throw FallbackSignal.INSTANCE;
         }
 
-        // Zero-allocation scan for a plain JSON key or enum tag string.
-        // Sets kStart/kLen and returns (kLen << 8) | firstChar for O(1) switch.
-        // Falls back if the key contains escapes (handled by FallbackSignal -> parseModulePS).
+        // Fast zero-allocation plain key scanner on char[].
+        // Single-check inner loop: stops at '"', '\\', or '\0' (all <= '\\' or '"').
         private int scanPlainKey() {
-            skipWs();
-            String str = s;
+            char[] buf = c;
             int p = pos;
-            int n = len;
-            if (p >= n || str.charAt(p) != '"') {
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
+            }
+            if (ch != '"') {
                 throw FallbackSignal.INSTANCE;
             }
             int start = p + 1;
-            int end = str.indexOf('"', start);
-            if (end < 0) {
-                throw FallbackSignal.INSTANCE;
+            int q = start;
+            char cur;
+            while ((cur = buf[q]) != '"') {
+                if (cur == '\\' || cur < 0x20) {
+                    throw FallbackSignal.INSTANCE;
+                }
+                q++;
             }
-            int slen = end - start;
+            int slen = q - start;
             kStart = start;
             kLen = slen;
-            pos = end + 1;
-            return slen == 0 ? 0 : (slen << 8) | (str.charAt(start) & 0xff);
+            pos = q + 1;
+            return slen == 0 ? 0 : (slen << 8) | (buf[start] & 0xff);
         }
 
         private boolean keyEq(String lit) {
             int n = kLen;
             if (n != lit.length()) return false;
-            String str = s;
+            char[] buf = c;
             int off = kStart;
             for (int i = 0; i < n; i++) {
-                if (str.charAt(off + i) != lit.charAt(i)) return false;
+                if (buf[off + i] != lit.charAt(i)) return false;
+            }
+            return true;
+        }
+
+        private boolean sliceEq(int startA, int startB, int slen) {
+            char[] buf = c;
+            for (int i = 0; i < slen; i++) {
+                if (buf[startA + i] != buf[startB + i]) return false;
             }
             return true;
         }
 
         private String readInternedString() {
-            skipWs();
-            if (pos >= len || s.charAt(pos) != '"') {
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
+            }
+            if (ch != '"') {
                 throw FallbackSignal.INSTANCE;
             }
-            String str = s;
-            int p = pos + 1;
-            int start = p;
-            int n = len;
+            int start = p + 1;
+            int q = start;
             int h = 0;
-            while (p < n) {
-                char ch = str.charAt(p);
-                if (ch == '"') {
-                    int slen = p - start;
-                    pos = p + 1;
+            while (true) {
+                char cur = buf[q];
+                if (cur == '"') {
+                    int slen = q - start;
+                    pos = q + 1;
                     if (slen == 0) return "";
-                    if (slen <= 24) {
-                        int slot = (h ^ (h >>> 9)) & INTERN_MASK;
-                        if (internHash[slot] == h) {
-                            String cached = internStr[slot];
-                            if (cached != null && cached.length() == slen && str.regionMatches(start, cached, 0, slen)) {
-                                return cached;
-                            }
+                    if (slen <= 32) {
+                        int slot = (h ^ (h >>> 11)) & INTERN_MASK;
+                        if (internHash[slot] == h && internLen[slot] == slen && internStr[slot] != null
+                            && sliceEq(start, internStart[slot], slen)) {
+                            return internStr[slot];
                         }
-                        String created = str.substring(start, p);
+                        String created = new String(buf, start, slen);
                         internStr[slot] = created;
+                        internStart[slot] = start;
+                        internLen[slot] = slen;
                         internHash[slot] = h;
+                        internIdent[slot] = null;
                         return created;
                     }
-                    return str.substring(start, p);
+                    return new String(buf, start, slen);
                 }
-                if (ch == '\\') {
-                    pos = p;
+                if (cur == '\\') {
+                    pos = q;
                     return readEscapedString(start);
                 }
-                if (ch < 0x20) {
+                if (cur < 0x20) {
                     throw FallbackSignal.INSTANCE;
                 }
-                h = 31 * h + ch;
-                p++;
+                h = 31 * h + cur;
+                q++;
             }
-            throw FallbackSignal.INSTANCE;
+        }
+
+        private Object readInternedIdent() {
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
+            }
+            if (ch != '"') {
+                throw FallbackSignal.INSTANCE;
+            }
+            int start = p + 1;
+            int q = start;
+            int h = 0;
+            while (true) {
+                char cur = buf[q];
+                if (cur == '"') {
+                    int slen = q - start;
+                    pos = q + 1;
+                    if (slen == 0) return b.ident.apply("");
+                    if (slen <= 32) {
+                        int slot = (h ^ (h >>> 11)) & INTERN_MASK;
+                        if (internHash[slot] == h && internLen[slot] == slen && internStr[slot] != null
+                            && sliceEq(start, internStart[slot], slen)) {
+                            Object id = internIdent[slot];
+                            if (id == null) {
+                                id = b.ident.apply(internStr[slot]);
+                                internIdent[slot] = id;
+                            }
+                            return id;
+                        }
+                        String created = new String(buf, start, slen);
+                        Object id = b.ident.apply(created);
+                        internStr[slot] = created;
+                        internStart[slot] = start;
+                        internLen[slot] = slen;
+                        internHash[slot] = h;
+                        internIdent[slot] = id;
+                        return id;
+                    }
+                    return b.ident.apply(new String(buf, start, slen));
+                }
+                if (cur == '\\') {
+                    pos = q;
+                    return b.ident.apply(readEscapedString(start));
+                }
+                if (cur < 0x20) {
+                    throw FallbackSignal.INSTANCE;
+                }
+                h = 31 * h + cur;
+                q++;
+            }
         }
 
         private String readString() {
-            skipWs();
-            if (pos >= len || s.charAt(pos) != '"') {
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
+            }
+            if (ch != '"') {
                 throw FallbackSignal.INSTANCE;
             }
-            String str = s;
-            int p = pos + 1;
-            int start = p;
-            int n = len;
-            while (p < n) {
-                char ch = str.charAt(p);
-                if (ch == '"') {
-                    pos = p + 1;
-                    return p == start ? "" : str.substring(start, p);
+            int start = p + 1;
+            int q = start;
+            while (true) {
+                char cur = buf[q];
+                if (cur == '"') {
+                    pos = q + 1;
+                    return q == start ? "" : new String(buf, start, q - start);
                 }
-                if (ch == '\\') {
-                    pos = p;
+                if (cur == '\\') {
+                    pos = q;
                     return readEscapedString(start);
                 }
-                if (ch < 0x20) {
+                if (cur < 0x20) {
                     throw FallbackSignal.INSTANCE;
                 }
-                p++;
+                q++;
             }
-            throw FallbackSignal.INSTANCE;
         }
 
         private String readEscapedString(int start) {
-            String str = s;
+            char[] buf = c;
             int n = len;
             int p = pos;
             StringBuilder out = new StringBuilder(p - start + 16);
-            out.append(str, start, p);
+            out.append(buf, start, p - start);
             while (p < n) {
-                char ch = str.charAt(p++);
+                char ch = buf[p++];
                 if (ch == '"') {
                     pos = p;
                     return out.toString();
@@ -575,7 +807,7 @@ public final class TextFfi {
                 if (p >= n) {
                     throw FallbackSignal.INSTANCE;
                 }
-                char esc = str.charAt(p++);
+                char esc = buf[p++];
                 switch (esc) {
                     case '"' -> out.append('"');
                     case '\\' -> out.append('\\');
@@ -591,7 +823,7 @@ public final class TextFfi {
                         }
                         int codeUnit = 0;
                         for (int i = 0; i < 4; i++) {
-                            int d = Character.digit(str.charAt(p + i), 16);
+                            int d = Character.digit(buf[p + i], 16);
                             if (d < 0) {
                                 throw FallbackSignal.INSTANCE;
                             }
@@ -608,13 +840,11 @@ public final class TextFfi {
 
         private String readStringLiteral() {
             skipWs();
-            if (pos >= len) {
-                throw FallbackSignal.INSTANCE;
-            }
-            if (s.charAt(pos) == '"') {
+            char ch = c[pos];
+            if (ch == '"') {
                 return readString();
             }
-            if (s.charAt(pos) == '[') {
+            if (ch == '[') {
                 pos++;
                 skipWs();
                 if (peek() == ']') {
@@ -629,10 +859,10 @@ public final class TextFfi {
                     }
                     sb.appendCodePoint(cp);
                     skipWs();
-                    char ch = peek();
-                    if (ch == ',') {
+                    char sep = peek();
+                    if (sep == ',') {
                         pos++;
-                    } else if (ch == ']') {
+                    } else if (sep == ']') {
                         pos++;
                         return sb.toString();
                     } else {
@@ -644,15 +874,19 @@ public final class TextFfi {
         }
 
         private String readTypeTableString() {
-            skipWs();
-            if (pos >= len) {
-                throw FallbackSignal.INSTANCE;
+            char[] buf = c;
+            int p = pos;
+            char ch = buf[p];
+            if (ch <= ' ') {
+                skipWsSlow();
+                p = pos;
+                ch = buf[p];
             }
-            if (s.charAt(pos) == '"') {
+            if (ch == '"') {
                 return readInternedString();
             }
-            if (s.charAt(pos) == '[') {
-                pos++;
+            if (ch == '[') {
+                pos = p + 1;
                 skipWs();
                 if (peek() == ']') {
                     pos++;
@@ -666,10 +900,10 @@ public final class TextFfi {
                     }
                     sb.append((char) cu);
                     skipWs();
-                    char ch = peek();
-                    if (ch == ',') {
+                    char sep = peek();
+                    if (sep == ',') {
                         pos++;
-                    } else if (ch == ']') {
+                    } else if (sep == ']') {
                         pos++;
                         return sb.toString();
                     } else {
@@ -682,36 +916,32 @@ public final class TextFfi {
 
         private double readNumber() {
             skipWs();
-            String str = s;
-            int n = len;
+            char[] buf = c;
             int start = pos;
             int p = pos;
             boolean neg = false;
-            if (p < n && str.charAt(p) == '-') {
+            if (buf[p] == '-') {
                 neg = true;
                 p++;
             }
-            if (p >= n) {
-                throw FallbackSignal.INSTANCE;
-            }
             long iv = 0L;
             int digits = 0;
-            char first = str.charAt(p);
+            char first = buf[p];
             if (first == '0') {
                 p++;
                 digits = 1;
-                if (p < n && isDigit(str.charAt(p))) {
+                if (isDigit(buf[p])) {
                     throw FallbackSignal.INSTANCE;
                 }
             } else if (first >= '1' && first <= '9') {
                 iv = first - '0';
                 digits = 1;
                 p++;
-                while (p < n) {
-                    char c = str.charAt(p);
-                    if (c >= '0' && c <= '9') {
+                while (true) {
+                    char ch = buf[p];
+                    if (ch >= '0' && ch <= '9') {
                         if (digits < 16) {
-                            iv = iv * 10L + (c - '0');
+                            iv = iv * 10L + (ch - '0');
                         }
                         digits++;
                         p++;
@@ -723,26 +953,26 @@ public final class TextFfi {
                 throw FallbackSignal.INSTANCE;
             }
             boolean hasFracOrExp = false;
-            if (p < n && str.charAt(p) == '.') {
+            if (buf[p] == '.') {
                 hasFracOrExp = true;
                 p++;
-                if (p >= n || !isDigit(str.charAt(p))) {
+                if (!isDigit(buf[p])) {
                     throw FallbackSignal.INSTANCE;
                 }
-                while (p < n && isDigit(str.charAt(p))) {
+                while (isDigit(buf[p])) {
                     p++;
                 }
             }
-            if (p < n && (str.charAt(p) == 'e' || str.charAt(p) == 'E')) {
+            if (buf[p] == 'e' || buf[p] == 'E') {
                 hasFracOrExp = true;
                 p++;
-                if (p < n && (str.charAt(p) == '+' || str.charAt(p) == '-')) {
+                if (buf[p] == '+' || buf[p] == '-') {
                     p++;
                 }
-                if (p >= n || !isDigit(str.charAt(p))) {
+                if (!isDigit(buf[p])) {
                     throw FallbackSignal.INSTANCE;
                 }
-                while (p < n && isDigit(str.charAt(p))) {
+                while (isDigit(buf[p])) {
                     p++;
                 }
             }
@@ -753,41 +983,80 @@ public final class TextFfi {
                 }
                 return (double) (neg ? -iv : iv);
             }
-            return Double.parseDouble(str.substring(start, p));
+            return Double.parseDouble(s.substring(start, p));
         }
 
         private int readInt() {
+            char[] buf = c;
+            int p = pos;
+            char first = buf[p];
+            if (first <= ' ') {
+                skipWsSlow();
+                p = pos;
+                first = buf[p];
+            }
+            if (first >= '1' && first <= '9') {
+                int val = first - '0';
+                int start = p;
+                p++;
+                char ch;
+                while ((ch = buf[p]) >= '0' && ch <= '9') {
+                    if (p - start >= 9) {
+                        pos = start;
+                        return readIntSlow();
+                    }
+                    val = val * 10 + (ch - '0');
+                    p++;
+                }
+                if (ch == '.' || ch == 'e' || ch == 'E') {
+                    pos = start;
+                    return readIntSlow();
+                }
+                pos = p;
+                return val;
+            }
+            if (first == '0') {
+                char next = buf[p + 1];
+                if (next < '0' || next > '9') {
+                    if (next == '.' || next == 'e' || next == 'E') {
+                        return readIntSlow();
+                    }
+                    pos = p + 1;
+                    return 0;
+                }
+                throw FallbackSignal.INSTANCE;
+            }
+            return readIntSlow();
+        }
+
+        private int readIntSlow() {
             skipWs();
-            String str = s;
-            int n = len;
+            char[] buf = c;
             int start = pos;
             int p = pos;
             boolean neg = false;
-            if (p < n && str.charAt(p) == '-') {
+            if (buf[p] == '-') {
                 neg = true;
                 p++;
             }
-            if (p >= n) {
-                throw FallbackSignal.INSTANCE;
-            }
-            char first = str.charAt(p);
+            char first = buf[p];
             long iv = 0L;
             int digits = 0;
             if (first == '0') {
                 p++;
                 digits = 1;
-                if (p < n && isDigit(str.charAt(p))) {
+                if (isDigit(buf[p])) {
                     throw FallbackSignal.INSTANCE;
                 }
             } else if (first >= '1' && first <= '9') {
                 iv = first - '0';
                 digits = 1;
                 p++;
-                while (p < n) {
-                    char c = str.charAt(p);
-                    if (c >= '0' && c <= '9') {
+                while (true) {
+                    char ch = buf[p];
+                    if (ch >= '0' && ch <= '9') {
                         if (digits < 12) {
-                            iv = iv * 10L + (c - '0');
+                            iv = iv * 10L + (ch - '0');
                         }
                         digits++;
                         p++;
@@ -798,7 +1067,7 @@ public final class TextFfi {
             } else {
                 throw FallbackSignal.INSTANCE;
             }
-            if (p < n && (str.charAt(p) == '.' || str.charAt(p) == 'e' || str.charAt(p) == 'E')) {
+            if (buf[p] == '.' || buf[p] == 'e' || buf[p] == 'E') {
                 pos = start;
                 double d = readNumber();
                 if (d == 2147483648.0) {
@@ -824,6 +1093,45 @@ public final class TextFfi {
         }
 
         private int readStrictNonNegInt() {
+            char[] buf = c;
+            int p = pos;
+            char first = buf[p];
+            if (first <= ' ') {
+                skipWsSlow();
+                p = pos;
+                first = buf[p];
+            }
+            if (first >= '1' && first <= '9') {
+                int val = first - '0';
+                int start = p;
+                p++;
+                char ch;
+                while ((ch = buf[p]) >= '0' && ch <= '9') {
+                    if (p - start >= 9) {
+                        pos = start;
+                        return readStrictNonNegIntSlow();
+                    }
+                    val = val * 10 + (ch - '0');
+                    p++;
+                }
+                if (ch == '.' || ch == 'e' || ch == 'E') {
+                    pos = start;
+                    return readStrictNonNegIntSlow();
+                }
+                pos = p;
+                return val;
+            }
+            if (first == '0') {
+                char next = buf[p + 1];
+                if ((next < '0' || next > '9') && next != '.' && next != 'e' && next != 'E') {
+                    pos = p + 1;
+                    return 0;
+                }
+            }
+            return readStrictNonNegIntSlow();
+        }
+
+        private int readStrictNonNegIntSlow() {
             double d = readNumber();
             if (Double.isFinite(d) && Math.floor(d) == d && d >= 0.0 && d <= Integer.MAX_VALUE) {
                 return (int) d;
@@ -831,17 +1139,17 @@ public final class TextFfi {
             throw FallbackSignal.INSTANCE;
         }
 
-        private static boolean isDigit(char c) {
-            return c >= '0' && c <= '9';
+        private static boolean isDigit(char ch) {
+            return ch >= '0' && ch <= '9';
         }
 
         private void skipBalancedFast() {
             skipWs();
-            String str = s;
+            char[] buf = c;
             int p = pos;
             int n = len;
             if (p >= n) throw FallbackSignal.INSTANCE;
-            char first = str.charAt(p);
+            char first = buf[p];
             if (first != '{' && first != '[') {
                 skipValue();
                 return;
@@ -849,16 +1157,12 @@ public final class TextFfi {
             int depth = 1;
             p++;
             while (p < n && depth > 0) {
-                char ch = str.charAt(p++);
+                char ch = buf[p++];
                 if (ch == '"') {
-                    while (true) {
-                        int q = str.indexOf('"', p);
-                        if (q < 0) throw FallbackSignal.INSTANCE;
-                        int bs = 0;
-                        int k = q - 1;
-                        while (k >= p && str.charAt(k) == '\\') { bs++; k--; }
-                        p = q + 1;
-                        if ((bs & 1) == 0) break;
+                    while (p < n) {
+                        char sc = buf[p++];
+                        if (sc == '"') break;
+                        if (sc == '\\') p++;
                     }
                 } else if (ch == '{' || ch == '[') {
                     depth++;
@@ -870,42 +1174,41 @@ public final class TextFfi {
             pos = p;
         }
 
-        // Fast inline validator & skipper for {"end":[int,int],"start":[int,int]}
-        // inside annotations using SIMD indexOf('}'). Falls back to skipValue() on
-        // any non-standard shape so malformed JSON is never accepted.
+        // Single-pass char[] validator & skipper for {"end":[int,int],"start":[int,int]}.
         private void skipSourceSpanFast() {
-            skipWs();
-            String str = s;
+            char[] buf = c;
             int p = pos;
-            int n = len;
-            if (p >= n || str.charAt(p) != '{') {
-                skipValue();
-                return;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
             }
-            int close = str.indexOf('}', p + 1);
-            if (close > p + 2 && close - p < 64 && str.charAt(p + 1) == '"' && str.charAt(close - 1) == ']') {
-                boolean ok = true;
-                for (int i = p + 1; i < close; i++) {
-                    char c = str.charAt(i);
-                    if (c == '\\' || c == '{' || c < 0x20) {
-                        ok = false;
+            if (buf[p] == '{' && buf[p + 1] == '"') {
+                int q = p + 2;
+                int limit = Math.min(len, p + 64);
+                while (q < limit) {
+                    char ch = buf[q];
+                    if (ch == '}') {
+                        if (buf[q - 1] == ']') {
+                            pos = q + 1;
+                            return;
+                        }
                         break;
                     }
-                }
-                if (ok) {
-                    pos = close + 1;
-                    return;
+                    if (ch == '\\' || ch == '{' || ch < 0x20) {
+                        break;
+                    }
+                    q++;
                 }
             }
             skipValue();
         }
 
         private void skipString() {
-            String str = s;
+            char[] buf = c;
             int p = pos + 1;
             int n = len;
             while (p < n) {
-                char ch = str.charAt(p);
+                char ch = buf[p];
                 if (ch == '"') {
                     pos = p + 1;
                     return;
@@ -913,13 +1216,13 @@ public final class TextFfi {
                 if (ch == '\\') {
                     p++;
                     if (p >= n) throw FallbackSignal.INSTANCE;
-                    char esc = str.charAt(p++);
+                    char esc = buf[p++];
                     switch (esc) {
                         case '"', '\\', '/', 'b', 'f', 'n', 'r', 't' -> {}
                         case 'u' -> {
                             if (p + 4 > n) throw FallbackSignal.INSTANCE;
                             for (int i = 0; i < 4; i++) {
-                                if (Character.digit(str.charAt(p + i), 16) < 0) throw FallbackSignal.INSTANCE;
+                                if (Character.digit(buf[p + i], 16) < 0) throw FallbackSignal.INSTANCE;
                             }
                             p += 4;
                         }
@@ -938,17 +1241,17 @@ public final class TextFfi {
             char ch = peek();
             switch (ch) {
                 case '"' -> skipString();
-                case 'n' -> {
-                    if (!s.startsWith("null", pos)) throw FallbackSignal.INSTANCE;
-                    pos += 4;
-                }
                 case 't' -> {
-                    if (!s.startsWith("true", pos)) throw FallbackSignal.INSTANCE;
-                    pos += 4;
+                    if (c[pos + 1] == 'r' && c[pos + 2] == 'u' && c[pos + 3] == 'e') pos += 4;
+                    else throw FallbackSignal.INSTANCE;
                 }
                 case 'f' -> {
-                    if (!s.startsWith("false", pos)) throw FallbackSignal.INSTANCE;
-                    pos += 5;
+                    if (c[pos + 1] == 'a' && c[pos + 2] == 'l' && c[pos + 3] == 's' && c[pos + 4] == 'e') pos += 5;
+                    else throw FallbackSignal.INSTANCE;
+                }
+                case 'n' -> {
+                    if (c[pos + 1] == 'u' && c[pos + 2] == 'l' && c[pos + 3] == 'l') pos += 4;
+                    else throw FallbackSignal.INSTANCE;
                 }
                 case '[' -> {
                     pos++;
@@ -985,31 +1288,29 @@ public final class TextFfi {
         }
 
         private void skipNumber() {
-            String str = s;
-            int n = len;
+            char[] buf = c;
             int p = pos;
-            if (p < n && str.charAt(p) == '-') p++;
-            if (p >= n) throw FallbackSignal.INSTANCE;
-            char first = str.charAt(p);
+            if (buf[p] == '-') p++;
+            char first = buf[p];
             if (first == '0') {
                 p++;
-                if (p < n && isDigit(str.charAt(p))) throw FallbackSignal.INSTANCE;
+                if (isDigit(buf[p])) throw FallbackSignal.INSTANCE;
             } else if (first >= '1' && first <= '9') {
                 p++;
-                while (p < n && isDigit(str.charAt(p))) p++;
+                while (isDigit(buf[p])) p++;
             } else {
                 throw FallbackSignal.INSTANCE;
             }
-            if (p < n && str.charAt(p) == '.') {
+            if (buf[p] == '.') {
                 p++;
-                if (p >= n || !isDigit(str.charAt(p))) throw FallbackSignal.INSTANCE;
-                while (p < n && isDigit(str.charAt(p))) p++;
+                if (!isDigit(buf[p])) throw FallbackSignal.INSTANCE;
+                while (isDigit(buf[p])) p++;
             }
-            if (p < n && (str.charAt(p) == 'e' || str.charAt(p) == 'E')) {
+            if (buf[p] == 'e' || buf[p] == 'E') {
                 p++;
-                if (p < n && (str.charAt(p) == '+' || str.charAt(p) == '-')) p++;
-                if (p >= n || !isDigit(str.charAt(p))) throw FallbackSignal.INSTANCE;
-                while (p < n && isDigit(str.charAt(p))) p++;
+                if (buf[p] == '+' || buf[p] == '-') p++;
+                if (!isDigit(buf[p])) throw FallbackSignal.INSTANCE;
+                while (isDigit(buf[p])) p++;
             }
             pos = p;
         }
@@ -1017,7 +1318,7 @@ public final class TextFfi {
         private Object[] readStringArray() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readInternedString());
@@ -1032,7 +1333,7 @@ public final class TextFfi {
         private Object[] readTypeTableStringArray() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readTypeTableString());
@@ -1047,7 +1348,7 @@ public final class TextFfi {
         private Object[] readStringLiteralArray() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readStringLiteral());
@@ -1062,10 +1363,10 @@ public final class TextFfi {
         private Object[] readIdentArray() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
-                push(b.ident.apply(readInternedString()));
+                push(readInternedIdent());
                 skipWs();
                 char ch = peek();
                 if (ch == ',') pos++;
@@ -1074,89 +1375,152 @@ public final class TextFfi {
             }
         }
 
-        private int[] readIntArray() {
+        // Read a JSON int array directly into intPool, returning count (start = caller's intPoolLen).
+        private int readIntArrayIntoPool() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_INTS; }
-            int[] buf = new int[4];
-            int count = 0;
+            if (c[pos] == ']') { pos++; return 0; }
+            int start = intPoolLen;
             while (true) {
-                int v = readInt();
-                if (count == buf.length) buf = Arrays.copyOf(buf, buf.length << 1);
-                buf[count++] = v;
+                pushIntPool(readInt());
                 skipWs();
                 char ch = peek();
                 if (ch == ',') pos++;
-                else if (ch == ']') { pos++; return count == buf.length ? buf : Arrays.copyOf(buf, count); }
+                else if (ch == ']') { pos++; return intPoolLen - start; }
                 else throw FallbackSignal.INSTANCE;
             }
         }
 
-        private String readModuleNameStr() {
-            expectChar('[');
-            skipWs();
-            if (peek() == ']') { pos++; return ""; }
-            String first = readInternedString();
-            skipWs();
-            char ch = peek();
-            if (ch == ']') { pos++; return first; }
-            StringBuilder sb = new StringBuilder(first.length() + 16);
-            sb.append(first);
-            while (ch == ',') {
-                pos++;
-                sb.append('.').append(readInternedString());
-                skipWs();
-                ch = peek();
+        private FqnCacheEntry readCachedFqn(boolean needModName) {
+            char[] buf = c;
+            int p = pos;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
             }
-            if (ch != ']') throw FallbackSignal.INSTANCE;
-            pos++;
-            return sb.toString();
+            if (buf[p] == '[') {
+                int q = p + 1;
+                int limit = Math.min(len, p + 96);
+                int h = 0;
+                boolean plain = true;
+                while (q < limit) {
+                    char ch = buf[q];
+                    if (ch == ']') {
+                        int sliceLen = q - p + 1;
+                        int slot = (h ^ (h >>> 9)) & FQN_CACHE_MASK;
+                        FqnCacheEntry e = fqnCache[slot];
+                        if (e != null && e.hash == h && e.sliceLen == sliceLen && sliceEq(p, e.start, sliceLen)) {
+                            if (!needModName || e.modName != null) {
+                                pos = q + 1;
+                                return e;
+                            }
+                        }
+                        Object[] parts = readTypeTableStringArray();
+                        String joined = joinDot(parts);
+                        Object mn = needModName ? b.moduleName.apply(joined) : null;
+                        FqnCacheEntry created = new FqnCacheEntry(p, sliceLen, h, parts, joined, mn);
+                        fqnCache[slot] = created;
+                        return created;
+                    }
+                    if (ch == '\\' || ch == '[' || ch < 0x20) {
+                        plain = false;
+                        break;
+                    }
+                    h = 31 * h + ch;
+                    q++;
+                }
+                if (!plain || q >= limit) {
+                    Object[] parts = readTypeTableStringArray();
+                    String joined = joinDot(parts);
+                    Object mn = needModName ? b.moduleName.apply(joined) : null;
+                    return new FqnCacheEntry(p, 0, 0, parts, joined, mn);
+                }
+            }
+            Object[] parts = readTypeTableStringArray();
+            String joined = joinDot(parts);
+            Object mn = needModName ? b.moduleName.apply(joined) : null;
+            return new FqnCacheEntry(p, 0, 0, parts, joined, mn);
+        }
+
+        private String readModuleNameStr() {
+            return readCachedFqn(false).joined;
         }
 
         private Object readModuleName() {
-            return b.moduleName.apply(readModuleNameStr());
+            return readCachedFqn(true).modName;
         }
 
-        // Speculatively locate a top-level key near the end of the JSON document
-        // (e.g. "typeTable", "moduleName") so we can decode it BEFORE reaching
-        // "decls" in a single streaming pass without skipping 4+ MB of decls.
-        // Soundness is verified when the single-pass top-level loop reaches that
-        // exact offset (otherwise we throw FallbackSignal -> parseModulePS).
-        private int probeTopLevelValueStart(String keyLiteral) {
-            int idx = s.lastIndexOf(keyLiteral);
-            if (idx <= 0) return -1;
-            int p = idx + keyLiteral.length();
-            while (p < len && s.charAt(p) <= ' ') p++;
-            if (p >= len || s.charAt(p) != ':') return -1;
+        // Fast Horspool backwards search on char[] for a quoted ASCII key (e.g. "typeTable").
+        private int lastIndexOfKey(int fromExclusive, String keyLiteral) {
+            char[] buf = c;
+            int klen = keyLiteral.length();
+            if (fromExclusive < klen) return -1;
+            int[] skip = new int[128];
+            Arrays.fill(skip, klen);
+            // Reverse Horspool: inspect buf[start] (first char of pattern) to skip left!
+            for (int j = klen - 1; j >= 1; j--) {
+                char kc = keyLiteral.charAt(j);
+                if (kc < 128) skip[kc] = j;
+            }
+            char firstChar = keyLiteral.charAt(0);
+            int start = fromExclusive - klen;
+            while (start >= 0) {
+                char ch = buf[start];
+                if (ch == firstChar) {
+                    boolean match = true;
+                    for (int j = 1; j < klen; j++) {
+                        if (buf[start + j] != keyLiteral.charAt(j)) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) return start;
+                    start--;
+                } else {
+                    start -= (ch < 128 ? skip[ch] : klen);
+                }
+            }
+            return -1;
+        }
+
+        private int valueStartAfterKey(int keyPos, int keyLen) {
+            if (keyPos <= 0) return -1;
+            char[] buf = c;
+            int p = keyPos + keyLen;
+            while (p < len && buf[p] <= ' ') p++;
+            if (p >= len || buf[p] != ':') return -1;
             p++;
-            while (p < len && s.charAt(p) <= ' ') p++;
+            while (p < len && buf[p] <= ' ') p++;
             return p < len ? p : -1;
         }
 
         Object parseModule() {
-            // Try fast single-pass path by pre-decoding moduleName and typeTable
-            // from their trailing top-level offsets (standard purs alphabetical layout).
-            int preTtStart = probeTopLevelValueStart("\"typeTable\"");
+            int ttKeyPos = lastIndexOfKey(len, "\"typeTable\"");
+            int preTtStart = valueStartAfterKey(ttKeyPos, 11);
             int preTtEnd = -1;
-            int preMnStart = probeTopLevelValueStart("\"moduleName\"");
+            int mnSearchLimit = ttKeyPos > 0 ? ttKeyPos : len;
+            int mnKeyPos = lastIndexOfKey(mnSearchLimit, "\"moduleName\"");
+            if (mnKeyPos < 0 && ttKeyPos > 0) {
+                mnKeyPos = lastIndexOfKey(len, "\"moduleName\"");
+            }
+            int preMnStart = valueStartAfterKey(mnKeyPos, 12);
             int preMnEnd = -1;
             Object preModName = null;
             boolean usedSinglePass = false;
 
-            if (preMnStart > 0 && s.charAt(preMnStart) == '[') {
+            if (preMnStart > 0 && c[preMnStart] == '[') {
                 try {
                     pos = preMnStart;
                     preModName = readModuleName();
                     preMnEnd = pos;
                     this.currentModuleName = preModName;
-                    if (preTtStart > 0 && (s.charAt(preTtStart) == '[' || s.charAt(preTtStart) == 'n')) {
+                    if (preTtStart > 0 && (c[preTtStart] == '[' || c[preTtStart] == 'n')) {
                         pos = preTtStart;
                         if (!tryConsumeNull()) decodeTypeTable();
                         preTtEnd = pos;
                     }
                     usedSinglePass = true;
                 } catch (FallbackSignal ignore) {
-                    // Speculative probe landed inside a string or invalid spot; fall back to 2-pass.
                     this.typeTable = EMPTY_ARRAY;
                     this.justTypeTable = EMPTY_ARRAY;
                     this.annTypeOnlyCache = EMPTY_ARRAY;
@@ -1413,214 +1777,16 @@ public final class TextFfi {
             return m10.apply(comments);
         }
 
-        private void decodeTypeTable() {
-            expectChar('[');
-            skipWs();
-            if (peek() == ']') { pos++; return; }
-            int cap = 64;
-            Object[] resolved = new Object[cap];
-            TypeEntry[] pending = new TypeEntry[cap];
-            int n = 0;
-            int unresolved = 0;
-            while (true) {
-                if (n == cap) {
-                    cap <<= 1;
-                    resolved = Arrays.copyOf(resolved, cap);
-                    pending = Arrays.copyOf(pending, cap);
-                }
-                Object eager = readTypeEntryEager(resolved, n, pending);
-                if (eager != null) {
-                    resolved[n] = eager;
-                } else {
-                    unresolved++;
-                }
-                n++;
-                skipWs();
-                char ch = peek();
-                if (ch == ',') pos++;
-                else if (ch == ']') { pos++; break; }
-                else throw FallbackSignal.INSTANCE;
-            }
-            if (n != cap) {
-                resolved = Arrays.copyOf(resolved, n);
-            }
-            while (unresolved > 0) {
-                int progress = 0;
-                for (int i = 0; i < n; i++) {
-                    if (resolved[i] != null) continue;
-                    Object val = tryResolveType(pending[i], resolved, false);
-                    if (val != null) {
-                        resolved[i] = val;
-                        pending[i] = null;
-                        progress++;
-                        unresolved--;
-                    }
-                }
-                if (progress == 0) break;
-            }
-            if (unresolved > 0) {
-                for (int i = 0; i < n; i++) {
-                    if (resolved[i] != null) continue;
-                    Object val = tryResolveType(pending[i], resolved, true);
-                    if (val == null) throw FallbackSignal.INSTANCE;
-                    resolved[i] = val;
-                }
-            }
-            this.typeTable = resolved;
-            this.justTypeTable = new Object[n];
-            this.annTypeOnlyCache = new Object[n];
-        }
-
-        // Eagerly resolve a typeTable entry inline when all referenced type IDs
-        // are already resolved (< count); only stash a TypeEntry in pending[count]
-        // for forward/cyclic references.
-        private Object readTypeEntryEager(Object[] resolved, int count, TypeEntry[] pending) {
-            TypeEntry e = readTypeEntry();
-            if (e.kind == TypeEntry.STATIC) return e.staticVal;
-            Object val = tryResolveTypePrefix(e, resolved, count);
-            if (val != null) return val;
-            pending[count] = e;
-            return null;
-        }
-
-        private Object tryResolveTypePrefix(TypeEntry e, Object[] resolved, int limit) {
-            return switch (e.kind) {
-                case TypeEntry.ADT -> {
-                    int[] ids = e.intArr;
-                    Object[] args = ids.length == 0 ? EMPTY_ARRAY : new Object[ids.length];
-                    for (int i = 0; i < ids.length; i++) {
-                        int id = ids[i];
-                        if (id < 0 || id >= limit || resolved[id] == null) yield null;
-                        args[i] = resolved[id];
-                    }
-                    yield b.mkTAdt(e.str, e.strArr, args);
-                }
-                case TypeEntry.TYPE_APP -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    int[] ids = e.intArr;
-                    Object[] args = ids.length == 0 ? EMPTY_ARRAY : new Object[ids.length];
-                    for (int i = 0; i < ids.length; i++) {
-                        int id = ids[i];
-                        if (id < 0 || id >= limit || resolved[id] == null) yield null;
-                        args[i] = resolved[id];
-                    }
-                    yield b.mkTTypeApp(resolved[e.id0], args);
-                }
-                case TypeEntry.FUNC -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    int[] ids = e.intArr;
-                    Object[] args = ids.length == 0 ? EMPTY_ARRAY : new Object[ids.length];
-                    for (int i = 0; i < ids.length; i++) {
-                        int id = ids[i];
-                        if (id < 0 || id >= limit || resolved[id] == null) yield null;
-                        args[i] = resolved[id];
-                    }
-                    yield b.mkTFunc(args, resolved[e.id0]);
-                }
-                case TypeEntry.ARRAY -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    yield b.tArray.apply(resolved[e.id0]);
-                }
-                case TypeEntry.RECORD -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    yield b.tRecord.apply(resolved[e.id0]);
-                }
-                case TypeEntry.FORALL -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    yield b.mkTForAll(e.strArr, resolved[e.id0]);
-                }
-                case TypeEntry.TYPELAM -> {
-                    if (e.id0 < 0 || e.id0 >= limit || resolved[e.id0] == null) yield null;
-                    yield b.mkTTypeLam(e.strArr, resolved[e.id0]);
-                }
+        private Object staticPrimFromKey(int kh) {
+            return switch (kh) {
+                case (3 << 8) | 'I' -> keyEq("Int") ? b.tInt : null;
+                case (6 << 8) | 'N' -> keyEq("Number") ? b.tNumber : null;
+                case (6 << 8) | 'S' -> keyEq("String") ? b.tString : null;
+                case (4 << 8) | 'C' -> keyEq("Char") ? b.tChar : null;
+                case (7 << 8) | 'B' -> keyEq("Boolean") ? b.tBoolean : null;
+                case (4 << 8) | 'U' -> keyEq("Unit") ? b.tUnit : null;
+                case (3 << 8) | 'A' -> keyEq("Any") ? b.tAny : null;
                 default -> null;
-            };
-        }
-
-        private Object resolveTypeId(int id, Object[] resolved, boolean force) {
-            if (id >= 0 && id < resolved.length && resolved[id] != null) {
-                return resolved[id];
-            }
-            return force ? b.tAny : null;
-        }
-
-        private Object[] resolveTypeIds(int[] ids, Object[] resolved, boolean force) {
-            int n = ids.length;
-            if (n == 0) return EMPTY_ARRAY;
-            Object[] out = new Object[n];
-            for (int i = 0; i < n; i++) {
-                Object v = resolveTypeId(ids[i], resolved, force);
-                if (v == null) return null;
-                out[i] = v;
-            }
-            return out;
-        }
-
-        private Object tryResolveType(TypeEntry e, Object[] resolved, boolean force) {
-            return switch (e.kind) {
-                case TypeEntry.STATIC -> e.staticVal;
-                case TypeEntry.ADT -> {
-                    Object[] args = resolveTypeIds(e.intArr, resolved, force);
-                    yield args == null ? null : b.mkTAdt(e.str, e.strArr, args);
-                }
-                case TypeEntry.TYPE_APP -> {
-                    Object c = resolveTypeId(e.id0, resolved, force);
-                    if (c == null) yield null;
-                    Object[] args = resolveTypeIds(e.intArr, resolved, force);
-                    yield args == null ? null : b.mkTTypeApp(c, args);
-                }
-                case TypeEntry.FUNC -> {
-                    Object[] args = resolveTypeIds(e.intArr, resolved, force);
-                    if (args == null) yield null;
-                    Object ret = resolveTypeId(e.id0, resolved, force);
-                    yield ret == null ? null : b.mkTFunc(args, ret);
-                }
-                case TypeEntry.ARRAY -> {
-                    Object el = resolveTypeId(e.id0, resolved, force);
-                    yield el == null ? null : b.tArray.apply(el);
-                }
-                case TypeEntry.RECORD -> {
-                    Object row = resolveTypeId(e.id0, resolved, force);
-                    yield row == null ? null : b.tRecord.apply(row);
-                }
-                case TypeEntry.ROW -> {
-                    int m = e.rowIds.length;
-                    Object[] fields = m == 0 ? EMPTY_ARRAY : new Object[m];
-                    for (int i = 0; i < m; i++) {
-                        Object ft = resolveTypeId(e.rowIds[i], resolved, force);
-                        if (ft == null) yield null;
-                        fields[i] = b.mkTuple(e.rowLabels.get(i), ft);
-                    }
-                    Object tail;
-                    if (!e.hasTail) {
-                        tail = b.nothing;
-                    } else {
-                        Object tv = resolveTypeId(e.id0, resolved, force);
-                        if (tv == null) yield null;
-                        tail = b.just.apply(tv);
-                    }
-                    yield b.mkTRow(fields, tail);
-                }
-                case TypeEntry.FORALL -> {
-                    Object body = resolveTypeId(e.id0, resolved, force);
-                    yield body == null ? null : b.mkTForAll(e.strArr, body);
-                }
-                case TypeEntry.TYPELAM -> {
-                    Object body = resolveTypeId(e.id0, resolved, force);
-                    yield body == null ? null : b.mkTTypeLam(e.strArr, body);
-                }
-                case TypeEntry.CONSTRAINED -> {
-                    int m = e.cFqns.size();
-                    Object[] cs = m == 0 ? EMPTY_ARRAY : new Object[m];
-                    for (int i = 0; i < m; i++) {
-                        Object[] cArgs = resolveTypeIds(e.cArgs.get(i), resolved, force);
-                        if (cArgs == null) yield null;
-                        cs[i] = b.mkTuple(e.cFqns.get(i), cArgs);
-                    }
-                    Object body = resolveTypeId(e.id0, resolved, force);
-                    yield body == null ? null : b.mkTConstrained(cs, body);
-                }
-                default -> throw FallbackSignal.INSTANCE;
             };
         }
 
@@ -1637,81 +1803,476 @@ public final class TextFfi {
             };
         }
 
-        private TypeEntry readTypeEntry() {
+        // Flat Structure-of-Arrays single-pass parse + O(N) memoized DFS resolution.
+        // Zero TypeEntry objects, zero per-entry int[] or ArrayList allocations,
+        // and zero wasted forward-reference retries!
+        private void decodeTypeTable() {
+            expectChar('[');
             skipWs();
-            char ch = peek();
-            if (ch == '"' || ch == '[') {
-                String tag = readTypeTableString();
-                Object prim = staticPrimType(tag);
-                if (prim == null) throw FallbackSignal.INSTANCE;
-                TypeEntry e = new TypeEntry(TypeEntry.STATIC);
-                e.staticVal = prim;
-                return e;
+            if (c[pos] == ']') { pos++; return; }
+
+            int cap = 256;
+            byte[] ttKind = new byte[cap];
+            int[] ttId0 = new int[cap];
+            int[] ttStart = new int[cap];
+            int[] ttLen = new int[cap];
+            int[] ttAux = new int[cap]; // objStart for Row/Constrained, or hasTail flag
+            Object[] ttObj = new Object[cap];
+            Object[] resolved = new Object[cap];
+
+            this.intPool = new int[512];
+            this.intPoolLen = 0;
+            this.objPool = new Object[256];
+            this.objPoolLen = 0;
+            this.cArgStartPool = new int[128];
+            this.cArgLenPool = new int[128];
+            this.cPoolLen = 0;
+
+            int n = 0;
+            char[] buf = c;
+            while (true) {
+                if (n == cap) {
+                    cap <<= 1;
+                    ttKind = Arrays.copyOf(ttKind, cap);
+                    ttId0 = Arrays.copyOf(ttId0, cap);
+                    ttStart = Arrays.copyOf(ttStart, cap);
+                    ttLen = Arrays.copyOf(ttLen, cap);
+                    ttAux = Arrays.copyOf(ttAux, cap);
+                    ttObj = Arrays.copyOf(ttObj, cap);
+                    resolved = Arrays.copyOf(resolved, cap);
+                }
+                skipWs();
+                char ch = buf[pos];
+                if (ch == '"') {
+                    int kh = scanPlainKey();
+                    Object prim = staticPrimFromKey(kh);
+                    if (prim == null) throw FallbackSignal.INSTANCE;
+                    ttKind[n] = TT_STATIC;
+                    resolved[n] = prim;
+                } else if (ch == '[') {
+                    String tag = readTypeTableString();
+                    Object prim = staticPrimType(tag);
+                    if (prim == null) throw FallbackSignal.INSTANCE;
+                    ttKind[n] = TT_STATIC;
+                    resolved[n] = prim;
+                } else if (ch == '{') {
+                    parseTypeEntrySoA(n, ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved);
+                } else {
+                    throw FallbackSignal.INSTANCE;
+                }
+                n++;
+                skipWs();
+                char sep = peek();
+                if (sep == ',') pos++;
+                else if (sep == ']') { pos++; break; }
+                else throw FallbackSignal.INSTANCE;
             }
-            if (ch != '{') throw FallbackSignal.INSTANCE;
+
+            if (n != cap) {
+                resolved = Arrays.copyOf(resolved, n);
+            }
+
+            // O(N) memoized resolution: walk backwards (matches purs top-down emit order!)
+            // state: 0=unvisited, 1=visiting(cycle), 2=done
+            byte[] state = new byte[n];
+            for (int i = n - 1; i >= 0; i--) {
+                if (resolved[i] == null) {
+                    resolveSoA(i, ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                } else {
+                    state[i] = 2;
+                }
+            }
+
+            this.intPool = null;
+            this.objPool = null;
+            this.cArgStartPool = null;
+            this.cArgLenPool = null;
+            this.typeTable = resolved;
+            this.justTypeTable = new Object[n];
+            this.annTypeOnlyCache = new Object[n];
+        }
+
+        private Object resolveSoA(
+            int idx,
+            byte[] ttKind, int[] ttId0, int[] ttStart, int[] ttLen, int[] ttAux, Object[] ttObj,
+            Object[] resolved, byte[] state
+        ) {
+            if (idx < 0 || idx >= resolved.length) return b.tAny;
+            Object existing = resolved[idx];
+            if (existing != null) return existing;
+            byte st = state[idx];
+            if (st == 1) return b.tAny; // cycle fallback matching tryResolveType(..., force=true)
+            state[idx] = 1;
+
+            int[] iPool = this.intPool;
+            Object[] oPool = this.objPool;
+            Object val = switch (ttKind[idx]) {
+                case TT_FUNC -> {
+                    int start = ttStart[idx];
+                    int cnt = ttLen[idx];
+                    Object[] args = cnt == 0 ? EMPTY_ARRAY : new Object[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        args[i] = resolveSoA(iPool[start + i], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    }
+                    Object ret = resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    yield b.mkTFunc(args, ret);
+                }
+                case TT_ADT -> {
+                    int start = ttStart[idx];
+                    int cnt = ttLen[idx];
+                    Object[] args = cnt == 0 ? EMPTY_ARRAY : new Object[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        args[i] = resolveSoA(iPool[start + i], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    }
+                    FqnCacheEntry fqn = (FqnCacheEntry) ttObj[idx];
+                    yield b.mkTAdt(fqn.joined, fqn.parts, args);
+                }
+                case TT_TYPE_APP -> {
+                    Object base = resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    int start = ttStart[idx];
+                    int cnt = ttLen[idx];
+                    Object[] args = cnt == 0 ? EMPTY_ARRAY : new Object[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        args[i] = resolveSoA(iPool[start + i], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    }
+                    yield b.mkTTypeApp(base, args);
+                }
+                case TT_ARRAY -> b.tArray.apply(
+                    resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state)
+                );
+                case TT_RECORD -> b.tRecord.apply(
+                    resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state)
+                );
+                case TT_FORALL -> b.mkTForAll(
+                    ttObj[idx],
+                    resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state)
+                );
+                case TT_TYPELAM -> b.mkTTypeLam(
+                    ttObj[idx],
+                    resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state)
+                );
+                case TT_ROW -> {
+                    int iStart = ttStart[idx];
+                    int cnt = ttLen[idx];
+                    int oStart = ttAux[idx];
+                    Object[] fields = cnt == 0 ? EMPTY_ARRAY : new Object[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        Object ft = resolveSoA(iPool[iStart + i], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                        fields[i] = b.mkTuple(oPool[oStart + i], ft);
+                    }
+                    int tailId = ttId0[idx];
+                    Object tail = tailId == Integer.MIN_VALUE ? b.nothing : b.just.apply(
+                        resolveSoA(tailId, ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state)
+                    );
+                    yield b.mkTRow(fields, tail);
+                }
+                case TT_CONSTRAINED -> {
+                    int cStart = ttStart[idx];
+                    int cnt = ttLen[idx];
+                    int oStart = ttAux[idx];
+                    Object[] cs = cnt == 0 ? EMPTY_ARRAY : new Object[cnt];
+                    for (int i = 0; i < cnt; i++) {
+                        int aStart = cArgStartPool[cStart + i];
+                        int aLen = cArgLenPool[cStart + i];
+                        Object[] cArgs = aLen == 0 ? EMPTY_ARRAY : new Object[aLen];
+                        for (int j = 0; j < aLen; j++) {
+                            cArgs[j] = resolveSoA(iPool[aStart + j], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                        }
+                        cs[i] = b.mkTuple(oPool[oStart + i], cArgs);
+                    }
+                    Object body = resolveSoA(ttId0[idx], ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved, state);
+                    yield b.mkTConstrained(cs, body);
+                }
+                default -> throw FallbackSignal.INSTANCE;
+            };
+            resolved[idx] = val;
+            state[idx] = 2;
+            return val;
+        }
+
+        private void parseTypeEntrySoA(
+            int idx,
+            byte[] ttKind, int[] ttId0, int[] ttStart, int[] ttLen, int[] ttAux, Object[] ttObj,
+            Object[] resolved
+        ) {
+            char[] buf = c;
+            int p = pos + 1; // past '{'
+
+            // Ultra-fast canonical-order checks for the top 4 CoreFn typeTable entry shapes (~85% of all entries!):
+            // 1. {"args":[...],"ret":N,"type":"Func"} or {"args":[...],"fqn":[...],"type":"Adt"}
+            if (buf[p] == '"' && buf[p + 1] == 'a' && buf[p + 2] == 'r' && buf[p + 3] == 'g'
+                && buf[p + 4] == 's' && buf[p + 5] == '"' && buf[p + 6] == ':') {
+                int saved = pos;
+                pos = p + 7;
+                int aStart = intPoolLen;
+                int aLen = readIntArrayIntoPool();
+                int q = pos;
+                if (buf[q] == ',' && buf[q + 1] == '"') {
+                    // Func: ,"ret":N,"type":"Func"}
+                    if (buf[q + 2] == 'r' && buf[q + 3] == 'e' && buf[q + 4] == 't'
+                        && buf[q + 5] == '"' && buf[q + 6] == ':') {
+                        pos = q + 7;
+                        int retId = readInt();
+                        int r = pos;
+                        if (matchLit(r, ",\"type\":\"Func\"}")) {
+                            pos = r + 15;
+                            ttKind[idx] = TT_FUNC;
+                            ttId0[idx] = retId;
+                            ttStart[idx] = aStart;
+                            ttLen[idx] = aLen;
+                            return;
+                        }
+                    } else if (buf[q + 2] == 'f' && buf[q + 3] == 'q' && buf[q + 4] == 'n'
+                        && buf[q + 5] == '"' && buf[q + 6] == ':') {
+                        pos = q + 7;
+                        FqnCacheEntry fqn = readCachedFqn(false);
+                        int r = pos;
+                        if (matchLit(r, ",\"type\":\"Adt\"}")) {
+                            pos = r + 14;
+                            ttKind[idx] = TT_ADT;
+                            ttStart[idx] = aStart;
+                            ttLen[idx] = aLen;
+                            ttObj[idx] = fqn;
+                            return;
+                        }
+                    } else if (matchLit(q + 2, "constructor\":")) {
+                        pos = q + 15;
+                        int cid = readInt();
+                        int r = pos;
+                        if (matchLit(r, ",\"type\":\"TypeApp\"}")) {
+                            pos = r + 18;
+                            ttKind[idx] = TT_TYPE_APP;
+                            ttId0[idx] = cid;
+                            ttStart[idx] = aStart;
+                            ttLen[idx] = aLen;
+                            return;
+                        }
+                    }
+                }
+                // Rewind intPool & pos and fall through to general object parser
+                intPoolLen = aStart;
+                pos = saved;
+            } else if (buf[p] == '"' && buf[p + 1] == 'n' && buf[p + 2] == 'a' && buf[p + 3] == 'm'
+                && buf[p + 4] == 'e' && buf[p + 5] == '"' && buf[p + 6] == ':') {
+                // {"name":"a","type":"TypeVar"}
+                int saved = pos;
+                pos = p + 7;
+                String nm = readTypeTableString();
+                int r = pos;
+                if (matchLit(r, ",\"type\":\"TypeVar\"}")) {
+                    pos = r + 18;
+                    ttKind[idx] = TT_STATIC;
+                    resolved[idx] = b.tTypeVar.apply(nm);
+                    return;
+                }
+                pos = saved;
+            } else if (buf[p] == '"' && buf[p + 1] == 'b' && buf[p + 2] == 'o' && buf[p + 3] == 'd'
+                && buf[p + 4] == 'y' && buf[p + 5] == '"' && buf[p + 6] == ':') {
+                // {"body":N,"type":"ForAll","vars":[...]}
+                int saved = pos;
+                pos = p + 7;
+                int bodyId = readInt();
+                int r = pos;
+                if (matchLit(r, ",\"type\":\"ForAll\",\"vars\":")) {
+                    pos = r + 24;
+                    Object[] vars = readTypeTableStringArray();
+                    if (buf[pos] == '}') {
+                        pos++;
+                        ttKind[idx] = TT_FORALL;
+                        ttId0[idx] = bodyId;
+                        ttObj[idx] = vars;
+                        return;
+                    }
+                } else if (matchLit(r, ",\"constraints\":[")) {
+                    pos = r + 16;
+                    int csStart = cPoolLen;
+                    int csObjStart = objPoolLen;
+                    int csCount = 0;
+                    boolean ok = true;
+                    if (buf[pos] != ']') {
+                        while (true) {
+                            if (buf[pos] == '{' && matchLit(pos + 1, "\"args\":")) {
+                                pos += 8;
+                                int caStart = intPoolLen;
+                                int caLen = readIntArrayIntoPool();
+                                if (matchLit(pos, ",\"fqn\":")) {
+                                    pos += 7;
+                                    Object[] cf = readCachedFqn(false).parts;
+                                    if (buf[pos] == '}') {
+                                        pos++;
+                                        pushConstraintPool(cf, caStart, caLen);
+                                        csCount++;
+                                        if (buf[pos] == ',') { pos++; continue; }
+                                        if (buf[pos] == ']') { pos++; break; }
+                                    }
+                                }
+                            }
+                            ok = false;
+                            break;
+                        }
+                    } else pos++;
+                    if (ok && matchLit(pos, ",\"type\":\"ConstrainedType\"}")) {
+                        pos += 26;
+                        ttKind[idx] = TT_CONSTRAINED;
+                        ttId0[idx] = bodyId;
+                        ttStart[idx] = csStart;
+                        ttLen[idx] = csCount;
+                        ttAux[idx] = csObjStart;
+                        return;
+                    }
+                    cPoolLen = csStart;
+                    objPoolLen = csObjStart;
+                }
+                pos = saved;
+            } else if (matchLit(p, "\"row\":")) {
+                int saved = pos;
+                pos = p + 6;
+                int rowId = readInt();
+                if (matchLit(pos, ",\"type\":\"Record\"}")) {
+                    pos += 17;
+                    ttKind[idx] = TT_RECORD;
+                    ttId0[idx] = rowId;
+                    return;
+                }
+                pos = saved;
+            } else if (matchLit(p, "\"element\":")) {
+                int saved = pos;
+                pos = p + 10;
+                int elId = readInt();
+                if (matchLit(pos, ",\"type\":\"Array\"}")) {
+                    pos += 16;
+                    ttKind[idx] = TT_ARRAY;
+                    ttId0[idx] = elId;
+                    return;
+                }
+                pos = saved;
+            }
+
+            parseTypeEntrySoASlow(idx, ttKind, ttId0, ttStart, ttLen, ttAux, ttObj, resolved);
+        }
+
+        private void parseTypeEntrySoASlow(
+            int idx,
+            byte[] ttKind, int[] ttId0, int[] ttStart, int[] ttLen, int[] ttAux, Object[] ttObj,
+            Object[] resolved
+        ) {
+            char[] buf = c;
+            // General order-independent SoA object parser (handles every valid CoreFn typeTable entry)
             pos++;
-            String typeTag = null;
+            int kind = 0; // 1=Adt 2=TypeApp 3=Func 4=Array 5=TypeVar 6=Record 7=Row 8=ForAll 9=TypeLam 10=Constrained 11=TypeLevelString 12=Static
+            Object staticVal = null;
             String tvShort = null;
             String nameStr = null;
             String valueStr = null;
-            Object[] fqnArr = null;
+            FqnCacheEntry fqnEntry = null;
             Object[] varsArr = null;
-            int[] argsArr = null;
-            int constructorId = -1;
-            int retId = -1;
-            int elementId = -1;
-            int rowId = -1;
-            int bodyId = -1;
-            int tailId = -1;
-            boolean hasTail = false;
+            int argsStart = -1;
+            int argsLen = 0;
+            int id0 = -1;
+            int tailId = Integer.MIN_VALUE;
             boolean sawConstructor = false;
             boolean sawRet = false;
             boolean sawElement = false;
             boolean sawRow = false;
             boolean sawBody = false;
-            ArrayList<String> rowLabels = null;
-            int[] rowIds = null;
-            ArrayList<Object[]> cFqns = null;
-            ArrayList<int[]> cArgs = null;
+            int rowIntStart = -1;
+            int rowObjStart = -1;
+            int rowCount = 0;
+            int cStart = -1;
+            int cObjStart = -1;
+            int cCount = 0;
 
             skipWs();
-            if (peek() != '}') {
+            if (buf[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
                     switch (kh) {
                         case (4 << 8) | 't' -> {
-                            if (keyEq("type")) typeTag = readTypeTableString();
-                            else if (keyEq("tail")) {
-                                if (!tryConsumeNull()) { tailId = readInt(); hasTail = true; }
+                            if (keyEq("type")) {
+                                skipWs();
+                                if (buf[pos] == '"') {
+                                    int th = scanPlainKey();
+                                    Object prim = staticPrimFromKey(th);
+                                    if (prim != null) {
+                                        kind = 12;
+                                        staticVal = prim;
+                                    } else {
+                                        kind = switch (th) {
+                                            case (3 << 8) | 'A' -> keyEq("Adt") ? 1 : -1;
+                                            case (7 << 8) | 'T' -> keyEq("TypeApp") ? 2 : (keyEq("TypeVar") ? 5 : (keyEq("TypeLam") ? 9 : -1));
+                                            case (4 << 8) | 'F' -> keyEq("Func") ? 3 : -1;
+                                            case (5 << 8) | 'A' -> keyEq("Array") ? 4 : -1;
+                                            case (6 << 8) | 'R' -> keyEq("Record") ? 6 : -1;
+                                            case (3 << 8) | 'R' -> keyEq("Row") ? 7 : -1;
+                                            case (6 << 8) | 'F' -> keyEq("ForAll") ? 8 : -1;
+                                            case (15 << 8) | 'C' -> keyEq("ConstrainedType") ? 10 : -1;
+                                            case (15 << 8) | 'T' -> keyEq("TypeLevelString") ? 11 : -1;
+                                            default -> -1;
+                                        };
+                                        if (kind < 0) throw FallbackSignal.INSTANCE;
+                                    }
+                                } else {
+                                    String tag = readTypeTableString();
+                                    Object prim = staticPrimType(tag);
+                                    if (prim != null) { kind = 12; staticVal = prim; }
+                                    else {
+                                        kind = switch (tag) {
+                                            case "Adt" -> 1;
+                                            case "TypeApp" -> 2;
+                                            case "Func" -> 3;
+                                            case "Array" -> 4;
+                                            case "TypeVar" -> 5;
+                                            case "Record" -> 6;
+                                            case "Row" -> 7;
+                                            case "ForAll" -> 8;
+                                            case "TypeLam" -> 9;
+                                            case "ConstrainedType" -> 10;
+                                            case "TypeLevelString" -> 11;
+                                            default -> -1;
+                                        };
+                                        if (kind < 0) throw FallbackSignal.INSTANCE;
+                                    }
+                                }
+                            } else if (keyEq("tail")) {
+                                if (!tryConsumeNull()) { tailId = readInt(); }
                             } else skipValue();
                         }
                         case (7 << 8) | 'T' -> { if (keyEq("TypeVar")) tvShort = readTypeTableString(); else skipValue(); }
                         case (4 << 8) | 'n' -> { if (keyEq("name")) nameStr = readTypeTableString(); else skipValue(); }
                         case (5 << 8) | 'v' -> { if (keyEq("value")) valueStr = readTypeTableString(); else skipValue(); }
-                        case (3 << 8) | 'f' -> { if (keyEq("fqn")) fqnArr = readTypeTableStringArray(); else skipValue(); }
+                        case (3 << 8) | 'f' -> { if (keyEq("fqn")) fqnEntry = readCachedFqn(false); else skipValue(); }
                         case (4 << 8) | 'v' -> { if (keyEq("vars")) varsArr = readTypeTableStringArray(); else skipValue(); }
-                        case (4 << 8) | 'a' -> { if (keyEq("args")) argsArr = readIntArray(); else skipValue(); }
+                        case (4 << 8) | 'a' -> {
+                            if (keyEq("args")) {
+                                argsStart = intPoolLen;
+                                argsLen = readIntArrayIntoPool();
+                            } else skipValue();
+                        }
                         case (11 << 8) | 'c' -> {
-                            if (keyEq("constructor")) { constructorId = readInt(); sawConstructor = true; }
+                            if (keyEq("constructor")) { id0 = readInt(); sawConstructor = true; }
                             else if (keyEq("constraints")) {
-                                cFqns = new ArrayList<>(2);
-                                cArgs = new ArrayList<>(2);
+                                cStart = cPoolLen;
+                                cObjStart = objPoolLen;
+                                cCount = 0;
                                 expectChar('[');
                                 skipWs();
-                                if (peek() != ']') {
+                                if (buf[pos] != ']') {
                                     while (true) {
                                         expectChar('{');
                                         Object[] cf = null;
-                                        int[] ca = null;
+                                        int caStart = -1;
+                                        int caLen = 0;
                                         skipWs();
-                                        if (peek() != '}') {
+                                        if (buf[pos] != '}') {
                                             while (true) {
                                                 int ckh = scanPlainKey();
                                                 expectChar(':');
-                                                if (ckh == ((3 << 8) | 'f') && keyEq("fqn")) cf = readTypeTableStringArray();
-                                                else if (ckh == ((4 << 8) | 'a') && keyEq("args")) ca = readIntArray();
-                                                else skipValue();
+                                                if (ckh == ((3 << 8) | 'f') && keyEq("fqn")) cf = readCachedFqn(false).parts;
+                                                else if (ckh == ((4 << 8) | 'a') && keyEq("args")) {
+                                                    caStart = intPoolLen;
+                                                    caLen = readIntArrayIntoPool();
+                                                } else skipValue();
                                                 skipWs();
                                                 char sep2 = peek();
                                                 if (sep2 == ',') pos++;
@@ -1719,9 +2280,9 @@ public final class TextFfi {
                                                 else throw FallbackSignal.INSTANCE;
                                             }
                                         } else pos++;
-                                        if (cf == null || ca == null) throw FallbackSignal.INSTANCE;
-                                        cFqns.add(cf);
-                                        cArgs.add(ca);
+                                        if (cf == null || caStart < 0) throw FallbackSignal.INSTANCE;
+                                        pushConstraintPool(cf, caStart, caLen);
+                                        cCount++;
                                         skipWs();
                                         char sep1 = peek();
                                         if (sep1 == ',') pos++;
@@ -1732,27 +2293,27 @@ public final class TextFfi {
                             } else skipValue();
                         }
                         case (3 << 8) | 'r' -> {
-                            if (keyEq("ret")) { retId = readInt(); sawRet = true; }
-                            else if (keyEq("row")) { rowId = readInt(); sawRow = true; }
+                            if (keyEq("ret")) { id0 = readInt(); sawRet = true; }
+                            else if (keyEq("row")) { id0 = readInt(); sawRow = true; }
                             else skipValue();
                         }
-                        case (7 << 8) | 'e' -> { if (keyEq("element")) { elementId = readInt(); sawElement = true; } else skipValue(); }
-                        case (4 << 8) | 'b' -> { if (keyEq("body")) { bodyId = readInt(); sawBody = true; } else skipValue(); }
+                        case (7 << 8) | 'e' -> { if (keyEq("element")) { id0 = readInt(); sawElement = true; } else skipValue(); }
+                        case (4 << 8) | 'b' -> { if (keyEq("body")) { id0 = readInt(); sawBody = true; } else skipValue(); }
                         case (6 << 8) | 'f' -> {
                             if (keyEq("fields")) {
-                                rowLabels = new ArrayList<>(4);
-                                int[] tmpIds = new int[4];
-                                int cnt = 0;
+                                rowIntStart = intPoolLen;
+                                rowObjStart = objPoolLen;
+                                rowCount = 0;
                                 expectChar('[');
                                 skipWs();
-                                if (peek() != ']') {
+                                if (buf[pos] != ']') {
                                     while (true) {
                                         expectChar('{');
                                         String fl = null;
                                         int ft = -1;
                                         boolean sawFt = false;
                                         skipWs();
-                                        if (peek() != '}') {
+                                        if (buf[pos] != '}') {
                                             while (true) {
                                                 int fkh = scanPlainKey();
                                                 expectChar(':');
@@ -1767,9 +2328,9 @@ public final class TextFfi {
                                             }
                                         } else pos++;
                                         if (fl == null || !sawFt) throw FallbackSignal.INSTANCE;
-                                        rowLabels.add(fl);
-                                        if (cnt == tmpIds.length) tmpIds = Arrays.copyOf(tmpIds, cnt << 1);
-                                        tmpIds[cnt++] = ft;
+                                        pushObjPool(fl);
+                                        pushIntPool(ft);
+                                        rowCount++;
                                         skipWs();
                                         char sep1 = peek();
                                         if (sep1 == ',') pos++;
@@ -1777,7 +2338,6 @@ public final class TextFfi {
                                         else throw FallbackSignal.INSTANCE;
                                     }
                                 } else pos++;
-                                rowIds = cnt == 0 ? EMPTY_INTS : Arrays.copyOf(tmpIds, cnt);
                             } else skipValue();
                         }
                         default -> skipValue();
@@ -1790,100 +2350,87 @@ public final class TextFfi {
                 }
             } else pos++;
 
-            if (typeTag == null) {
+            if (kind == 0) {
                 if (tvShort != null) {
-                    TypeEntry e = new TypeEntry(TypeEntry.STATIC);
-                    e.staticVal = b.tTypeVar.apply(tvShort);
-                    return e;
+                    ttKind[idx] = TT_STATIC;
+                    resolved[idx] = b.tTypeVar.apply(tvShort);
+                    return;
                 }
                 throw FallbackSignal.INSTANCE;
             }
-            Object prim = staticPrimType(typeTag);
-            if (prim != null) {
-                TypeEntry e = new TypeEntry(TypeEntry.STATIC);
-                e.staticVal = prim;
-                return e;
-            }
-            return switch (typeTag) {
-                case "Adt" -> {
-                    if (fqnArr == null || argsArr == null) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.ADT);
-                    e.str = joinDot(fqnArr);
-                    e.strArr = fqnArr;
-                    e.intArr = argsArr;
-                    yield e;
+            switch (kind) {
+                case 12 -> { ttKind[idx] = TT_STATIC; resolved[idx] = staticVal; }
+                case 1 -> {
+                    if (fqnEntry == null || argsStart < 0) throw FallbackSignal.INSTANCE;
+                    ttKind[idx] = TT_ADT;
+                    ttStart[idx] = argsStart;
+                    ttLen[idx] = argsLen;
+                    ttObj[idx] = fqnEntry;
                 }
-                case "TypeApp" -> {
-                    if (!sawConstructor || argsArr == null) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.TYPE_APP);
-                    e.id0 = constructorId;
-                    e.intArr = argsArr;
-                    yield e;
+                case 2 -> {
+                    if (!sawConstructor || argsStart < 0) throw FallbackSignal.INSTANCE;
+                    ttKind[idx] = TT_TYPE_APP;
+                    ttId0[idx] = id0;
+                    ttStart[idx] = argsStart;
+                    ttLen[idx] = argsLen;
                 }
-                case "Func" -> {
-                    if (argsArr == null || !sawRet) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.FUNC);
-                    e.intArr = argsArr;
-                    e.id0 = retId;
-                    yield e;
+                case 3 -> {
+                    if (argsStart < 0 || !sawRet) throw FallbackSignal.INSTANCE;
+                    ttKind[idx] = TT_FUNC;
+                    ttId0[idx] = id0;
+                    ttStart[idx] = argsStart;
+                    ttLen[idx] = argsLen;
                 }
-                case "Array" -> {
+                case 4 -> {
                     if (!sawElement) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.ARRAY);
-                    e.id0 = elementId;
-                    yield e;
+                    ttKind[idx] = TT_ARRAY;
+                    ttId0[idx] = id0;
                 }
-                case "TypeVar" -> {
+                case 5 -> {
                     if (nameStr == null) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.STATIC);
-                    e.staticVal = b.tTypeVar.apply(nameStr);
-                    yield e;
+                    ttKind[idx] = TT_STATIC;
+                    resolved[idx] = b.tTypeVar.apply(nameStr);
                 }
-                case "Record" -> {
+                case 6 -> {
                     if (!sawRow) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.RECORD);
-                    e.id0 = rowId;
-                    yield e;
+                    ttKind[idx] = TT_RECORD;
+                    ttId0[idx] = id0;
                 }
-                case "Row" -> {
-                    if (rowLabels == null || rowIds == null) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.ROW);
-                    e.rowLabels = rowLabels;
-                    e.rowIds = rowIds;
-                    e.hasTail = hasTail;
-                    e.id0 = tailId;
-                    yield e;
+                case 7 -> {
+                    if (rowIntStart < 0) throw FallbackSignal.INSTANCE;
+                    ttKind[idx] = TT_ROW;
+                    ttId0[idx] = tailId;
+                    ttStart[idx] = rowIntStart;
+                    ttLen[idx] = rowCount;
+                    ttAux[idx] = rowObjStart;
                 }
-                case "ForAll" -> {
+                case 8 -> {
                     if (varsArr == null || !sawBody) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.FORALL);
-                    e.strArr = varsArr;
-                    e.id0 = bodyId;
-                    yield e;
+                    ttKind[idx] = TT_FORALL;
+                    ttId0[idx] = id0;
+                    ttObj[idx] = varsArr;
                 }
-                case "TypeLam" -> {
+                case 9 -> {
                     if (varsArr == null || !sawBody) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.TYPELAM);
-                    e.strArr = varsArr;
-                    e.id0 = bodyId;
-                    yield e;
+                    ttKind[idx] = TT_TYPELAM;
+                    ttId0[idx] = id0;
+                    ttObj[idx] = varsArr;
                 }
-                case "ConstrainedType" -> {
-                    if (cFqns == null || !sawBody) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.CONSTRAINED);
-                    e.cFqns = cFqns;
-                    e.cArgs = cArgs;
-                    e.id0 = bodyId;
-                    yield e;
+                case 10 -> {
+                    if (cStart < 0 || !sawBody) throw FallbackSignal.INSTANCE;
+                    ttKind[idx] = TT_CONSTRAINED;
+                    ttId0[idx] = id0;
+                    ttStart[idx] = cStart;
+                    ttLen[idx] = cCount;
+                    ttAux[idx] = cObjStart;
                 }
-                case "TypeLevelString" -> {
+                case 11 -> {
                     if (valueStr == null) throw FallbackSignal.INSTANCE;
-                    TypeEntry e = new TypeEntry(TypeEntry.STATIC);
-                    e.staticVal = b.tTypeLevelString.apply(valueStr);
-                    yield e;
+                    ttKind[idx] = TT_STATIC;
+                    resolved[idx] = b.tTypeLevelString.apply(valueStr);
                 }
                 default -> throw FallbackSignal.INSTANCE;
-            };
+            }
         }
 
         private static String joinDot(Object[] arr) {
@@ -1952,18 +2499,46 @@ public final class TextFfi {
             return b.mkSourceSpan(path, start, end);
         }
 
+        private Object readMetaJust() {
+            char[] buf = c;
+            int p = pos;
+            // Fast path for {"metaType":"IsSyntheticApp"} / IsForeign / IsNewtype / IsWhere / IsTypeClassConstructor
+            if (buf[p] == '{' && matchLit(p + 1, "\"metaType\":\"Is")) {
+                int q = p + 15;
+                if (matchLit(q, "SyntheticApp\"}")) { pos = q + 14; return b.justIsSyntheticApp; }
+                if (matchLit(q, "Foreign\"}")) { pos = q + 9; return b.justIsForeign; }
+                if (matchLit(q, "Newtype\"}")) { pos = q + 9; return b.justIsNewtype; }
+                if (matchLit(q, "Where\"}")) { pos = q + 7; return b.justIsWhere; }
+                if (matchLit(q, "TypeClassConstructor\"}")) { pos = q + 22; return b.justIsTypeClassConstructor; }
+            }
+            return b.just.apply(readMeta());
+        }
+
         private Object readMeta() {
             expectChar('{');
-            String metaType = null;
+            int metaKind = 0; // 1=IsConstructor 2=IsNewtype 3=IsTypeClassConstructor 4=IsForeign 5=IsWhere 6=IsSyntheticApp
             Object ctorType = null;
             Object[] idents = null;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
                     switch (kh) {
-                        case (8 << 8) | 'm' -> { if (keyEq("metaType")) metaType = readInternedString(); else skipValue(); }
+                        case (8 << 8) | 'm' -> {
+                            if (keyEq("metaType")) {
+                                int mh = scanPlainKey();
+                                metaKind = switch (mh) {
+                                    case (13 << 8) | 'I' -> keyEq("IsConstructor") ? 1 : -1;
+                                    case (9 << 8) | 'I' -> keyEq("IsNewtype") ? 2 : (keyEq("IsForeign") ? 4 : -1);
+                                    case (22 << 8) | 'I' -> keyEq("IsTypeClassConstructor") ? 3 : -1;
+                                    case (7 << 8) | 'I' -> keyEq("IsWhere") ? 5 : -1;
+                                    case (14 << 8) | 'I' -> keyEq("IsSyntheticApp") ? 6 : -1;
+                                    default -> -1;
+                                };
+                                if (metaKind < 0) throw FallbackSignal.INSTANCE;
+                            } else skipValue();
+                        }
                         case (15 << 8) | 'c' -> {
                             if (keyEq("constructorType")) {
                                 int cth = scanPlainKey();
@@ -1982,29 +2557,29 @@ public final class TextFfi {
                     else throw FallbackSignal.INSTANCE;
                 }
             } else pos++;
-            if (metaType == null) throw FallbackSignal.INSTANCE;
-            return switch (metaType) {
-                case "IsConstructor" -> {
+            return switch (metaKind) {
+                case 1 -> {
                     if (ctorType == null || idents == null) throw FallbackSignal.INSTANCE;
                     yield b.mkIsCtor(ctorType, idents);
                 }
-                case "IsNewtype" -> b.isNewtype;
-                case "IsTypeClassConstructor" -> b.isTypeClassConstructor;
-                case "IsForeign" -> b.isForeign;
-                case "IsWhere" -> b.isWhere;
-                case "IsSyntheticApp" -> b.isSyntheticApp;
+                case 2 -> b.isNewtype;
+                case 3 -> b.isTypeClassConstructor;
+                case 4 -> b.isForeign;
+                case 5 -> b.isWhere;
+                case 6 -> b.isSyntheticApp;
                 default -> throw FallbackSignal.INSTANCE;
             };
         }
 
         private Object readBindingUsage() {
+            this.sawSourceUsage = true;
             expectChar('{');
             int bindingId = -1;
             boolean sawBid = false;
             Object maxUses = b.nothing;
             Object escaping = b.nothing;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2039,12 +2614,13 @@ public final class TextFfi {
         }
 
         private Object readVariableUse() {
+            this.sawSourceUsage = true;
             expectChar('{');
             int bindingId = -1;
             boolean sawBid = false;
             Object lastLocalUse = b.nothing;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2070,6 +2646,81 @@ public final class TextFfi {
         }
 
         private Object readAnnWithUsage() {
+            char[] buf = c;
+            int p = pos;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
+            }
+            // Fast path for canonical alphabetical compact CoreFn annotations:
+            // {"meta":...,"sourceSpan":{...},"type":null|int}
+            if (buf[p] == '{' && matchLit(p + 1, "\"meta\":")) {
+                int saved = p;
+                pos = p + 8;
+                Object metaJust = null; // null means Nothing
+                if (buf[pos] == 'n' && buf[pos + 1] == 'u' && buf[pos + 2] == 'l' && buf[pos + 3] == 'l') {
+                    pos += 4;
+                } else {
+                    metaJust = readMetaJust();
+                }
+                int q = pos;
+                if (matchLit(q, ",\"sourceSpan\":")) {
+                    pos = q + 14;
+                    skipSourceSpanFast();
+                    int r = pos;
+                    if (matchLit(r, ",\"type\":")) {
+                        pos = r + 8;
+                        if (buf[pos] == 'n' && buf[pos + 1] == 'u' && buf[pos + 2] == 'l' && buf[pos + 3] == 'l') {
+                            pos += 4;
+                            if (buf[pos] == '}') {
+                                pos++;
+                                if (metaJust == null) return b.emptyAnn;
+                                if (metaJust == b.justIsForeign) return b.annIsForeign;
+                                if (metaJust == b.justIsSyntheticApp) return b.annIsSyntheticApp;
+                                if (metaJust == b.justIsNewtype) return b.annIsNewtype;
+                                if (metaJust == b.justIsWhere) return b.annIsWhere;
+                                return b.mkAnn(b.emptySpan, metaJust, b.nothing, b.nothing);
+                            }
+                            if (matchLit(pos, ",\"variableUse\":")) {
+                                pos += 15;
+                                Object vu = tryConsumeNull() ? b.nothing : b.just.apply(readVariableUse());
+                                if (buf[pos] == '}') {
+                                    pos++;
+                                    Object mVal = metaJust != null ? metaJust : b.nothing;
+                                    Object uVal = vu != b.nothing ? b.just.apply(b.mkSourceUsage(b.nothing, vu)) : b.nothing;
+                                    if (mVal == b.nothing && uVal == b.nothing) return b.emptyAnn;
+                                    return b.mkAnn(b.emptySpan, mVal, b.nothing, uVal);
+                                }
+                            }
+                        } else if (buf[pos] >= '0' && buf[pos] <= '9') {
+                            int tid = readInt();
+                            if (buf[pos] == '}') {
+                                pos++;
+                                if (metaJust == null) return lookupAnnTypeOnly(tid);
+                                return b.mkAnn(b.emptySpan, metaJust, lookupTypeMaybe(tid), b.nothing);
+                            }
+                            if (matchLit(pos, ",\"variableUse\":")) {
+                                pos += 15;
+                                Object vu = tryConsumeNull() ? b.nothing : b.just.apply(readVariableUse());
+                                if (buf[pos] == '}') {
+                                    pos++;
+                                    Object mVal = metaJust != null ? metaJust : b.nothing;
+                                    Object uVal = vu != b.nothing ? b.just.apply(b.mkSourceUsage(b.nothing, vu)) : b.nothing;
+                                    if (mVal == b.nothing && uVal == b.nothing) return lookupAnnTypeOnly(tid);
+                                    return b.mkAnn(b.emptySpan, mVal, lookupTypeMaybe(tid), uVal);
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = saved;
+            }
+
+            return readAnnWithUsageSlow();
+        }
+
+        private Object readAnnWithUsageSlow() {
+            char[] buf = c;
             expectChar('{');
             Object meta = b.nothing;
             boolean hasMeta = false;
@@ -2079,7 +2730,7 @@ public final class TextFfi {
             Object vUsage = b.nothing;
             boolean hasUsage = false;
             skipWs();
-            if (peek() != '}') {
+            if (buf[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2090,7 +2741,7 @@ public final class TextFfi {
                         }
                         case (4 << 8) | 'm' -> {
                             if (keyEq("meta")) {
-                                if (!tryConsumeNull()) { meta = b.just.apply(readMeta()); hasMeta = true; }
+                                if (!tryConsumeNull()) { meta = readMetaJust(); hasMeta = true; }
                             } else skipValue();
                         }
                         case (4 << 8) | 't' -> {
@@ -2130,7 +2781,7 @@ public final class TextFfi {
             int typeId = -1;
             boolean hasType = false;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2155,7 +2806,7 @@ public final class TextFfi {
             expectChar('{');
             Map<String, Object> map = new LinkedHashMap<>();
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     String key = readString();
                     expectChar(':');
@@ -2173,14 +2824,14 @@ public final class TextFfi {
         private Object[] readImports() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
                 Object ann = null;
                 Object mod = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2207,16 +2858,16 @@ public final class TextFfi {
         private Object[] readReExports() {
             expectChar('{');
             skipWs();
-            if (peek() == '}') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == '}') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 Object mn = b.moduleName.apply(readInternedString());
                 expectChar(':');
                 expectChar('[');
                 skipWs();
-                if (peek() != ']') {
+                if (c[pos] != ']') {
                     while (true) {
-                        Object id = b.ident.apply(readInternedString());
+                        Object id = readInternedIdent();
                         push(b.mkReExport(mn, id));
                         skipWs();
                         char sep2 = peek();
@@ -2236,7 +2887,7 @@ public final class TextFfi {
         private Object[] readDataDecls() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
@@ -2246,7 +2897,7 @@ public final class TextFfi {
                 Object[] altVars = null;
                 Object[] ctors = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2280,27 +2931,42 @@ public final class TextFfi {
             }
         }
 
+        private Object[] readResolvedStrictTypeArray() {
+            expectChar('[');
+            skipWs();
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
+            int base = sp;
+            while (true) {
+                push(lookupTypeStrict(readInt()));
+                skipWs();
+                char sep = peek();
+                if (sep == ',') pos++;
+                else if (sep == ']') { pos++; return popArray(base); }
+                else throw FallbackSignal.INSTANCE;
+            }
+        }
+
         private Object[] readDataConstructors() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
                 String name = null;
                 String altName = null;
-                int[] fids = null;
-                int[] altFids = null;
+                Object[] fields = null;
+                Object[] altFields = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
                         switch (kh) {
                             case (4 << 8) | 'n' -> { if (keyEq("name")) name = readInternedString(); else skipValue(); }
                             case (15 << 8) | 'c' -> { if (keyEq("constructorName")) altName = readInternedString(); else skipValue(); }
-                            case (6 << 8) | 'f' -> { if (keyEq("fields")) fids = readIntArray(); else skipValue(); }
-                            case (10 << 8) | 'f' -> { if (keyEq("fieldTypes")) altFids = readIntArray(); else skipValue(); }
+                            case (6 << 8) | 'f' -> { if (keyEq("fields")) fields = readResolvedStrictTypeArray(); else skipValue(); }
+                            case (10 << 8) | 'f' -> { if (keyEq("fieldTypes")) altFields = readResolvedStrictTypeArray(); else skipValue(); }
                             default -> skipValue();
                         }
                         skipWs();
@@ -2311,11 +2977,9 @@ public final class TextFfi {
                     }
                 } else pos++;
                 String finalName = name != null ? name : altName;
-                int[] finalFids = fids != null ? fids : altFids;
-                if (finalName == null || finalFids == null) throw FallbackSignal.INSTANCE;
-                Object[] fields = finalFids.length == 0 ? EMPTY_ARRAY : new Object[finalFids.length];
-                for (int i = 0; i < finalFids.length; i++) fields[i] = lookupTypeStrict(finalFids[i]);
-                push(b.mkDataCtor(finalName, fields));
+                Object[] finalFields = fields != null ? fields : altFields;
+                if (finalName == null || finalFields == null) throw FallbackSignal.INSTANCE;
+                push(b.mkDataCtor(finalName, finalFields));
                 skipWs();
                 char sep = peek();
                 if (sep == ',') pos++;
@@ -2327,7 +2991,7 @@ public final class TextFfi {
         private Object[] readClassDecls() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
@@ -2336,7 +3000,7 @@ public final class TextFfi {
                 Object[] supers = null;
                 Object[] methods = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2367,19 +3031,19 @@ public final class TextFfi {
         private Object[] readConstraints() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
                 Object[] fqn = null;
-                int[] argIds = null;
+                Object[] args = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
-                        if (kh == ((3 << 8) | 'f') && keyEq("fqn")) fqn = readStringArray();
-                        else if (kh == ((4 << 8) | 'a') && keyEq("args")) argIds = readIntArray();
+                        if (kh == ((3 << 8) | 'f') && keyEq("fqn")) fqn = readCachedFqn(false).parts;
+                        else if (kh == ((4 << 8) | 'a') && keyEq("args")) args = readResolvedStrictTypeArray();
                         else skipValue();
                         skipWs();
                         char sep2 = peek();
@@ -2388,9 +3052,7 @@ public final class TextFfi {
                         else throw FallbackSignal.INSTANCE;
                     }
                 } else pos++;
-                if (fqn == null || argIds == null) throw FallbackSignal.INSTANCE;
-                Object[] args = argIds.length == 0 ? EMPTY_ARRAY : new Object[argIds.length];
-                for (int i = 0; i < argIds.length; i++) args[i] = lookupTypeStrict(argIds[i]);
+                if (fqn == null || args == null) throw FallbackSignal.INSTANCE;
                 push(b.mkTuple(fqn, args));
                 skipWs();
                 char sep = peek();
@@ -2403,7 +3065,7 @@ public final class TextFfi {
         private Object[] readMethods() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
@@ -2411,7 +3073,7 @@ public final class TextFfi {
                 int tid = -1;
                 boolean sawTid = false;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2438,14 +3100,14 @@ public final class TextFfi {
         private Object[] readComments() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
                 String line = null;
                 String block = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2473,7 +3135,7 @@ public final class TextFfi {
         private Object[] readBinds() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readBind());
@@ -2493,7 +3155,7 @@ public final class TextFfi {
             Object expr = null;
             Object[] binds = null;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2507,7 +3169,7 @@ public final class TextFfi {
                             } else skipValue();
                         }
                         case (10 << 8) | 'a' -> { if (keyEq("annotation")) ann = readAnnWithUsage(); else skipValue(); }
-                        case (10 << 8) | 'i' -> { if (keyEq("identifier")) ident = b.ident.apply(readInternedString()); else skipValue(); }
+                        case (10 << 8) | 'i' -> { if (keyEq("identifier")) ident = readInternedIdent(); else skipValue(); }
                         case (10 << 8) | 'e' -> { if (keyEq("expression")) expr = readExpr(); else skipValue(); }
                         case (5 << 8) | 'b' -> { if (keyEq("binds")) binds = readBindings(); else skipValue(); }
                         default -> skipValue();
@@ -2533,7 +3195,7 @@ public final class TextFfi {
         private Object[] readBindings() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
@@ -2541,12 +3203,12 @@ public final class TextFfi {
                 Object ident = null;
                 Object expr = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
                         if (kh == ((10 << 8) | 'a') && keyEq("annotation")) ann = readAnnWithUsage();
-                        else if (kh == ((10 << 8) | 'i') && keyEq("identifier")) ident = b.ident.apply(readInternedString());
+                        else if (kh == ((10 << 8) | 'i') && keyEq("identifier")) ident = readInternedIdent();
                         else if (kh == ((10 << 8) | 'e') && keyEq("expression")) expr = readExpr();
                         else skipValue();
                         skipWs();
@@ -2567,19 +3229,46 @@ public final class TextFfi {
         }
 
         private Object readQualified(boolean isProperName) {
+            char[] buf = c;
+            int p = pos;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
+            }
+            // Canonical alphabetical fast path: {"identifier":"...","moduleName":null|[...]}
+            if (buf[p] == '{' && matchLit(p + 1, "\"identifier\":")) {
+                int saved = p;
+                pos = p + 14;
+                Object id = isProperName ? b.properName.apply(readInternedString()) : readInternedIdent();
+                int q = pos;
+                if (matchLit(q, ",\"moduleName\":")) {
+                    pos = q + 14;
+                    Object mod;
+                    if (buf[pos] == 'n' && buf[pos + 1] == 'u' && buf[pos + 2] == 'l' && buf[pos + 3] == 'l') {
+                        pos += 4;
+                        mod = b.nothing;
+                    } else {
+                        mod = b.just.apply(readModuleName());
+                    }
+                    if (buf[pos] == '}') {
+                        pos++;
+                        return b.mkQualified(mod, id);
+                    }
+                }
+                pos = saved;
+            }
             expectChar('{');
             Object mod = b.nothing;
             Object id = null;
             skipWs();
-            if (peek() != '}') {
+            if (buf[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
                     if (kh == ((10 << 8) | 'm') && keyEq("moduleName")) {
                         if (!tryConsumeNull()) mod = b.just.apply(readModuleName());
                     } else if (kh == ((10 << 8) | 'i') && keyEq("identifier")) {
-                        String nm = readInternedString();
-                        id = isProperName ? b.properName.apply(nm) : b.ident.apply(nm);
+                        id = isProperName ? b.properName.apply(readInternedString()) : readInternedIdent();
                     } else skipValue();
                     skipWs();
                     char sep = peek();
@@ -2592,13 +3281,38 @@ public final class TextFfi {
             return b.mkQualified(mod, id);
         }
 
-        // Fast direct ExprVar value reader (avoids intermediate Qualified/Just/Ident calls).
         private Object readExprVarDirect(Object ann) {
+            char[] buf = c;
+            int p = pos;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
+            }
+            // Canonical alphabetical fast path: {"identifier":"...","moduleName":null|[...]}
+            if (buf[p] == '{' && matchLit(p + 1, "\"identifier\":")) {
+                int saved = p;
+                pos = p + 14;
+                String id = readInternedString();
+                int q = pos;
+                if (matchLit(q, ",\"moduleName\":")) {
+                    pos = q + 14;
+                    if (buf[pos] == 'n' && buf[pos + 1] == 'u' && buf[pos + 2] == 'l' && buf[pos + 3] == 'l' && buf[pos + 4] == '}') {
+                        pos += 5;
+                        return b.mkExprVarLocal(ann, id);
+                    }
+                    String mod = readModuleNameStr();
+                    if (buf[pos] == '}') {
+                        pos++;
+                        return b.mkExprVarQual(ann, mod, id);
+                    }
+                }
+                pos = saved;
+            }
             expectChar('{');
             String mod = null;
             String id = null;
             skipWs();
-            if (peek() != '}') {
+            if (buf[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2621,7 +3335,7 @@ public final class TextFfi {
         private Object[] readExprArray() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readExpr());
@@ -2634,6 +3348,91 @@ public final class TextFfi {
         }
 
         private Object readExpr() {
+            char[] buf = c;
+            int p = pos;
+            if (buf[p] <= ' ') {
+                skipWsSlow();
+                p = pos;
+            }
+            // Fast paths for the 3 dominant canonical CoreFn Expr shapes (>80% of AST nodes!):
+            // 1. App: {"abstraction":E1,"annotation":A,"argument":E2,"type":"App"}
+            if (buf[p] == '{' && buf[p + 1] == '"') {
+                char c2 = buf[p + 2];
+                if (c2 == 'a') {
+                    char c3 = buf[p + 3];
+                    if (c3 == 'b' && matchLit(p + 2, "abstraction\":")) {
+                        int saved = p;
+                        pos = p + 15;
+                        Object e1 = readExpr();
+                        if (matchLit(pos, ",\"annotation\":")) {
+                            pos += 14;
+                            Object ann = readAnnWithUsage();
+                            if (matchLit(pos, ",\"argument\":")) {
+                                pos += 12;
+                                Object e2 = readExpr();
+                                if (matchLit(pos, ",\"type\":\"App\"}")) {
+                                    pos += 14;
+                                    return b.mkExprApp(ann, e1, e2);
+                                }
+                            }
+                        }
+                        pos = saved;
+                    } else if (c3 == 'n' && matchLit(p + 2, "annotation\":")) {
+                        int saved = p;
+                        pos = p + 14;
+                        Object ann = readAnnWithUsage();
+                        int q = pos;
+                        // 2. Var: ,"type":"Var","value":{...}}
+                        if (matchLit(q, ",\"type\":\"Var\",\"value\":")) {
+                            pos = q + 22;
+                            Object v = readExprVarDirect(ann);
+                            if (buf[pos] == '}') {
+                                pos++;
+                                return v;
+                            }
+                        } else if (matchLit(q, ",\"argument\":\"")) {
+                            // 3. Abs: ,"argument":"x","body":E,"type":"Abs"}
+                            pos = q + 12;
+                            Object id = readInternedIdent();
+                            if (matchLit(pos, ",\"body\":")) {
+                                pos += 8;
+                                Object body = readExpr();
+                                if (matchLit(pos, ",\"type\":\"Abs\"}")) {
+                                    pos += 14;
+                                    return b.mkExprAbs(ann, id, body);
+                                }
+                            }
+                        } else if (matchLit(q, ",\"type\":\"Literal\",\"value\":")) {
+                            // 4. Literal: ,"type":"Literal","value":{...}}
+                            pos = q + 26;
+                            Object lit = readLiteral(true);
+                            if (buf[pos] == '}') {
+                                pos++;
+                                return b.mkExprLit(ann, lit);
+                            }
+                        } else if (matchLit(q, ",\"expression\":")) {
+                            // 5. TypeApp: ,"expression":E,"type":"TypeApp","typeArgument":N}
+                            pos = q + 14;
+                            Object e1 = readExpr();
+                            if (matchLit(pos, ",\"type\":\"TypeApp\",\"typeArgument\":")) {
+                                pos += 33;
+                                int tid = readInt();
+                                if (buf[pos] == '}') {
+                                    pos++;
+                                    return b.mkExprTypeApp(ann, e1, lookupTypeStrict(tid));
+                                }
+                            }
+                        }
+                        pos = saved;
+                    }
+                }
+            }
+
+            return readExprSlow();
+        }
+
+        private Object readExprSlow() {
+            char[] buf = c;
             expectChar('{');
             Object ann = null;
             int kind = 0; // 1=Var 2=Literal 3=Constructor 4=Accessor 5=ObjectUpdate 6=Abs 7=App 8=TypeApp 9=Case 10=Let
@@ -2650,7 +3449,7 @@ public final class TextFfi {
             boolean sawInt1 = false;
 
             skipWs();
-            if (peek() != '}') {
+            if (buf[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2686,7 +3485,7 @@ public final class TextFfi {
                         case (8 << 8) | 'a' -> {
                             if (keyEq("argument")) {
                                 skipWs();
-                                if (peek() == '"') str1 = readInternedString();
+                                if (buf[pos] == '"') str1 = readInternedString();
                                 else expr2 = readExpr();
                             } else skipValue();
                         }
@@ -2775,7 +3574,7 @@ public final class TextFfi {
         private Object[] readCaseAlternatives() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
@@ -2785,7 +3584,7 @@ public final class TextFfi {
                 Object expr = null;
                 Object[] guards = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2824,14 +3623,14 @@ public final class TextFfi {
         private Object[] readGuards() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('{');
                 Object g = null;
                 Object e = null;
                 skipWs();
-                if (peek() != '}') {
+                if (c[pos] != '}') {
                     while (true) {
                         int kh = scanPlainKey();
                         expectChar(':');
@@ -2858,7 +3657,7 @@ public final class TextFfi {
         private Object[] readBinders() {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 push(readBinder());
@@ -2874,7 +3673,7 @@ public final class TextFfi {
             expectChar('{');
             Object ann = null;
             int bKind = 0; // 1=Null 2=Var 3=Literal 4=Constructor 5=Named
-            String ident = null;
+            Object identObj = null;
             Object lit = null;
             Object tyn = null;
             Object ctn = null;
@@ -2883,7 +3682,7 @@ public final class TextFfi {
             Object subBinder = null;
 
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -2903,7 +3702,7 @@ public final class TextFfi {
                                 if (bKind < 0) throw FallbackSignal.INSTANCE;
                             } else skipValue();
                         }
-                        case (10 << 8) | 'i' -> { if (keyEq("identifier")) ident = readInternedString(); else skipValue(); }
+                        case (10 << 8) | 'i' -> { if (keyEq("identifier")) identObj = readInternedIdent(); else skipValue(); }
                         case (7 << 8) | 'l' -> { if (keyEq("literal")) lit = readLiteral(false); else skipValue(); }
                         case (8 << 8) | 't' -> { if (keyEq("typeName")) tyn = readQualified(true); else skipValue(); }
                         case (4 << 8) | 'n' -> { if (keyEq("name")) ctn = readQualified(false); else skipValue(); }
@@ -2923,8 +3722,8 @@ public final class TextFfi {
             return switch (bKind) {
                 case 1 -> b.binderNull.apply(ann);
                 case 2 -> {
-                    if (ident == null) throw FallbackSignal.INSTANCE;
-                    yield b.mkBinderVar(ann, b.ident.apply(ident));
+                    if (identObj == null) throw FallbackSignal.INSTANCE;
+                    yield b.mkBinderVar(ann, identObj);
                 }
                 case 3 -> {
                     if (lit == null) throw FallbackSignal.INSTANCE;
@@ -2936,8 +3735,8 @@ public final class TextFfi {
                     yield b.mkBinderCtor(ann, tyn, con, binders);
                 }
                 case 5 -> {
-                    if (ident == null || subBinder == null) throw FallbackSignal.INSTANCE;
-                    yield b.mkBinderNamed(ann, b.ident.apply(ident), subBinder);
+                    if (identObj == null || subBinder == null) throw FallbackSignal.INSTANCE;
+                    yield b.mkBinderNamed(ann, identObj, subBinder);
                 }
                 default -> throw FallbackSignal.INSTANCE;
             };
@@ -2949,7 +3748,7 @@ public final class TextFfi {
             int valPos = -1;
             Object decoded = null;
             skipWs();
-            if (peek() != '}') {
+            if (c[pos] != '}') {
                 while (true) {
                     int kh = scanPlainKey();
                     expectChar(':');
@@ -3010,7 +3809,7 @@ public final class TextFfi {
         private Object[] readRecordProps(boolean isExpr) {
             expectChar('[');
             skipWs();
-            if (peek() == ']') { pos++; return EMPTY_ARRAY; }
+            if (c[pos] == ']') { pos++; return EMPTY_ARRAY; }
             int base = sp;
             while (true) {
                 expectChar('[');

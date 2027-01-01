@@ -4459,7 +4459,7 @@ shouldInlineExternApp (Env e) isNonRec _ an@(BackendAnalysis s) body args =
     || (withinBudget && isNonRec && delayed &&
           let
             dictCandidate =
-              (s.size < 64 || (s.size < 256 && returnsRecord body))
+              (s.size < 256 || (s.size < 256 && returnsRecord body))
                 && anyZipWith shouldInlineExternDictArg s.args args
             lambdaCandidate =
               not dictCandidate
@@ -4577,8 +4577,10 @@ shouldInlineExternDictArg :: Usage -> BackendSemantics -> Boolean
 shouldInlineExternDictArg (Usage u) arg =
   u.total > 0 && ((u.access == u.total && isKnownStructArg arg) || isKnownRecordArg arg)
   where
-  isKnownStructArg = unwrapSemTyped >>> case _ of
-    SemTypeApp _ inner -> isKnownStructArg inner
+  isKnownStructArg = goStruct 8
+  goStruct d = unwrapSemTyped >>> case _ of
+    SemTypeApp _ inner -> goStruct d inner
+    SemLet ident _ _ k | d > 0 -> goStruct (d - 1) (k (NeutLocal ident (Level (-1))))
     NeutLit (LitRecord _) -> true
     NeutData _ _ _ _ _ -> true
     SemRef _ refSpine sem | Array.all (not <<< isNotTypeApp) refSpine ->
@@ -4588,8 +4590,10 @@ shouldInlineExternDictArg (Usage u) arg =
         _ -> false
     _ -> false
 
-  isKnownRecordArg = unwrapSemTyped >>> case _ of
-    SemTypeApp _ inner -> isKnownRecordArg inner
+  isKnownRecordArg = goRec 8
+  goRec d = unwrapSemTyped >>> case _ of
+    SemTypeApp _ inner -> goRec d inner
+    SemLet ident _ _ k | d > 0 -> goRec (d - 1) (k (NeutLocal ident (Level (-1))))
     NeutLit (LitRecord _) -> true
     SemRef _ refSpine sem | Array.all (not <<< isNotTypeApp) refSpine ->
       case unwrapSemTyped (force sem) of
